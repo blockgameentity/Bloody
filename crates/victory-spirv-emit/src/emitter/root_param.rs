@@ -14,10 +14,28 @@ impl Emitter<'_> {
         Ok(match self.program.layout.get(param) {
             // The heap has no root-signature slot: its base has one of its own.
             Some(entry) if entry.root == victory_shader::RootType::ResourceHeap => victory_shader::emit::RESOURCE_HEAP_SLOT,
+            // Nor has the sampler heap: its layout slot (0) is the title's first table.
+            Some(entry) if entry.root == victory_shader::RootType::SamplerHeap && victory_shader::emit::sampler_heap() => {
+                self.sampler_heap_slot()?
+            }
             Some(entry) => u32::from(entry.slot),
             None => u32::try_from(param)
                 .map_err(|_| Error::Unsupported { offset: 0, what: "a root parameter beyond the parameter block" })?,
         })
+    }
+
+    /// The sampler heap's block slot, refused where the title's own root argument occupies it.
+    fn sampler_heap_slot(&self) -> Result<u32, Error> {
+        use victory_shader::RootType;
+        let slot = victory_shader::emit::SAMPLER_HEAP_SLOT;
+        let taken = self.program.layout.iter().any(|p| {
+            u32::from(p.slot) == slot
+                && !matches!(p.root, RootType::ResourceHeap | RootType::SamplerHeap | RootType::ImmediateSampler)
+        });
+        if taken {
+            return Err(Error::Unsupported { offset: 0, what: "a root argument in the sampler heap's block slot" });
+        }
+        Ok(slot)
     }
 
     /// The 64-bit device address that holds root parameter `param`'s value.

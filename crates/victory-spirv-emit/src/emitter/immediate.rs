@@ -121,7 +121,21 @@ impl<'a> Emitter<'a> {
                         // Record allocation in shared `mesh_sync[0..3]` so the
                         // uniform loop sync (machine) or the planned alloc
                         // point (`mesh_alloc`) calls `OpSetMeshOutputsEXT`
-                        // once across the entire workgroup.
+                        // once across the entire workgroup. In the machine a
+                        // message after that allocation is ignored: a second
+                        // `OpSetMeshOutputsEXT` is invalid, and its counts
+                        // would move the bounds of exports still to come.
+                        let skip = self.machine.and_then(|m| m.mesh_allocated).map(|flag| {
+                            let allocated = b.load(self.types.bool_, flag);
+                            let first = b.logical_not(self.types.bool_, allocated);
+                            self.flush_and_clear_ssa(b);
+                            let send = b.reserve_label();
+                            let skip = b.reserve_label();
+                            b.selection_merge(skip, 0);
+                            b.branch_conditional(first, send, skip);
+                            b.label(send.label);
+                            skip
+                        });
                         let ptr_ty = b.pointer(victory_spirv::enums::StorageClass::Workgroup, u32_);
                         let zero_u = b.constant_u32(0);
                         let one_u = b.constant_u32(1);
@@ -138,6 +152,11 @@ impl<'a> Emitter<'a> {
                             .is_some_and(|a| a.kind == AllocKind::Message)
                         {
                             self.set_mesh_outputs(b, verts, prims);
+                        }
+                        if let Some(skip) = skip {
+                            self.flush_and_clear_ssa(b);
+                            b.branch(skip);
+                            b.label(skip.label);
                         }
                     } else {
                         self.set_mesh_outputs(b, verts, prims);

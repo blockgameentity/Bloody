@@ -122,6 +122,7 @@ const KEYED: &[&str] = &[
     "VICTORY_GVN_SMEM",
     "VICTORY_BARRIER_SCALAR_CMP",
     "VICTORY_BARRIER_UNIFORM_VALU",
+    "VICTORY_BARRIER_NO_SKIP",
     "VICTORY_GVN_LATE",
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
@@ -182,9 +183,13 @@ const KEYED: &[&str] = &[
     "VICTORY_CHEAP_BOUNDS",
     "VICTORY_WIDE_LOADS",
     "VICTORY_GUARD_FLAT",
+    "VICTORY_VK_MEMORY_MODEL",
+    "VICTORY_BOUNDS_UNSWITCH",
     "VICTORY_KNOWN_RANGE",
     "VICTORY_ZERO_REDIRECT",
     "VICTORY_ZERO_REDIRECT_MIN",
+    "VICTORY_READ_LOAD_CSE",
+    "VICTORY_RESOLVE_REDIRECT",
     "VICTORY_REACH_SPLIT",
     "VICTORY_REACH_FUSE",
     "VICTORY_GUARD_INLINE_BUDGET",
@@ -203,6 +208,7 @@ const KEYED: &[&str] = &[
     "VICTORY_LANE_EXACT_WAVES",
     // `0`: a mesh position that is not finite is exported as is, not as NaN (`emitter/mesh_cull.rs`); `w`: also `|w|` < eps.
     "VICTORY_MESH_CULL",
+    "VICTORY_MESH_PROBE", // The mesh counters and NaN writes (`emitter/mesh_probe.rs`).
     "VICTORY_CLASS_CONST",
     "VICTORY_READFIRST_PURE",
     "VICTORY_FOLD_INT",
@@ -225,6 +231,8 @@ const KEYED: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
+    // `1`: sampler heap descriptors are read from the heap, not from root table 0 (`victory_shader::emit::sampler_heap`).
+    "VICTORY_SAMPLER_HEAP",
     // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",
     // `0`: an `offen`-only access through a structured view (stamped stride > a dword) is bounded by its byte length too (`emitter/load_bounds.rs`).
@@ -248,6 +256,8 @@ const KEYED: &[&str] = &[
     "VICTORY_TYPED_OUTLINE",
     "VICTORY_TYPED_ALIGN_CALLEE",
     "VICTORY_TYPED_HOIST",
+    // `1`: a loop- or program-constant typed view's format is decoded once, not per load (`emitter/typed_once.rs`).
+    "VICTORY_TYPED_ONCE",
     "VICTORY_TYPED_UNSWITCH",
     "VICTORY_TYPED_UNSWITCH_MAX",
     "VICTORY_TYPED_UNSWITCH_CODES",
@@ -275,6 +285,8 @@ const KEYED: &[&str] = &[
     "VICTORY_COUNTED_VIEWS",
     // `0`: words 1..=5 of a T# a program reads as numbers are the stamp's, not the image's shape (`tsharp.rs`).
     "VICTORY_TSHARP_FIELDS",
+    // `1`: proven f32-only `s_buffer_load_dwordx8` constants are not rewritten as T#s (`tsharp_reads.rs`).
+    "VICTORY_TSHARP_CONSTANTS",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
     "VICTORY_CODE_PATCH",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).

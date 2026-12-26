@@ -28,6 +28,7 @@ pub(crate) mod inline_budget;
 pub(crate) mod inline_expand;
 pub(crate) mod inline_loops;
 pub(crate) mod typed_pin;
+pub(crate) mod typed_once;
 pub(crate) mod typed_unswitch;
 mod body;
 pub(crate) mod call_free;
@@ -73,6 +74,7 @@ mod cfg_dom;
 mod cfg_graph;
 pub mod barrier_flow;
 pub(crate) mod barrier_uniform;
+mod barrier_no_skip;
 mod cfg_norm;
 mod code_table;
 mod compare;
@@ -151,8 +153,10 @@ pub(crate) mod late_gvn;
 pub(crate) mod private_promote;
 pub(crate) mod sampler_hoist;
 pub(crate) mod switch;
+mod bounds_unswitch;
 mod known_range;
 mod zero_redirect;
+mod read_load_cse;
 pub(crate) mod scalar_opt;
 pub(crate) mod flag_pack;
 #[cfg(test)]
@@ -369,6 +373,8 @@ mod tests_wave_reduce;
 #[cfg(test)]
 mod tests_mesh_alloc;
 #[cfg(test)]
+mod tests_mesh_alloc_machine;
+#[cfg(test)]
 mod tests_mesh_prim;
 #[cfg(test)]
 mod tests_distances;
@@ -392,6 +398,8 @@ mod tests_lds_exact;
 mod tests_guard_regs;
 #[cfg(test)]
 mod tests_barrier_flow;
+#[cfg(test)]
+mod tests_barrier_no_skip;
 #[cfg(test)]
 mod tests_lds_barrier;
 #[cfg(test)]
@@ -468,6 +476,8 @@ pub(crate) mod tests_ptr;
 mod tests_texbuf;
 #[cfg(test)]
 mod tests_typed_format;
+#[cfg(test)]
+mod tests_typed_once;
 #[cfg(test)]
 mod tests_sparse;
 #[cfg(test)]

@@ -55,6 +55,8 @@ pub(crate) struct Roles {
     /// `(helper_id, field_index)` pairs that carry a decoded typed-format code directly in
     /// `resolve_table_bounds{_root}` / `resolve_table_view{_root}`'s returned struct.
     pub format_extracts: Vec<(u32, u32)>,
+    /// The typed loads and their decode-once twins ([`super::typed_once`]).
+    pub typed_once: super::typed_once::Helpers,
     /// The `_root` resolves (`resolve_table_{view,bounds}_root`): they test the table pointer and the
     /// requested offset against the table's reach themselves, so a call made where the path never
     /// needed it reads in range and returns zeros at worst. `VICTORY_RESOLVE_SPECULATE` may hoist
@@ -324,6 +326,7 @@ impl Roles {
         let hoist = std::env::var_os("VICTORY_TYPED_HOIST").is_none_or(|v| v != "0");
         if outline {
             loads.extend(ids(&h.typed_ld));
+            loads.extend(ids(&h.typed_ld_once));
         }
         let mut table = ids(&[
                 h.resolve_table,
@@ -343,7 +346,7 @@ impl Roles {
         }
         if format_enabled() || outline {
             // Pure arithmetic over their arguments: no memory access, so no write for the loads around them to fear.
-            neutral.extend(ids(&[h.typed_dec, h.typed_enc]));
+            neutral.extend(ids(&[h.typed_dec, h.typed_enc, h.typed_fmt_once]));
         }
         let mut format_extracts = Vec::new();
         for id in ids(&[h.resolve_bounds, h.resolve_bounds_root]) {
@@ -360,6 +363,7 @@ impl Roles {
             smem: Vec::new(),
             format_word: ids(&[h.format_word]),
             format_extracts,
+            typed_once: super::typed_once::Helpers::of(h),
             speculable: ids(&[h.resolve_bounds_root, h.resolve_view_root]),
         }
     }
@@ -386,10 +390,12 @@ impl Roles {
 /// the program's own vector stores do not update (only `s_dcache_inv` does), so a
 /// repeat that returns the earlier value is what a cache hit does there; and the
 /// compiler only makes a load scalar when no store of the program reaches it.
-/// A program with `s_dcache_inv` keeps every call. Keyed in both shader caches.
+/// A program with `s_dcache_inv`, or with an SMEM load marked `glc` (past the scalar cache), keeps every call. Keyed in both shader caches.
 pub(crate) fn smem_enabled(program: &victory_shader::ir::Program) -> bool {
     std::env::var_os("VICTORY_GVN_SMEM").is_none_or(|v| v != "0")
-        && !program.blocks.iter().any(|b| b.insts.iter().any(|i| i.name() == "s_dcache_inv"))
+        && !program.blocks.iter().any(|b| b.insts.iter().any(|i| {
+            i.name() == "s_dcache_inv" || matches!(&i.fields, victory_shader::gfx10::Fields::Smem { cache, .. } if cache.glc)
+        }))
 }
 
 /// `VICTORY_GVN_FORMAT` (on by default, `=0` the old numbering): `resolve_table_format` (the typed MUBUF access's format code, a read of

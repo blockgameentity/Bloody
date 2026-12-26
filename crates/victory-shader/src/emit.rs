@@ -47,6 +47,29 @@ pub const VIEW_INTEGER: u32 = 2;
 /// resource descriptor heap, which the root signature gives no slot of its own.
 pub const RESOURCE_HEAP_SLOT: u32 = 60;
 
+/// The slot that carries the base of the sampler descriptor heap (`VICTORY_SAMPLER_HEAP=1`). The
+/// layout calls it root slot 0, which is the title's first table.
+pub const SAMPLER_HEAP_SLOT: u32 = 55;
+
+/// `VICTORY_SAMPLER_HEAP=1` (off, keyed): a `SamplerHeap` root parameter is read from
+/// [`SAMPLER_HEAP_SLOT`], where the host publishes the heap `SetDescriptorHeaps` named. Off: the
+/// parameter's own slot, so samplers are read out of the descriptor table there. Shader and host
+/// must agree.
+///
+/// A list with no sampler heap leaves the slot 0, and only the pointer guard makes a read through 0
+/// the console's zero: without one it faults the card. So the switch has no effect (the parameter's
+/// own slot, as before it) with `VICTORY_PTR_CHECK=0` or a guard that admits everything.
+pub fn sampler_heap() -> bool {
+    sampler_heap_in(|k| std::env::var(k).ok())
+}
+
+/// [`sampler_heap`] of the environment `var` answers for (a replay asks for the capture's).
+pub fn sampler_heap_in(var: impl Fn(&str) -> Option<String>) -> bool {
+    var("VICTORY_SAMPLER_HEAP").as_deref() == Some("1")
+        && !var("VICTORY_PTR_CHECK").is_some_and(|v| v.is_empty() || v == "0")
+        && var("VICTORY_PTR_FORM").as_deref() != Some("stub")
+}
+
 /// First block slot of the descriptor-heap table indices (`VICTORY_DESC_HEAP`):
 /// `block[TABLE_INDEX_BASE + root slot]` is the heap index, in descriptors, of
 /// the table root argument `root slot` points to (root slots 0..=20).
@@ -292,6 +315,12 @@ pub fn bvh_no_hit() -> bool {
 /// in the cache key (`shader_cache`); the lowering itself is the emitter's.
 pub fn bvh_ray_query() -> bool {
     flag("VICTORY_BVH_RAY_QUERY")
+}
+
+/// Whether modules are written for the Vulkan memory model where the device has it
+/// (`victory-spirv-emit/src/vk_memory.rs`). Off unless asked for; in both cache keys.
+pub fn vk_memory_model() -> bool {
+    flag("VICTORY_VK_MEMORY_MODEL")
 }
 
 /// Whether an address the program computes in a register is carried as one

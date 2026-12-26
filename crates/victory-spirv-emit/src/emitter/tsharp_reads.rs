@@ -14,13 +14,19 @@
 //! read* otherwise; for the latter the bits it can see are taken from the instruction
 //! (`s_bfe_*`, shifts, `s_and_b32` by a constant), else all 32.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use victory_shader::gfx10::{Fields, Operand};
-use victory_shader::ir::{Inst, Program, Reg, Value};
+use victory_shader::ir::{Exit, Inst, Program, Reg, Value};
 
 use super::names::dwords;
 use super::operands::const_value;
+
+/// `VICTORY_TSHARP_CONSTANTS` (off unless `1`): exclude `s_buffer_load_dwordx8` loads
+/// positively proven to be consumed only as `f32` numeric operands.
+pub(crate) fn deflate_constants() -> bool {
+    std::env::var_os("VICTORY_TSHARP_CONSTANTS").is_some_and(|v| v == "1")
+}
 
 /// One numeric read of a loaded descriptor word.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,13 +55,30 @@ pub struct DescLoad {
     pub as_image: bool,
     pub as_sampler: bool,
     pub as_buffer: bool,
+    /// True for an `s_buffer_load_dwordx8` with at least one `f32` numeric consumer and
+    /// every reachable use positively proven `f32` numeric (no phis, spills, indirects,
+    /// descriptor uses, or non-`f32` consumers).
+    pub proven_numeric_const: bool,
     pub reads: Vec<NumericRead>,
 }
 
 impl DescLoad {
-    /// A T#: an image takes it, or it is 8 dwords (a V# is 4, an S# 4).
+    /// A T#: an image takes it, or it is 8 dwords (a V# is 4, an S# 4) and not excluded
+    /// as a proven numeric `s_buffer_load_dwordx8` constant under `VICTORY_TSHARP_CONSTANTS=1`.
     pub fn is_tsharp(&self) -> bool {
-        self.as_image || (self.dwords == 8 && !self.as_buffer && !self.as_sampler)
+        // The extra proof is run only when the program opted in.
+        self.is_tsharp_with(true)
+    }
+
+    /// Like [`Self::is_tsharp`], taking the `VICTORY_TSHARP_CONSTANTS` flag directly.
+    pub fn is_tsharp_with(&self, deflate: bool) -> bool {
+        if self.as_image {
+            return true;
+        }
+        if self.dwords != 8 || self.as_buffer || self.as_sampler {
+            return false;
+        }
+        !(deflate && self.proven_numeric_const)
     }
 
     /// Bit `k` set: word `k` is read as a number.
@@ -119,6 +142,10 @@ fn field(offset: u32, width: u32) -> u32 {
 
 /// Every scalar descriptor load of `p` with the uses of its words.
 pub fn analyse(p: &Program) -> Vec<DescLoad> {
+    analyse_with(p, deflate_constants())
+}
+
+pub(super) fn analyse_with(p: &Program, prove_constants: bool) -> Vec<DescLoad> {
     let mut loads: Vec<DescLoad> = Vec::new();
     let mut by_offset: HashMap<usize, usize> = HashMap::new();
     let mut origin: HashMap<Value, (usize, u8)> = HashMap::new();
@@ -165,7 +192,7 @@ pub fn analyse(p: &Program) -> Vec<DescLoad> {
             break;
         }
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for block in &p.blocks {
         for inst in &block.insts {
             if copies(inst.name()) {
@@ -192,7 +219,238 @@ pub fn analyse(p: &Program) -> Vec<DescLoad> {
             }
         }
     }
+    if prove_constants {
+        prove_numeric_constants(p, &by_offset, &mut loads);
+    }
     loads
+}
+
+fn covers_reg(op: &Operand, reg: Reg) -> bool {
+    match (op, reg) {
+        (Operand::Scalar { code, dwords }, Reg::S(r)) => (*code..code.saturating_add(*dwords)).contains(&r),
+        (Operand::Vector { reg: base, dwords }, Reg::V(r)) => (*base..base.saturating_add(*dwords)).contains(&r),
+        _ => false,
+    }
+}
+
+/// Verified transparent 1-to-1 register copies allowed during the numeric constant proof.
+fn plain_copy_pairs(inst: &Inst) -> Option<[Option<(Value, Value)>; 2]> {
+    if inst.src_reads > inst.reads.len() {
+        return None;
+    }
+    match (inst.name(), &inst.fields) {
+        (
+            "s_mov_b32",
+            Fields::Sop { dst: Some(Operand::Scalar { code: d, dwords: 1 }), src, imm: None },
+        ) if *d < 106
+            && inst.src_reads == 1
+            && inst.writes.len() == 1
+            && matches!(src.as_slice(), [Operand::Scalar { code: s, dwords: 1 }] if *s < 106) =>
+        {
+            let (sr, sv) = inst.reads[0];
+            let (dr, dv) = inst.writes[0];
+            (covers_reg(&src[0], sr) && dr == Reg::S(*d)).then_some([Some((sv, dv)), None])
+        }
+        (
+            "s_mov_b64",
+            Fields::Sop { dst: Some(Operand::Scalar { code: d, dwords: 2 }), src, imm: None },
+        ) if d.saturating_add(2) <= 106
+            && inst.src_reads == 2
+            && inst.writes.len() == 2
+            && matches!(src.as_slice(), [Operand::Scalar { code: s, dwords: 2 }] if s.saturating_add(2) <= 106) =>
+        {
+            let Operand::Scalar { code: s, .. } = src[0] else { return None };
+            let ok = inst.reads[0].0 == Reg::S(s)
+                && inst.reads[1].0 == Reg::S(s + 1)
+                && inst.writes[0].0 == Reg::S(*d)
+                && inst.writes[1].0 == Reg::S(*d + 1);
+            ok.then_some([Some((inst.reads[0].1, inst.writes[0].1)), Some((inst.reads[1].1, inst.writes[1].1))])
+        }
+        ("v_mov_b32", Fields::Valu(v))
+            if v.neg == 0
+                && v.abs == 0
+                && !v.clamp
+                && v.omod == 0
+                && v.sdwa.is_none()
+                && v.dpp.is_none()
+                && v.carry.is_none()
+                && inst.src_reads == 1
+                && inst.writes.len() == 1 =>
+        {
+            let Some(Operand::Vector { reg: d, dwords: 1 }) = v.dst else { return None };
+            let [src] = v.src.as_slice() else { return None };
+            let plain_src = matches!(src, Operand::Scalar { code: s, dwords: 1 } if *s < 106)
+                || matches!(src, Operand::Vector { dwords: 1, .. });
+            let ok = plain_src && covers_reg(src, inst.reads[0].0) && inst.writes[0].0 == Reg::V(d);
+            ok.then_some([Some((inst.reads[0].1, inst.writes[0].1)), None])
+        }
+        _ => None,
+    }
+}
+
+/// Verified GFX10 32-bit float instructions that positively prove an explicit source is numeric.
+fn is_proven_f32_numeric(name: &str) -> bool {
+    matches!(
+        name,
+        "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
+            | "v_mac_f32" | "v_mac_legacy_f32" | "v_fmac_f32" | "v_fmamk_f32" | "v_fmaak_f32"
+            | "v_mad_f32" | "v_mad_legacy_f32" | "v_madmk_f32" | "v_madak_f32" | "v_fma_f32"
+            | "v_min_f32" | "v_max_f32" | "v_min3_f32" | "v_max3_f32" | "v_med3_f32"
+            | "v_rcp_f32" | "v_rcp_iflag_f32" | "v_rsq_f32" | "v_sqrt_f32"
+            | "v_log_f32" | "v_exp_f32" | "v_sin_f32" | "v_cos_f32"
+            | "v_floor_f32" | "v_ceil_f32" | "v_trunc_f32" | "v_rndne_f32" | "v_fract_f32"
+            | "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_f16_f32" | "v_cvt_f64_f32"
+            | "v_cvt_rpi_i32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_pkrtz_f16_f32"
+            | "v_cvt_pknorm_i16_f32" | "v_cvt_pknorm_u16_f32"
+    ) || (name.starts_with("v_cmp_") && name.ends_with("_f32") && name != "v_cmp_class_f32")
+}
+
+fn is_proven_f32_use(inst: &Inst, reg: Reg) -> bool {
+    let Fields::Valu(v) = &inst.fields else { return false };
+    v.dpp.is_none()
+        && v.sdwa.is_none()
+        && matches!(reg, Reg::S(0..=105) | Reg::V(_))
+        && is_proven_f32_numeric(inst.name())
+        && v.src.iter().any(|o| covers_reg(o, reg))
+}
+
+/// Proves `s_buffer_load_dwordx8` loads are plain `f32` constants; bails conservatively on any
+/// indirect control flow, M0-relative register access, phi, spill, implicit preserve, or non-`f32` use.
+fn prove_numeric_constants(p: &Program, by_offset: &HashMap<usize, usize>, loads: &mut [DescLoad]) {
+    let candidate: Vec<bool> = loads
+        .iter()
+        .map(|l| l.name == "s_buffer_load_dwordx8" && l.dwords == 8 && !l.as_image && !l.as_sampler && !l.as_buffer)
+        .collect();
+    if !candidate.iter().any(|&c| c) {
+        return;
+    }
+    for block in &p.blocks {
+        if matches!(block.exit, Exit::Indirect) {
+            return;
+        }
+        for inst in &block.insts {
+            let n = inst.name();
+            if n.starts_with("v_movrel") || n.starts_with("v_swaprel") || n == "s_setpc_b64" || n == "s_swappc_b64" {
+                return;
+            }
+        }
+    }
+    let mut disqualified = vec![false; loads.len()];
+    let mut numeric_uses = vec![0usize; loads.len()];
+    let mut origin: HashMap<Value, usize> = HashMap::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            let Some(&at) = by_offset.get(&inst.machine.offset) else { continue };
+            if !candidate[at] {
+                continue;
+            }
+            let load = &loads[at];
+            let valid = inst.name() == "s_buffer_load_dwordx8"
+                && matches!(
+                    &inst.fields,
+                    Fields::Smem { data: Some(Operand::Scalar { code, dwords: 8 }), .. }
+                        if *code == load.code && code.saturating_add(8) <= 106
+                )
+                && inst.writes.len() == 8;
+            if !valid {
+                disqualified[at] = true;
+                continue;
+            }
+            let mut seen_mask = 0u8;
+            for &(reg, val) in &inst.writes {
+                let Reg::S(r) = reg else {
+                    disqualified[at] = true;
+                    continue;
+                };
+                if r < load.code || r - load.code >= 8 {
+                    disqualified[at] = true;
+                    continue;
+                }
+                let bit = 1u8 << (r - load.code);
+                if seen_mask & bit != 0 {
+                    disqualified[at] = true;
+                    continue;
+                }
+                seen_mask |= bit;
+                if let Some(prev) = origin.insert(val, at)
+                    && prev != at
+                {
+                    disqualified[prev] = true;
+                    disqualified[at] = true;
+                }
+            }
+            if seen_mask != u8::MAX {
+                disqualified[at] = true;
+            }
+        }
+    }
+    let mut converged = false;
+    for _ in 0..64 {
+        let mut changed = false;
+        for block in &p.blocks {
+            for inst in &block.insts {
+                let Some(pairs) = plain_copy_pairs(inst) else { continue };
+                for (sv, dv) in pairs.into_iter().flatten() {
+                    let Some(&at) = origin.get(&sv) else { continue };
+                    match origin.get(&dv).copied() {
+                        Some(prev) if prev == at => {}
+                        Some(prev) => {
+                            disqualified[prev] = true;
+                            disqualified[at] = true;
+                        }
+                        None => {
+                            origin.insert(dv, at);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        return;
+    }
+    for block in &p.blocks {
+        for phi in &block.phis {
+            if let Some(&at) = origin.get(&phi.value) {
+                disqualified[at] = true;
+            }
+            for arg in &phi.args {
+                if let Some(&at) = origin.get(arg) {
+                    disqualified[at] = true;
+                }
+            }
+        }
+        for inst in &block.insts {
+            let src_end = inst.src_reads.min(inst.reads.len());
+            for &(_, val) in &inst.reads[src_end..] {
+                if let Some(&at) = origin.get(&val) {
+                    disqualified[at] = true;
+                }
+            }
+            let copy_pairs = plain_copy_pairs(inst);
+            for &(reg, val) in &inst.reads[..src_end] {
+                let Some(&at) = origin.get(&val) else { continue };
+                if copy_pairs.is_some_and(|pairs| pairs.iter().flatten().any(|&(sv, _)| sv == val)) {
+                    continue;
+                }
+                if is_proven_f32_use(inst, reg) {
+                    numeric_uses[at] = numeric_uses[at].saturating_add(1);
+                } else {
+                    disqualified[at] = true;
+                }
+            }
+        }
+    }
+    for (at, load) in loads.iter_mut().enumerate() {
+        if candidate[at] && !disqualified[at] && numeric_uses[at] > 0 {
+            load.proven_numeric_const = true;
+        }
+    }
 }
 
 /// The GFX10 image descriptor (T#) fields: `(word, first bit, width, name)`.

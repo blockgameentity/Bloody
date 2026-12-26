@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use super::mem::{Hooks, load_phys, size_of_ty, store_phys};
 use super::ops::{atomic_new, exec};
 use super::prep::Prep;
+use super::race::{Access, Races};
 use super::{Ty, Val, store, zero_of};
 
 /// One invocation's state.
@@ -38,14 +39,12 @@ pub(crate) struct Inv {
 }
 
 /// What the scheduler watches across invocations: reads of variables nothing
-/// stored yet, and workgroup variables one host subgroup reads in the same
-/// barrier interval another wrote (a race: the GPU orders neither).
+/// stored yet, and races between host subgroups on shared variables (`race.rs`,
+/// which also says what is assumed ordered).
 #[derive(Default)]
 pub(crate) struct Watch {
-    pub epoch: u32,
-    pub subgroup: usize,
+    pub races: Races,
     pub undefined: std::collections::HashSet<u32>,
-    pub written: HashMap<(u32, Vec<usize>), (usize, u32)>,
     pub notes: Vec<String>,
     pub seen: std::collections::HashSet<(u8, u32)>,
 }
@@ -57,32 +56,39 @@ impl Watch {
         }
     }
 
-    fn read(&mut self, inv: &Inv, shared: bool, var: u32, path: &[usize]) {
+    fn access(&mut self, inv: &Inv, shared: bool, var: u32, path: &[usize], access: Access) {
+        // A read-modify-write is left out of the `undefined` checks, on both sides.
+        let reads = matches!(access, Access::Read | Access::AtomicLoad);
         if !shared {
-            if inv.undefined.contains(&var) {
+            if reads && inv.undefined.contains(&var) {
                 self.note(0, var, format!("undefined: %{var} read before any store (invocation {})", inv.index));
             }
             return;
         }
-        if self.undefined.contains(&var) {
+        if reads && self.undefined.contains(&var) {
             self.note(1, var, format!("undefined: workgroup %{var} read before any store (invocation {})", inv.index));
         }
-        let sg = self.subgroup.max(1);
-        for n in 0..=path.len() {
-            if let Some(&(w, e)) = self.written.get(&(var, path[..n].to_vec()))
-                && e == self.epoch
-                && w / sg != inv.index / sg
-            {
-                self.note(2, var, format!("race: %{var}{:?} written by invocation {w}, read by {} in the same barrier interval", &path[..n], inv.index));
-            }
+        for race in self.races.access(var, path, inv.index, access) {
+            let (at, first, now) = (&race.path, race.invocation, inv.index);
+            let (kind, what) = match (race.access, access) {
+                (Access::Write, Access::Read) => {
+                    (2, format!("race: %{var}{at:?} written by invocation {first}, read by {now} in the same barrier interval"))
+                }
+                (a, b) => (
+                    if a.atomic() || b.atomic() { 4 } else { 3 },
+                    format!("race: %{var}{at:?} {}, then {} in the same barrier interval (invocation {first}, then {now})", a.name(), b.name()),
+                ),
+            };
+            self.note(kind, var, what);
         }
     }
 
-    fn wrote(&mut self, inv: &Inv, shared: bool, var: u32, path: &[usize]) {
+    /// A plain or atomic store: `var` is defined from here on.
+    fn wrote(&mut self, inv: &Inv, shared: bool, var: u32, path: &[usize], access: Access) {
         if shared {
             self.undefined.remove(&var);
-            self.written.insert((var, path.to_vec()), (inv.index, self.epoch));
         }
+        self.access(inv, shared, var, path, access);
     }
 }
 
@@ -415,7 +421,8 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         }
         61 | 227 => {
             let Val::Ptr(var, path) = inv.get(o[2]) else { panic!("load through a non-pointer") };
-            watch.read(inv, shared.contains_key(&var), var, &path);
+            let access = if i.op == 61 { Access::Read } else { Access::AtomicLoad };
+            watch.access(inv, shared.contains_key(&var), var, &path, access);
             let v = read_var(inv, shared, var, &path);
             inv.vals.insert(o[1], v);
         }
@@ -425,11 +432,13 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             };
             *inv.stores.entry(var).or_default() += 1;
             inv.undefined.remove(&var);
-            watch.wrote(inv, shared.contains_key(&var), var, &path);
+            let access = if i.op == 62 { Access::Write } else { Access::AtomicModify };
+            watch.wrote(inv, shared.contains_key(&var), var, &path, access);
             store(root(inv, shared, var), &path, value);
         }
         229..=242 => {
             let Val::Ptr(var, path) = inv.get(o[2]) else { panic!("atomic through a non-pointer") };
+            watch.access(inv, shared.contains_key(&var), var, &path, Access::AtomicModify);
             let old = read_var(inv, shared, var, &path);
             let word = |k: usize| o.get(k).map(|id| inv.get(*id).u());
             let new = atomic_new(i.op, old.u(), word(5).unwrap_or(0), word(6), word(7));

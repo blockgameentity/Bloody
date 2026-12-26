@@ -18,16 +18,16 @@ const GUARD: u64 = 0x7700_0000;
 const SPAN: u64 = 0x1000;
 
 /// A [`Host`] behind the pointer guard, recording every read and store.
-struct Guarded {
-    host: Host,
-    reads: Vec<u64>,
+pub(super) struct Guarded {
+    pub(super) host: Host,
+    pub(super) reads: Vec<u64>,
     writes: Vec<u64>,
 }
 
 impl Guarded {
     /// The guard admits `DATA` and, with `table`, the descriptor table; `hot` also fills the two
     /// precomputed pairs (else the range search alone answers).
-    fn new(host: Host, table: bool, hot: bool) -> Guarded {
+    pub(super) fn new(host: Host, table: bool, hot: bool) -> Guarded {
         let mut g = Guarded {
             host,
             reads: Vec::new(),

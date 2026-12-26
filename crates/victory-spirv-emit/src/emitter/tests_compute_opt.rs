@@ -19,6 +19,8 @@ use super::gvn::Roles;
 use super::inline_auto;
 use super::tests::validate;
 
+mod tests_pixel_opt;
+
 struct ForceGuard;
 
 impl Drop for ForceGuard {

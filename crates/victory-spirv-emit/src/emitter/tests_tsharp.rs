@@ -222,3 +222,196 @@ fn a_t_sharp_taken_only_by_stores_still_declares_the_queried_alias() {
         assert!(q(victory_spirv::ops::Op::ImageQuerySizeLod) + q(victory_spirv::ops::Op::ImageQuerySize) >= 1, "dim {dim}");
     }
 }
+
+const DATA: u64 = 0x7300_0000;
+
+fn sbuf_program(tail: &[u32]) -> NativeProgram {
+    let mut words = vec![
+        0xBE84_0300, 0xBE85_0380, // s4 = s0, s5 = 0
+        0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0xF42C_0404, 0xFA00_0000, // s_buffer_load_dwordx8 s[16:23], s[8:11], 0x0
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+    ];
+    words.extend_from_slice(tail);
+    words.push(0xBF81_0000); // s_endpgm
+    NativeProgram { vgprs: 24, code: words.iter().flat_map(|w| w.to_le_bytes()).collect(), ..program(1) }
+}
+
+fn sbuf_load(tail: &[u32]) -> super::tsharp_reads::DescLoad {
+    let p = victory_shader::spill::build(&sbuf_program(tail)).expect("builds");
+    super::tsharp_reads::analyse_with(&p, true)
+        .into_iter()
+        .find(|l| l.name == "s_buffer_load_dwordx8")
+        .expect("the s_buffer_load_dwordx8 load")
+}
+
+fn with_constants_switch<T>(fields_on: bool, const_on: bool, body: impl FnOnce() -> T) -> T {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = LOCK.lock();
+    let before = std::env::var_os("VICTORY_TSHARP_CONSTANTS");
+    // SAFETY: serialized by LOCK; emitter reads the variable during translation.
+    unsafe { std::env::set_var("VICTORY_TSHARP_CONSTANTS", if const_on { "1" } else { "0" }) };
+    let out = with_switch(fields_on, body);
+    // SAFETY: as above.
+    unsafe {
+        match before {
+            Some(v) => std::env::set_var("VICTORY_TSHARP_CONSTANTS", v),
+            None => std::env::remove_var("VICTORY_TSHARP_CONSTANTS"),
+        }
+    }
+    out
+}
+
+fn stamped_const_slot(words: &[u32; 8]) -> Slot {
+    let vsharp = [TAG, 0, 0, 32, DATA as u32, (DATA >> 32) as u32, 0, 0];
+    let mut bytes = BTreeMap::new();
+    for (base, src) in [(TABLE, &vsharp), (DATA, words)] {
+        for (k, v) in src.iter().enumerate() {
+            for b in 0..4 {
+                bytes.insert(base + 4 * k as u64 + b, (v >> (8 * b)) as u8);
+            }
+        }
+    }
+    Slot { bytes, shape: [1000, 600, 1, 10] }
+}
+
+fn fma_s16_s17() -> Vec<u32> {
+    let mut t = super::tests_valu::vop3(0x14b, 0, [16, 242, 244]); // v_fma_f32 v0, s16, 1.0, 2.0
+    t.extend(super::tests_valu::vop3(0x14b, 1, [17, 242, 244])); // v_fma_f32 v1, s17, 1.0, 2.0
+    t
+}
+
+#[test]
+fn proven_numeric_s_buffer_load_deflates_only_when_opted_in() {
+    let load = sbuf_load(&fma_s16_s17());
+    assert!(load.proven_numeric_const, "{load:?}");
+    assert!(load.is_tsharp_with(false), "default off keeps old rule");
+    assert!(!load.is_tsharp_with(true), "opt-in excludes proven numeric load");
+
+    // Raw words with word 0 equal to VIEW_TAG (0x45495676).
+    let raw = [
+        TAG,
+        1.0f32.to_bits(),
+        2.0f32.to_bits(),
+        3.0f32.to_bits(),
+        4.0f32.to_bits(),
+        5.0f32.to_bits(),
+        6.0f32.to_bits(),
+        7.0f32.to_bits(),
+    ];
+    let prog = sbuf_program(&fma_s16_s17());
+    let (m_on, regs_on) = with_constants_switch(true, true, || {
+        crate::driver::translate_with_registers(&prog).expect("translates")
+    });
+    assert_eq!(super::tests::validate(&m_on), None);
+    let queries = |m: &[u8]| {
+        super::tests::count(m, victory_spirv::ops::Op::ImageQuerySizeLod)
+            + super::tests::count(m, victory_spirv::ops::Op::ImageQuerySize)
+            + super::tests::count(m, victory_spirv::ops::Op::ImageQueryLevels)
+    };
+    assert_eq!(queries(&m_on), 0, "opt-in must emit no image queries for proven numeric constants");
+    let mut slot = stamped_const_slot(&raw);
+    let out = sim::run_hooked(&m_on, &[], &mut slot);
+    let mut got = [0u32; 8];
+    for (reg, id) in regs_on {
+        if let (Reg::S(k @ 16..=23), Some(Val::Int(v))) = (reg, out.vars.get(&id)) {
+            got[(k - 16) as usize] = *v;
+        }
+    }
+    assert_eq!(got, raw, "raw words must stay untouched even when word 0 equals VIEW_TAG");
+
+    let (m_off, _) = with_constants_switch(true, false, || {
+        crate::driver::translate_with_registers(&prog).expect("translates")
+    });
+    assert_eq!(super::tests::validate(&m_off), None);
+    assert!(queries(&m_off) >= 1, "default off must preserve existing T# query emission");
+}
+
+#[test]
+fn plain_copies_to_f32_are_proven_while_image_use_keeps_rebuild() {
+    let mut copy_tail = vec![
+        0xBE82_0311, // s_mov_b32 s2, s17
+        0x7E08_0202, // v_mov_b32 v4, s2
+    ];
+    copy_tail.extend(super::tests_valu::vop3(0x14b, 0, [256 + 4, 242, 244])); // v_fma_f32 v0, v4, 1.0, 2.0
+    assert!(sbuf_load(&copy_tail).proven_numeric_const);
+
+    let mut img_tail = fma_s16_s17();
+    img_tail.extend([0xF000_1108, 0x0004_0B00]); // image_load v11, v[0:1], s[16:23] dmask:0x1 dim:1
+    let load = sbuf_load(&img_tail);
+    assert!(load.as_image && !load.proven_numeric_const && load.is_tsharp_with(true), "{load:?}");
+    let (m, _) = with_constants_switch(true, true, || {
+        crate::driver::translate_with_registers(&sbuf_program(&img_tail)).expect("translates")
+    });
+    assert_eq!(super::tests::validate(&m), None);
+    assert!(
+        super::tests::count(&m, victory_spirv::ops::Op::ImageQuerySizeLod)
+            + super::tests::count(&m, victory_spirv::ops::Op::ImageQuerySize)
+            >= 1,
+        "an image consumer must keep the T# query rebuild"
+    );
+}
+
+#[test]
+fn numeric_const_proof_bails_conservatively() {
+    // True descriptor tag comparison (s_cmp_eq_u32 s16, VIEW_TAG).
+    let mut tag_cmp = fma_s16_s17();
+    tag_cmp.extend([0xBF06_FF10, TAG]);
+    assert!(!sbuf_load(&tag_cmp).proven_numeric_const, "tag compare must bail");
+
+    // Non-numeric bit extraction consumer (s_bfe_u32 s2, s17, 0x10000e).
+    let mut bfe = fma_s16_s17();
+    bfe.extend([0x9382_FF11, 0x0010_000E]);
+    assert!(!sbuf_load(&bfe).proven_numeric_const, "bitfield consumer must bail");
+
+    // Spill via v_writelane_b32 v8, s16, 0.
+    let mut spill = fma_s16_s17();
+    spill.extend(super::tests_valu::vop3(0x361, 8, [16, 128, 0]));
+    assert!(!sbuf_load(&spill).proven_numeric_const, "writelane spill must bail");
+
+    // Cross-lane readback via v_readfirstlane_b32 s2, v4.
+    let mut lane = vec![0x7E08_0211, 0x7E04_0504]; // v_mov_b32 v4, s17; v_readfirstlane_b32 s2, v4
+    lane.extend(super::tests_valu::vop3(0x14b, 0, [2, 242, 244]));
+    assert!(!sbuf_load(&lane).proven_numeric_const, "readfirstlane must bail");
+
+    // M0-relative indirect register access (v_movrels_b32 v0, v4).
+    let mut movrel = fma_s16_s17();
+    movrel.push(0x7E00_8704);
+    assert!(!sbuf_load(&movrel).proven_numeric_const, "v_movrels must bail");
+
+    // Indirect control flow (s_setpc_b64 s[2:3]).
+    let mut indirect = fma_s16_s17();
+    indirect.push(0xBE80_2002);
+    assert!(!sbuf_load(&indirect).proven_numeric_const, "s_setpc_b64 must bail");
+
+    // Dead copy only (zero positive f32 consumers).
+    assert!(!sbuf_load(&[0x7E08_0211]).proven_numeric_const, "dead copy must bail");
+
+    // Implicit old-dst VGPR preserve leak (v_mov_b32 v4, s17; v_add_f32 v4, 1.0, v5).
+    let mut preserve = fma_s16_s17();
+    preserve.extend([0x7E08_0211, 0x0608_0AF2]);
+    assert!(!sbuf_load(&preserve).proven_numeric_const, "implicit dst preserve must bail");
+
+    // Agreeing phi (both arms assign s2 = s17).
+    let mut phi_agree = vec![0xBF06_8000, 0xBF85_0002, 0xBE82_0311, 0xBF82_0001, 0xBE82_0311];
+    phi_agree.extend(super::tests_valu::vop3(0x14b, 0, [2, 242, 244]));
+    assert!(!sbuf_load(&phi_agree).proven_numeric_const, "agreeing phi must bail");
+
+    // Disagreeing phi (one arm overwrites s17 = 0).
+    let mut phi_disagree = vec![0xBF06_8000, 0xBF85_0001, 0xBE91_0380];
+    phi_disagree.extend(super::tests_valu::vop3(0x14b, 0, [17, 242, 244]));
+    assert!(!sbuf_load(&phi_disagree).proven_numeric_const, "disagreeing phi must bail");
+
+    // Plain s_load_dwordx8 is never excluded by the constant rule.
+    let mut sload_words = vec![
+        0xBE84_0300, 0xBE85_0380, // s4 = s0, s5 = 0
+        0xF40C_0402, 0xFA00_0000, // s_load_dwordx8 s[16:23], s[4:5], 0x0
+        0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+    ];
+    sload_words.extend(fma_s16_s17());
+    sload_words.push(0xBF81_0000);
+    let sload_prog = NativeProgram { code: sload_words.iter().flat_map(|w| w.to_le_bytes()).collect(), ..sbuf_program(&[]) };
+    let p = victory_shader::spill::build(&sload_prog).expect("builds");
+    let sload = super::tsharp_reads::analyse(&p).into_iter().find(|l| l.name == "s_load_dwordx8").expect("s_load_dwordx8");
+    assert!(!sload.proven_numeric_const && sload.is_tsharp_with(true), "s_load_dwordx8 must stay untouched");
+}

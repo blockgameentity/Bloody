@@ -158,7 +158,12 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
     let mut seen = std::collections::HashSet::new();
     // Samplers share a root slot with the table ranges beside them; the table wins.
     let mut order: Vec<usize> = (0..program.layout.len()).collect();
-    order.sort_by_key(|&i| matches!(program.layout[i].root, RootType::SamplerHeap | RootType::ImmediateSampler));
+    let sampler_heap = victory_shader::emit::sampler_heap();
+    order.sort_by_key(|&i| match program.layout[i].root {
+        RootType::ImmediateSampler => 1 + u8::from(sampler_heap),
+        RootType::SamplerHeap => 1,
+        _ => 0,
+    });
     for n in order {
         let param = &program.layout[n];
         // Ranges of one table share its root slot and its SGPRs.
@@ -203,7 +208,12 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
                 wave.sgpr[first] = address as u32;
             }
             RootType::SamplerHeap => {
+                // No descriptor window: an S# is the title's raw words on both sides.
                 let address = 0x4000_0000;
+                if sampler_heap {
+                    pointers.extend([Key::S(first as u8), Key::S(first as u8 + 1)]);
+                    block[victory_shader::emit::SAMPLER_HEAP_SLOT as usize] = address;
+                }
                 wave.sgpr[first] = address as u32;
             }
             RootType::ImmediateSampler => {}
@@ -347,7 +357,8 @@ fn compare_inner(program: &NativeProgram, seed: u64, lane: usize, live: Option<&
             });
             if std::env::var_os("ARCHDIFF_EXPORTS").is_some() { eprintln!("  lane-0 mesh_sync: {counts:?}"); }
             hooks.sync = counts.filter(|c| c[2] != 0).map(|mut c| {
-                c[2] = 2;
+                // Allocated by lane 0, not yet seen: the lane takes `mesh_allocated` from its own allocation step.
+                c[2] = 1;
                 c
             });
         }

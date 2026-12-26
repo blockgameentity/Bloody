@@ -189,6 +189,10 @@ pub(super) fn setup_from(program: &NativeProgram, block: &[u64], group: [u32; 3]
                 pointers.extend([Key::S(first as u8), Key::S(first as u8 + 1)]);
                 wave.sgpr[first] = low(word(victory_shader::emit::RESOURCE_HEAP_SLOT as usize), "the resource heap")?;
             }
+            RootType::SamplerHeap if victory_shader::emit::sampler_heap() => {
+                pointers.extend([Key::S(first as u8), Key::S(first as u8 + 1)]);
+                wave.sgpr[first] = low(word(victory_shader::emit::SAMPLER_HEAP_SLOT as usize), "the sampler heap")?;
+            }
             RootType::SamplerHeap => wave.sgpr[first] = word(param.slot as usize) as u32,
             RootType::ImmediateSampler => {}
             other => return Err(format!("input: root parameter {other:?}")),

@@ -12,6 +12,7 @@ use super::typed_format::{self, FORMAT_HIGH_SHIFT, FORMAT_LOW_SHIFT};
 
 mod branch;
 mod census;
+mod once;
 mod pin;
 mod pre_format;
 mod r8_load;

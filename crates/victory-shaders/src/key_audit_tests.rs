@@ -78,13 +78,29 @@ fn every_switch_the_translator_reads_is_keyed_or_tooling() {
 fn todays_ab_switches_are_classified() {
     let (fast, emit): (BTreeSet<_>, BTreeSet<_>) =
         (crate::fast_cache::key_vars().iter().copied().collect(), crate::emitter::key_vars().iter().copied().collect());
-    for v in ["VICTORY_SPIRV_MEM2REG", "VICTORY_GVN_ROOT", "VICTORY_GVN_SMEM", "VICTORY_LIFT_LEGACY_WIDE", "VICTORY_BARRIER_SCALAR_CMP", "VICTORY_BARRIER_UNIFORM_VALU", "VICTORY_GVN_LATE", "VICTORY_ROTATED_LOOPS", "VICTORY_PTR_PAGEDIR", "VICTORY_VIEW_BOUNDED_LOADS", "VICTORY_SMEM_BOUNDS", "VICTORY_SMEM_WHOLE", "VICTORY_SMEM_ROWS", "VICTORY_VIEW_DIRECT", "VICTORY_BOUNDS_ROOT", "VICTORY_SOFFSET_RANGE", "VICTORY_TABLE_REACH", "VICTORY_RESOLVE_SPECULATE", "VICTORY_LICM_DEDUP", "VICTORY_LICM_MIN_SITES", "VICTORY_LICM_VARS", "VICTORY_PCF_SHARED_TAIL", "VICTORY_HW_PCF", "VICTORY_POINT_SNAP_SKIP_OWN", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_CONSERVATIVE_DEPTH", "VICTORY_FRAG_DEPTH_EXPORT", "VICTORY_PACK2_PSV_ROW", "VICTORY_BUILT_STRIDE", "VICTORY_LITERAL_MASK", "VICTORY_TITLE_ADDR", "VICTORY_LICM_LITERALS", "VICTORY_TYPED_ALIGN_CALLEE", "VICTORY_PACK2_CHANNELS"] {
+    for v in ["VICTORY_SPIRV_MEM2REG", "VICTORY_GVN_ROOT", "VICTORY_GVN_SMEM", "VICTORY_LIFT_LEGACY_WIDE", "VICTORY_BARRIER_SCALAR_CMP", "VICTORY_BARRIER_UNIFORM_VALU", "VICTORY_BARRIER_NO_SKIP", "VICTORY_GVN_LATE", "VICTORY_ROTATED_LOOPS", "VICTORY_PTR_PAGEDIR", "VICTORY_VIEW_BOUNDED_LOADS", "VICTORY_SMEM_BOUNDS", "VICTORY_SMEM_WHOLE", "VICTORY_SMEM_ROWS", "VICTORY_VIEW_DIRECT", "VICTORY_BOUNDS_ROOT", "VICTORY_SOFFSET_RANGE", "VICTORY_TABLE_REACH", "VICTORY_RESOLVE_SPECULATE", "VICTORY_LICM_DEDUP", "VICTORY_LICM_MIN_SITES", "VICTORY_LICM_VARS", "VICTORY_PCF_SHARED_TAIL", "VICTORY_HW_PCF", "VICTORY_POINT_SNAP_SKIP_OWN", "VICTORY_FOLD_CONST_BRANCHES", "VICTORY_CONSERVATIVE_DEPTH", "VICTORY_FRAG_DEPTH_EXPORT", "VICTORY_PACK2_PSV_ROW", "VICTORY_BUILT_STRIDE", "VICTORY_LITERAL_MASK", "VICTORY_TITLE_ADDR", "VICTORY_LICM_LITERALS", "VICTORY_TYPED_ALIGN_CALLEE", "VICTORY_PACK2_CHANNELS", "VICTORY_SAMPLER_HEAP", "VICTORY_TYPED_ONCE"] {
         assert!(fast.contains(v) && emit.contains(v), "{v} must key both lists");
     }
     // Not read by any translator crate (runtime view swizzle).
     for v in ["VICTORY_SRV_SWIZZLE"] {
         assert!(!keyed().contains(v), "{v} keys a translation it does not change");
     }
+}
+
+/// Each `VICTORY_MESH_PROBE` mode is its own translation in both caches.
+#[test]
+fn the_mesh_probe_modes_key_both_lists() {
+    let modes: [&[(&str, &str)]; 4] =
+        [&[], &[("VICTORY_MESH_PROBE", "count")], &[("VICTORY_MESH_PROBE", "naninit")], &[("VICTORY_MESH_PROBE", "empty")]];
+    let emit: BTreeSet<_> = modes.iter().map(|p| crate::emitter::key_of(&env(p), None)).collect();
+    let fast: BTreeSet<_> = modes
+        .iter()
+        .map(|p| {
+            let v = env(p);
+            crate::fast_cache::probe_suffix(|k| v.get(k).cloned())
+        })
+        .collect();
+    assert_eq!((emit.len(), fast.len()), (modes.len(), modes.len()));
 }
 
 #[test]

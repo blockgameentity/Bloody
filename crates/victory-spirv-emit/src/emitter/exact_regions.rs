@@ -124,7 +124,9 @@ pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, _io: &Io) ->
             st = super::wave_branches::wave_branches(p, st, &sites);
         }
     }
-    Ok(if super::whole_wave::enabled() { fresh_scalars(program, p, st) } else { st })
+    let settle = |st| if super::whole_wave::enabled() { fresh_scalars(program, p, st) } else { st };
+    let st = settle(st);
+    Ok(super::barrier_no_skip::retry(program, p, &st, settle).unwrap_or(st))
 }
 
 /// `st` with the regions entered by every lane whose scalar writes a lane that skipped them goes on

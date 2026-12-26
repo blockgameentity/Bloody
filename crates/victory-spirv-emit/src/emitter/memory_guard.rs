@@ -77,6 +77,9 @@ pub(crate) struct HelperFns {
     /// `VICTORY_TYPED_OUTLINE`: whole converting accesses, keyed `(bounded, d16, channels)` ([`super::typed_format_outline`]).
     pub typed_ld: [Option<Id>; 16],
     pub typed_st: [Option<Id>; 16],
+    /// `VICTORY_TYPED_ONCE`: `typed_ld` on a format decoded ahead, and that decode ([`super::typed_once`]).
+    pub typed_ld_once: [Option<Id>; 16],
+    pub typed_fmt_once: Option<Id>,
     pub guarded_load: [Option<Id>; 4],
     pub guarded_load_8: Option<Id>,
     pub guarded_load_16: Option<Id>,

@@ -72,6 +72,7 @@ impl Emitter<'_> {
             return Ok(());
         }
         let fn_id = *self.helpers.typed_ld[k].get_or_insert_with(|| b.id());
+        self.want_typed_once(b, k);
         let out = b.call(self.types.u32_4, fn_id, &args);
         let dest_regs = if a.d16 { n.div_ceil(2) } else { n };
         for j in 0..dest_regs {
@@ -132,7 +133,7 @@ impl Emitter<'_> {
     }
 
     /// Opens a helper `name(base, offset, [len], code, extra...) -> ret` and sets the bound.
-    fn open_typed_fn(&mut self, b: &mut Builder, fn_id: Id, name: &str, ret: Id, bounded: bool, extra: usize) -> (Function, Vec<Id>) {
+    pub(super) fn open_typed_fn(&mut self, b: &mut Builder, fn_id: Id, name: &str, ret: Id, bounded: bool, extra: usize) -> (Function, Vec<Id>) {
         let (u32_, u64_) = (self.types.u32_, b.int(64, false));
         let mut tys = vec![u64_, u32_];
         if bounded {
@@ -158,11 +159,12 @@ impl Emitter<'_> {
                 self.emit_typed_st_fn(b, id, bounded, d16, n);
             }
         }
+        self.emit_typed_once_fns(b);
         self.view_bound = None;
     }
 
     /// The helper's view: aligned here when the sites leave it to the callee.
-    fn helper_view(&mut self, b: &mut Builder, base_u64: Id, offset: Id) -> (Id, Id) {
+    pub(super) fn helper_view(&mut self, b: &mut Builder, base_u64: Id, offset: Id) -> (Id, Id) {
         if !align_in_callee() {
             return (base_u64, offset);
         }
@@ -199,9 +201,14 @@ impl Emitter<'_> {
         if !d16 {
             out[..n].copy_from_slice(&vals);
         } else {
-            let is_u = self.kind_is(b, p.kind, UINT);
-            let is_s = self.kind_is(b, p.kind, SINT);
-            let is_int = b.logical_or(self.types.bool_, is_u, is_s);
+            let is_int = match p.once {
+                Some(o) => self.once_flag(b, o.word, super::typed_once::INT),
+                None => {
+                    let is_u = self.kind_is(b, p.kind, UINT);
+                    let is_s = self.kind_is(b, p.kind, SINT);
+                    b.logical_or(self.types.bool_, is_u, is_s)
+                }
+            };
             let (ffff, sixteen) = (b.constant_u32(0xFFFF), b.constant_u32(16));
             for j in 0..n.div_ceil(2) {
                 let lo = vals[2 * j];

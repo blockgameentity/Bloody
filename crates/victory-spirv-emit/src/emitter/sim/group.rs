@@ -17,13 +17,16 @@
 //! instruction (the tangle). A unit runs until all its invocations wait at a
 //! workgroup barrier or have ended; then the next unit; when no unit can
 //! move, the barrier releases. An ended invocation beside a waiting one is
-//! a barrier in non-uniform control flow, recorded in [`Group::notes`].
+//! a barrier in non-uniform control flow, recorded in [`Group::notes`]; so are
+//! invocations waiting at different barrier instructions (or one instruction
+//! reached through different calls; loop trips are not told apart).
 
 use std::collections::HashMap;
 
 use super::Val;
 use super::mem::Hooks;
 use super::prep::{Prep, prepare};
+use super::race::Races;
 use super::step::{Event, Inv, Watch, step};
 
 /// What a workgroup run leaves behind.
@@ -38,7 +41,8 @@ pub struct Group {
     pub mesh: Vec<Option<(u32, u32)>>,
     /// `OpEmitVertex` snapshots of invocation 0 (geometry tests).
     pub emitted: Vec<HashMap<u32, Val>>,
-    /// Undefined behaviour seen: barriers some invocations never reach,
+    /// Undefined behaviour seen: barriers some invocations never reach or that
+    /// are not one instruction for all, races between subgroups (`race.rs`),
     /// a shuffle or broadcast of a lane outside the tangle.
     pub notes: Vec<String>,
     /// `(variable, BuiltIn)` of every decorated built-in variable.
@@ -106,7 +110,7 @@ pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: 
             inv.vars.insert(var, super::poison_of(&p.types, t, &mut seed));
         }
     }
-    let mut watch = Watch { subgroup: subgroup as usize, ..Watch::default() };
+    let mut watch = Watch { races: Races::new(subgroup as usize, invs.len()), ..Watch::default() };
     watch.undefined = shared.keys().filter(|v| !p.defined.contains(*v)).copied().collect();
     // Ready, waiting at a barrier, ended.
     #[derive(Clone, Copy, PartialEq)]
@@ -120,6 +124,7 @@ pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: 
     let unit = unit.max(1);
     let units = invs.len().div_ceil(unit);
     let mut released = 0usize;
+    let mut split_barriers = std::collections::HashSet::new();
     loop {
         let Some(u) = (0..units).find(|u| (u * unit..((u + 1) * unit).min(invs.len())).any(|k| state[k] == S::Ready))
         else {
@@ -131,8 +136,19 @@ pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: 
             if ended > 0 && notes.len() < 16 {
                 notes.push(format!("barrier {released}: {waiting} invocations wait, {ended} ended without it"));
             }
+            let mut waiters = (0..invs.len()).filter(|k| state[*k] == S::Barrier);
+            let first = waiters.next().expect("a waiting invocation");
+            if let Some(other) = waiters.find(|k| !invs[*k].position().eq(invs[first].position())) {
+                // The pc is past the barrier.
+                let (a, b) = (invs[first].pc - 1, invs[other].pc - 1);
+                if split_barriers.insert((a, b)) && notes.len() < 16 {
+                    notes.push(format!(
+                        "barrier: invocations wait at different barrier instructions (invocation {first} at instruction {a}, {other} at {b}, release {released})"
+                    ));
+                }
+            }
             released += 1;
-            watch.epoch += 1;
+            watch.races.barrier();
             state.iter_mut().filter(|s| **s == S::Barrier).for_each(|s| *s = S::Ready);
             continue;
         };

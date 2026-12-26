@@ -401,7 +401,7 @@ fn resolve_alias(alias: &HashMap<u32, u32>, mut id: u32) -> u32 {
 }
 
 /// Builds `(blocks, dom_children)` in strict O(N) time and memory (no O(N²) bitsets).
-fn build_dom_children(
+pub(super) fn build_dom_children(
     w: &[u32],
     insts: &[Inst],
     start: usize,

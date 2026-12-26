@@ -436,3 +436,86 @@ fn the_gfx_budget_defaults_to_150_kinstr_and_zero_or_junk_is_off() {
         assert_eq!(super::inline_auto::gfx_budget(), want, "{v:?}");
     }
 }
+
+/// Where [`Counters`] says the counter buffer is.
+const COUNTERS: u64 = 0x10_0000;
+const HASH: &str = "be45bb1201a39982";
+
+/// The root block with the counter buffer in its slot, and the words added to that buffer.
+#[derive(Default)]
+struct Counters(std::collections::BTreeMap<u64, u32>);
+
+impl sim::mem::Hooks for Counters {
+    fn storage(&mut self, _: u32, _: u32) -> Option<Vec<u64>> {
+        let mut block = vec![0; 64];
+        block[super::mesh_probe::SLOT as usize] = COUNTERS;
+        Some(block)
+    }
+    fn load(&mut self, address: u64, _: u32) -> u64 {
+        u64::from(self.0.get(&address).copied().unwrap_or(0))
+    }
+    fn store(&mut self, address: u64, _: u32, value: u64) {
+        self.0.insert(address, value as u32);
+    }
+    fn lane(&self) -> u32 {
+        0
+    }
+}
+
+/// Runs [`program`], allocating `(verts, prims)`, as one 64-thread workgroup of 32-lane subgroups:
+/// the counters it left by word of its bucket, its allocation and its positions.
+fn run_empty(alloc: (u32, u32), pos: [f32; 4]) -> (Vec<(u64, u32)>, Vec<Option<(u32, u32)>>, Vec<[u32; 4]>) {
+    let mut p = program(pos, true);
+    p.code[4..8].copy_from_slice(&(alloc.1 << 12 | alloc.0).to_le_bytes());
+    let tr = victory_shader::emit::with_program(HASH, || {
+        victory_shader::emit::with_host_max_wave(32, || crate::driver::translate_program(&p).expect("translates"))
+    });
+    if let Some(why) = crate::validate::validate(&tr.spirv).reason() {
+        panic!("invalid SPIR-V: {why}");
+    }
+    let lanes: Vec<_> = (0..64).map(|i| sim::group::builtins(i, [64, 1, 1], [0; 3], 32)).collect();
+    let mut memory = Counters::default();
+    let run = sim::group::run_group(&tr.spirv, &lanes, 32, 64, &mut memory);
+    let base = COUNTERS + u64::from(super::mesh_probe::bucket(HASH) * super::mesh_probe::WORDS) * 4;
+    let words = memory.0.iter().filter(|(_, v)| **v != 0).map(|(a, v)| ((a - base) / 4, *v)).collect();
+    let positions = run
+        .shared
+        .values()
+        .map(|v| {
+            let mut found = Vec::new();
+            vec4s(v, &mut found);
+            found
+        })
+        .max_by_key(Vec::len)
+        .unwrap_or_default();
+    (words, run.mesh, positions.into_iter().map(|p| p.map(f32::to_bits)).collect())
+}
+
+#[test]
+fn empty_counts_a_workgroup_once_and_changes_no_output() {
+    const LIVE: [f32; 4] = [0.5, -0.25, 0.5, 1.0];
+    const KILLED: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    // Words: 0 groups, 1 nothing allocated, 2 no triangle possible, 3 vertices, 4 primitives, 5 killed.
+    let cases: [((u32, u32), [f32; 4], &[(u64, u32)]); 6] = [
+        ((64, 20), LIVE, &[(0, 1), (3, 64), (4, 20)]),
+        ((0, 0), LIVE, &[(0, 1), (1, 1)]),
+        ((0, 5), LIVE, &[(0, 1), (1, 1), (4, 5)]),
+        ((5, 0), LIVE, &[(0, 1), (1, 1), (3, 5)]),
+        ((1, 1), LIVE, &[(0, 1), (2, 1), (3, 1), (4, 1)]),
+        ((4, 2), KILLED, &[(0, 1), (3, 4), (4, 2), (5, 4)]),
+    ];
+    for (alloc, pos, want) in cases {
+        // SAFETY: nextest runs each test in a process of its own.
+        unsafe { std::env::remove_var("VICTORY_MESH_PROBE") };
+        let (none, plain_alloc, plain) = run_empty(alloc, pos);
+        assert!(none.is_empty(), "off counts nothing: {none:?}");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_MESH_PROBE", "empty") };
+        let (words, probed_alloc, probed) = run_empty(alloc, pos);
+        assert_eq!(words, want, "{alloc:?} {pos:?}");
+        assert_eq!(plain_alloc, vec![Some(alloc); 64]);
+        assert_eq!(probed_alloc, plain_alloc);
+        assert_eq!(probed, plain, "the positions of {alloc:?}");
+        assert!(plain.len() >= 64, "the position output was found: {}", plain.len());
+    }
+}

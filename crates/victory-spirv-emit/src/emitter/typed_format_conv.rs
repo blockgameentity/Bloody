@@ -17,6 +17,7 @@ use victory_spirv::module::Id;
 
 use super::Emitter;
 use super::trans::Glsl;
+use super::typed_once as once;
 
 thread_local! {
     static FORCE_UF_SUBNORM_RTNE: Cell<Option<bool>> = const { Cell::new(None) };
@@ -52,6 +53,8 @@ pub(super) struct Parts {
     /// 0 = 8-bit, 1 = 16-bit, 2 = 10/10/10/2, 3 = 11/11/10 float.
     pub cls: Id,
     pub kind: Id,
+    /// The format decoded ahead of the load ([`super::typed_once`]); `kind` is not read then.
+    pub once: Option<once::Once>,
 }
 
 /// Static `(offset, bits)` of channel `k` for each class (index = class); `(0, 0)` = no such channel.
@@ -73,7 +76,7 @@ impl Emitter<'_> {
         let cls = b.bitwise_and(u32_, shifted, three);
         let k = b.shift_right_logical(u32_, code, four);
         let kind = b.bitwise_and(u32_, k, seven);
-        Parts { code, cnt, cls, kind }
+        Parts { code, cnt, cls, kind, once: None }
     }
 
     /// The constant of `vals[cls]`.
@@ -197,17 +200,28 @@ impl Emitter<'_> {
         let (u32_, i32_, f32_, bool_) = (self.types.u32_, self.types.i32_, self.types.f32_, self.types.bool_);
         let (zero, one, two, three) = (b.constant_u32(0), b.constant_u32(1), b.constant_u32(2), b.constant_u32(3));
         // Compute class and kind predicates once for all `n` channels.
-        let c0 = b.iequal(bool_, p.cls, zero);
-        let c1 = b.iequal(bool_, p.cls, one);
-        let c2 = b.iequal(bool_, p.cls, two);
-        let is_small = b.iequal(bool_, p.cls, three);
-        let is_sint = self.is_kind(b, p.kind, SINT);
-        let is_uint = self.is_kind(b, p.kind, UINT);
-        let is_snorm = self.is_kind(b, p.kind, SNORM);
-        let is_unorm = self.is_kind(b, p.kind, UNORM);
-        let is_unsigned = b.logical_or(bool_, is_unorm, is_uint);
-        let is_norm = b.logical_or(bool_, is_unorm, is_snorm);
-        let is_int = b.logical_or(bool_, is_uint, is_sint);
+        let [c0, c1, c2, is_small, is_unorm, is_unsigned, is_norm, is_int] = if let Some(o) = p.once {
+            let c1 = b.iequal(bool_, p.cls, one);
+            let is_small = b.iequal(bool_, p.cls, three);
+            let is_unsigned = self.once_flag(b, o.word, once::UNSIGNED);
+            let is_norm = self.once_flag(b, o.word, once::NORM);
+            let is_int = self.once_flag(b, o.word, once::INT);
+            // `c0`, `c2` and `is_unorm` only choose table values, which `o` holds: not read below.
+            [c1, c1, c1, is_small, is_norm, is_unsigned, is_norm, is_int]
+        } else {
+            let c0 = b.iequal(bool_, p.cls, zero);
+            let c1 = b.iequal(bool_, p.cls, one);
+            let c2 = b.iequal(bool_, p.cls, two);
+            let is_small = b.iequal(bool_, p.cls, three);
+            let is_sint = self.is_kind(b, p.kind, SINT);
+            let is_uint = self.is_kind(b, p.kind, UINT);
+            let is_snorm = self.is_kind(b, p.kind, SNORM);
+            let is_unorm = self.is_kind(b, p.kind, UNORM);
+            let is_unsigned = b.logical_or(bool_, is_unorm, is_uint);
+            let is_norm = b.logical_or(bool_, is_unorm, is_snorm);
+            let is_int = b.logical_or(bool_, is_uint, is_sint);
+            [c0, c1, c2, is_small, is_unorm, is_unsigned, is_norm, is_int]
+        };
         let bfe = |b: &mut Builder, op: victory_spirv::ops::Op, ty: Id, base: Id, off: Id, bits: Id| {
             let id = b.id();
             b.module().op(op, Some(ty), Some(id), &[base.0, off.0, bits.0]);
@@ -236,10 +250,14 @@ impl Emitter<'_> {
             b.select(f32_, c0, a, r)
         };
         // Channel 0 and channel 1 always share their bit width and norm divisor.
-        let bits0 = sel_u4(b, [8, 16, 10, 11]);
-        let mf0 = sel_f4(b, [255.0, 65535.0, 1023.0, 2047.0]);
-        let hm0 = sel_f4(b, [127.0, 32767.0, 511.0, 1023.0]);
-        let den0 = b.select(f32_, is_unorm, mf0, hm0);
+        let (bits0, den0) = if let Some(o) = p.once {
+            (self.once_field(b, o.word, once::WIDTH0), o.den[0])
+        } else {
+            let bits0 = sel_u4(b, [8, 16, 10, 11]);
+            let mf0 = sel_f4(b, [255.0, 65535.0, 1023.0, 2047.0]);
+            let hm0 = sel_f4(b, [127.0, 32767.0, 511.0, 1023.0]);
+            (bits0, b.select(f32_, is_unorm, mf0, hm0))
+        };
         let w0_i = b.bitcast(i32_, w[0]);
         let mut raws = Vec::with_capacity(n);
         let mut signeds = Vec::with_capacity(n);
@@ -256,22 +274,34 @@ impl Emitter<'_> {
             // Only the 16-bit class stores channels 2 and 3 in the element's second dword.
             let src23 = b.select(u32_, c1, w[1], w[0]);
             let src23_i = b.bitcast(i32_, src23);
-            let off2 = sel_u4(b, [16, 0, 20, 22]);
-            let bits2 = sel_u3(b, [8, 16, 10]);
+            let (off2, bits2) = match p.once {
+                Some(o) => (self.once_field(b, o.word, once::OFF2), self.once_field(b, o.word, once::WIDTH2)),
+                None => (sel_u4(b, [16, 0, 20, 22]), sel_u3(b, [8, 16, 10])),
+            };
             raws.push(bfe(b, victory_spirv::ops::Op::BitFieldUExtract, u32_, src23, off2, bits2));
             signeds.push(bfe(b, victory_spirv::ops::Op::BitFieldSExtract, i32_, src23_i, off2, bits2));
-            let mf2 = sel_f3(b, [255.0, 65535.0, 1023.0]);
-            let hm2 = sel_f3(b, [127.0, 32767.0, 511.0]);
-            dens.push(b.select(f32_, is_unorm, mf2, hm2));
+            dens.push(if let Some(o) = p.once {
+                o.den[1]
+            } else {
+                let mf2 = sel_f3(b, [255.0, 65535.0, 1023.0]);
+                let hm2 = sel_f3(b, [127.0, 32767.0, 511.0]);
+                b.select(f32_, is_unorm, mf2, hm2)
+            });
             if n >= 4 {
                 // `R11G11B10` (class 3) has only 3 channels, so channel 3 is always masked off by `present`.
-                let off3 = sel_u3(b, [24, 16, 30]);
-                let bits3 = sel_u3(b, [8, 16, 2]);
+                let (off3, bits3) = match p.once {
+                    Some(o) => (self.once_field(b, o.word, once::OFF3), self.once_field(b, o.word, once::WIDTH3)),
+                    None => (sel_u3(b, [24, 16, 30]), sel_u3(b, [8, 16, 2])),
+                };
                 raws.push(bfe(b, victory_spirv::ops::Op::BitFieldUExtract, u32_, src23, off3, bits3));
                 signeds.push(bfe(b, victory_spirv::ops::Op::BitFieldSExtract, i32_, src23_i, off3, bits3));
-                let mf3 = sel_f3(b, [255.0, 65535.0, 3.0]);
-                let hm3 = sel_f3(b, [127.0, 32767.0, 1.0]);
-                dens.push(b.select(f32_, is_unorm, mf3, hm3));
+                dens.push(if let Some(o) = p.once {
+                    o.den[2]
+                } else {
+                    let mf3 = sel_f3(b, [255.0, 65535.0, 3.0]);
+                    let hm3 = sel_f3(b, [127.0, 32767.0, 1.0]);
+                    b.select(f32_, is_unorm, mf3, hm3)
+                });
             }
         }
         // Pack R11G11B10 fields into positive f16 pairs so f16 and R11G11B10 share 1-2 `UnpackHalf2x16` ops.

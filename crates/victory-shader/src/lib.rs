@@ -12,6 +12,7 @@ pub mod bvh;
 pub mod bvh_miss;
 pub mod dxbc;
 pub mod dxil;
+pub mod effects;
 pub mod emit;
 pub mod float_mode;
 pub mod guard_dir;

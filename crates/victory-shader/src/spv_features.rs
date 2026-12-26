@@ -36,6 +36,9 @@ pub mod support {
     /// `VK_KHR_ray_query` with `VK_KHR_acceleration_structure`; counted only
     /// under `VICTORY_BVH_RAY_QUERY`, so without it no cache key changes.
     pub const RAY_QUERY: u32 = 1 << 6;
+    /// `vulkanMemoryModel` with `vulkanMemoryModelDeviceScope`; counted only under
+    /// `VICTORY_VK_MEMORY_MODEL`, so without it no cache key changes.
+    pub const VULKAN_MEMORY_MODEL: u32 = 1 << 7;
     /// Set whenever a backend stated the support ("stated: nothing" differs from "never stated").
     pub const STATED: u32 = 1 << 31;
     /// RTX 4090, device features (`vulkaninfo`, 2026-12-16): everything.
@@ -110,6 +113,11 @@ pub fn features() -> u32 {
     });
     let raw = if no_narrow { raw & !support::NARROW_STORES } else { raw };
     let raw = if crate::emit::bvh_ray_query() { raw } else { raw & !support::RAY_QUERY };
+    let raw = if raw & support::VULKAN_MEMORY_MODEL == 0 || crate::emit::vk_memory_model() {
+        raw
+    } else {
+        raw & !support::VULKAN_MEMORY_MODEL
+    };
     mask(raw, no_reconv, no_quad, no_deriv)
 }
 
@@ -161,6 +169,18 @@ mod tests {
             with_features(NVIDIA_4090, key_suffix),
             with_features(STATED | MAXIMAL_RECONVERGENCE, key_suffix)
         );
+    }
+
+    #[test]
+    fn the_memory_model_counts_only_under_its_switch() {
+        let bits = NVIDIA_4090 | VULKAN_MEMORY_MODEL;
+        // SAFETY: nextest gives every test a process of its own.
+        unsafe { std::env::remove_var("VICTORY_VK_MEMORY_MODEL") };
+        assert_eq!(with_features(bits, key_suffix), "-sf3f");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_VK_MEMORY_MODEL", "1") };
+        assert_eq!(with_features(bits, key_suffix), "-sfbf");
+        assert_eq!(with_features(NVIDIA_4090, key_suffix), "-sf3f", "a device without it keeps its key");
     }
 
     #[test]

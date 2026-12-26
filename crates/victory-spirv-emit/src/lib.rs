@@ -43,6 +43,7 @@ pub mod symbol;
 pub mod undef_check;
 pub mod validate;
 pub mod validate_ffi;
+pub(crate) mod vk_memory;
 
 pub mod shader;
 

@@ -36,7 +36,7 @@ pub(crate) fn min_instructions() -> usize {
 
 /// Whether `name` (an `OpName` literal, NUL included) is one of the pinned typed bodies.
 pub(crate) fn is_typed_body(name: &[u8]) -> bool {
-    name.starts_with(b"typed_ld\0") || name.starts_with(b"typed_st\0")
+    name.starts_with(b"typed_ld\0") || name.starts_with(b"typed_ld_once\0") || name.starts_with(b"typed_st\0")
 }
 
 /// Whether `spirv` is a compute module big enough to pin its typed bodies.

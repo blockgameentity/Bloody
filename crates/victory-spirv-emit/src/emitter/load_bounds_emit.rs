@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 
+use victory_shader::guard_flat::{ZEROS_AT, ZEROS_BYTES};
 use victory_shader::ir::{Inst, Reg};
 use victory_shader::resource::Address;
 use victory_spirv::Id;
@@ -12,8 +13,11 @@ use super::Emitter;
 use super::load_bounds::{Bound, FIELD_LIM4, Len, Raw, UNBOUNDED};
 use super::memory_guard::{MIN_DEVICE_ADDRESS, VIEW_TAG};
 use super::smem_bounds::SmemMode;
+use super::untagged::Mode as UntaggedMode;
 use super::view_direct::SlotRecord;
 use crate::Error;
+
+const _: () = assert!(ZEROS_AT.is_multiple_of(16) && ZEROS_BYTES >= 32);
 
 impl<'a> Emitter<'a> {
     /// `s_buffer_load_*` of `n` dwords through a table view at byte `offset`
@@ -110,31 +114,67 @@ impl<'a> Emitter<'a> {
         let out_var = self.new_variable(b, ret_ty);
         b.store(out_var, default_ret);
         let min_addr = b.constant_u64(MIN_DEVICE_ADDRESS);
-        let live = b.uge(bool_, table_u64, min_addr);
-        let ok = match self.ptr_check {
-            None => live,
-            Some(check) => {
-                // Tag (+0), byte length (+12), address (+16..+24), stride (+24..+28).
-                let inside = if with_reach {
-                    self.table_slot_fits(b, table_off, params[3])
-                } else {
-                    self.ptr_check_admits(b, check, table_u64, table_off, 28)
-                };
-                b.logical_and(bool_, live, inside)
-            }
-        };
         let then_label = b.reserve_label().label;
         let merge_label = b.reserve_label().label;
         let (then_block, merge_block) = (b.at(then_label), b.at(merge_label));
-        b.selection_merge(merge_block, 0);
-        b.branch_conditional(ok, then_block, merge_block);
+        let redirect_regs = self.resolve_redirect_on().then_some(self.guard_regs).flatten();
+        let (ok, zeros) = if let Some(regs) = redirect_regs {
+            // A zero or low guard header has no zero page at `header + ZEROS_AT`: skip the redirect and
+            // return defaults instead of dereferencing `0 + ZEROS_AT`.
+            let header = b.load(u64_, regs.header);
+            let has_header = b.uge(bool_, header, min_addr);
+            b.selection_merge(merge_block, 0);
+            b.branch_conditional(has_header, then_block, merge_block);
 
-        b.label(then_label);
-        self.block = then_label;
-        let array = self.physical_array(b);
-        let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
-        let base = self.direct_ptr(b, ptr_ty, table_u64);
-        let SlotRecord { tag, byte_len, lo, hi, stride: raw_stride } = self.slot_record(b, base, table_u64, table_off);
+            b.label(then_label);
+            self.block = then_label;
+            let live = b.uge(bool_, table_u64, min_addr);
+            let ok = match self.ptr_check {
+                None => live,
+                Some(check) => {
+                    // Tag (+0), byte length (+12), address (+16..+24), stride (+24..+28).
+                    let inside = if with_reach {
+                        self.table_slot_fits(b, table_off, params[3])
+                    } else {
+                        self.ptr_check_admits(b, check, table_u64, table_off, 28)
+                    };
+                    b.logical_and(bool_, live, inside)
+                }
+            };
+            let zeros_off = b.constant_u64(ZEROS_AT as u64);
+            let zeros = b.iadd(u64_, header, zeros_off);
+            (ok, Some(zeros))
+        } else {
+            let live = b.uge(bool_, table_u64, min_addr);
+            let ok = match self.ptr_check {
+                None => live,
+                Some(check) => {
+                    // Tag (+0), byte length (+12), address (+16..+24), stride (+24..+28).
+                    let inside = if with_reach {
+                        self.table_slot_fits(b, table_off, params[3])
+                    } else {
+                        self.ptr_check_admits(b, check, table_u64, table_off, 28)
+                    };
+                    b.logical_and(bool_, live, inside)
+                }
+            };
+            b.selection_merge(merge_block, 0);
+            b.branch_conditional(ok, then_block, merge_block);
+
+            b.label(then_label);
+            self.block = then_label;
+            (ok, None)
+        };
+        let (record, base) = match zeros {
+            Some(zeros) => (self.slot_halves_redirect(b, table_u64, table_off, ok, zeros), None),
+            None => {
+                let array = self.physical_array(b);
+                let ptr_ty = b.pointer(StorageClass::PhysicalStorageBuffer, array);
+                let base = self.direct_ptr(b, ptr_ty, table_u64);
+                (self.slot_record(b, base, table_u64, table_off), Some(base))
+            }
+        };
+        let SlotRecord { tag, byte_len, lo, hi, stride: raw_stride } = record;
         let want = b.constant_u32(VIEW_TAG);
         let is_view = b.iequal(bool_, tag, want);
         let fmt_code = self.format_code_from_word(b, is_view, raw_stride);
@@ -145,7 +185,11 @@ impl<'a> Emitter<'a> {
         let hi_shifted = b.shift_left(u64_, hi64, shift);
         let dev_addr = b.bitwise_or(u64_, lo64, hi_shifted);
         let dev_addr = self.title_address(b, dev_addr);
-        let untagged = self.untagged_base(b, base, table_off, table_u64);
+        // `resolve_redirect_on` guarantees `untagged_mode() == UntaggedMode::Zero`.
+        let untagged = match base {
+            Some(base) => self.untagged_base(b, base, table_off, table_u64),
+            None => zero64,
+        };
         let addr = b.select(u64_, is_view, dev_addr, untagged);
         let has_stride = b.inotequal(bool_, stamped, zero32);
         let stamped_view = b.logical_and(bool_, is_view, has_stride);
@@ -157,6 +201,9 @@ impl<'a> Emitter<'a> {
         let len = b.select(u32_, bounded, byte_len, unb);
         let three = b.constant_u32(3);
         let lim = self.less_or_zero(b, len, three);
+        // Under signed bounds, `less_or_zero(UNBOUNDED, 3)` is `0x7fff_fffc` while refusal returns
+        // `UNBOUNDED - 3` (`0xffff_fffc`): keep field 3 exact on `!ok`.
+        let lim = if zeros.is_some() { b.select(u32_, ok, lim, unb_lim) } else { lim };
         let keep = b.constant_u32(!3);
         let lim4 = b.bitwise_and(u32_, len, keep);
         // This body is emitted after `main`, so whether any call site reads the element count is
@@ -181,6 +228,20 @@ impl<'a> Emitter<'a> {
         b.return_value(result);
         b.end_function(function);
     }
+
+    fn resolve_redirect_on(&self) -> bool {
+        resolve_redirect_enabled()
+            && super::zero_redirect::enabled()
+            && self.guard_flat()
+            && super::wide_loads::enabled()
+            && self.untagged_mode() == UntaggedMode::Zero
+    }
+}
+
+/// `VICTORY_RESOLVE_REDIRECT=1` (opt-in, off by default): `resolve_table_bounds{_root}` redirects
+/// refused slot reads to `header + ZEROS_AT` instead of branching on `ok`.
+pub(crate) fn resolve_redirect_enabled() -> bool {
+    FORCE_RESOLVE_REDIRECT.with(Cell::get).unwrap_or_else(|| std::env::var_os("VICTORY_RESOLVE_REDIRECT").is_some_and(|v| v == "1"))
 }
 
 /// `VICTORY_BOUNDS_ROOT` (default on, `0` = the call takes the table's loaded address): a load
@@ -191,11 +252,17 @@ pub(crate) fn root_enabled() -> bool {
 
 thread_local! {
     static FORCE_ROOT: Cell<Option<bool>> = const { Cell::new(None) };
+    static FORCE_RESOLVE_REDIRECT: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn force_root(on: Option<bool>) {
     FORCE_ROOT.with(|f| f.set(on));
+}
+
+#[cfg(test)]
+pub(crate) fn force_resolve_redirect(on: Option<bool>) {
+    FORCE_RESOLVE_REDIRECT.with(|f| f.set(on));
 }
 
 impl Emitter<'_> {
@@ -244,3 +311,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_resolve_redirect.rs"]
+mod redirect_tests;

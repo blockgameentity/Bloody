@@ -34,26 +34,22 @@ impl<'a> Emitter<'a> {
             self.mesh_sync,
         ) {
             // Guard against writing any mesh output before `OpSetMeshOutputsEXT`
-            // has executed (`mesh_sync[2] == 2`) or past the actual allocated
+            // has executed (the lane's `mesh_allocated`) or past the actual allocated
             // `(verts, prims)` counts (`mesh_sync[0]`, `mesh_sync[1]`): on
             // NVIDIA hardware, writing out-of-bounds meshlet slots or triangle
             // vertex indices >= `verts` corrupts the mesh output buffer (Xid 32).
             let wg_ptr = b.pointer(victory_spirv::enums::StorageClass::Workgroup, u32_);
             let c0 = b.constant_u32(0);
             let c1 = b.constant_u32(1);
-            let c2 = b.constant_u32(2);
             let p_verts = b.access_chain(wg_ptr, sync, &[c0]);
             let p_prims = b.access_chain(wg_ptr, sync, &[c1]);
-            let p_state = b.access_chain(wg_ptr, sync, &[c2]);
             let actual_v = b.load(u32_, p_verts);
             let actual_p = b.load(u32_, p_prims);
-            let alloc_state = b.load(u32_, p_state);
             // Structured: the alloc point precedes every export, so the counts
             // read here are the allocated ones (zero if never sent).
-            let allocated = if self.machine.is_some() {
-                b.iequal(bool_, alloc_state, c2)
-            } else {
-                b.constant_bool(true)
+            let allocated = match self.machine.and_then(|m| m.mesh_allocated) {
+                Some(flag) => b.load(bool_, flag),
+                None => b.constant_bool(true),
             };
             let limit = if is_prim { actual_p } else { actual_v };
             let idx_ok = b.ult(bool_, local_idx, limit);

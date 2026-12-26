@@ -64,18 +64,42 @@ impl Emitter<'_> {
         b.bitwise_and(u64_, address, mask)
     }
 
-    /// The record at `table_u64 + table_off`, in two loads of 16 bytes.
-    pub(super) fn slot_halves(&mut self, b: &mut Builder, table_u64: Id, table_off: Id) -> SlotRecord {
+    /// Loads both 16-byte halves of a descriptor slot from 16-byte aligned address `at`.
+    fn load_slot_halves(&mut self, b: &mut Builder, at: Id) -> SlotRecord {
         let (u32_, u64_) = (self.types.u32_, b.int(64, false));
-        let off = b.uconvert(u64_, table_off);
-        let at = b.iadd(u64_, table_u64, off);
-        let at = self.row_floor(b, at);
         let sixteen = b.constant_u64(16);
         let upper = b.iadd(u64_, at, sixteen);
-        let [first, second] = [at, upper].map(|at| self.load_wide(b, u32_, at, 4));
+        let [first, second] = [at, upper].map(|addr| self.load_wide(b, u32_, addr, 4));
         let [tag, byte_len] = [0, 3].map(|k| b.composite_extract(u32_, first, k));
         let [lo, hi, stride] = [0, 1, 2].map(|k| b.composite_extract(u32_, second, k));
         SlotRecord { tag, byte_len, lo, hi, stride }
+    }
+
+    /// The record at `table_u64 + table_off`, in two loads of 16 bytes.
+    pub(super) fn slot_halves(&mut self, b: &mut Builder, table_u64: Id, table_off: Id) -> SlotRecord {
+        let u64_ = b.int(64, false);
+        let off = b.uconvert(u64_, table_off);
+        let at = b.iadd(u64_, table_u64, off);
+        let at = self.row_floor(b, at);
+        self.load_slot_halves(b, at)
+    }
+
+    /// The record at `table_u64 + table_off` when `ok`, else from the zero page at `zeros`
+    /// (both 16-byte aligned), in two loads of 16 bytes without branching on `ok`.
+    pub(super) fn slot_halves_redirect(
+        &mut self,
+        b: &mut Builder,
+        table_u64: Id,
+        table_off: Id,
+        ok: Id,
+        zeros: Id,
+    ) -> SlotRecord {
+        let u64_ = b.int(64, false);
+        let off = b.uconvert(u64_, table_off);
+        let at = b.iadd(u64_, table_u64, off);
+        let at = self.row_floor(b, at);
+        let at = b.select(u64_, ok, at, zeros);
+        self.load_slot_halves(b, at)
     }
 
     /// `n` dwords at `base + offset`, `offset % 16 == row` and `base` a constant buffer's: one value of up to four, or

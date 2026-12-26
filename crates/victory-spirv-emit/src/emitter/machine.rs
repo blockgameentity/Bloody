@@ -133,6 +133,10 @@ pub(crate) struct Machine {
     /// `compute_sync_step` (`-1` initially), `Some` only when `compute_sync`
     /// is active.
     pub last_barrier_block: Option<Id>,
+    /// Per-lane `bool`: `OpSetMeshOutputsEXT` has run. Every lane sets it in
+    /// the same uniform allocation block, so all lanes agree on it.
+    /// `Some` only for `Stage::Mesh`.
+    pub mesh_allocated: Option<Id>,
 }
 
 impl<'a> Emitter<'a> {
@@ -175,6 +179,12 @@ impl<'a> Emitter<'a> {
             let v = self.new_variable(b, self.types.i32_);
             let neg1 = b.constant_i32(-1);
             b.store(v, neg1);
+            v
+        });
+        let mesh_allocated = is_mesh.then(|| {
+            let v = self.new_variable(b, self.types.bool_);
+            let f = b.constant_bool(false);
+            b.store(v, f);
             v
         });
         if is_mesh {
@@ -244,6 +254,7 @@ impl<'a> Emitter<'a> {
             plain,
             at_barrier,
             last_barrier_block,
+            mesh_allocated,
         }
     }
 
@@ -434,6 +445,12 @@ impl<'a> Emitter<'a> {
         let verts = b.load(u32_, p0);
         let prims = b.load(u32_, p1);
         self.set_mesh_outputs(b, verts, prims);
+        // From here every lane skips a repeated message, so the counts stay
+        // the allocated ones and state 1 never comes back.
+        if let Some(allocated) = machine.mesh_allocated {
+            let t = b.constant_bool(true);
+            b.store(allocated, t);
+        }
         let mark_blk = b.reserve_label();
         let mark_done = b.reserve_label();
         b.selection_merge(mark_done, 0);

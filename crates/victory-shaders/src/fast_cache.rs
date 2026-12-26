@@ -92,6 +92,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
+    // `1`: sampler heap descriptors are read from the heap, not from root table 0 (`victory_shader::emit::sampler_heap`).
+    "VICTORY_SAMPLER_HEAP",
     // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare / carry-out keeps stale mask bits (`guard`).
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).
@@ -124,6 +126,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_TYPED_OUTLINE",
     "VICTORY_TYPED_ALIGN_CALLEE",
     "VICTORY_TYPED_HOIST",
+    // `1`: a loop- or program-constant typed view's format is decoded once, not per load (`emitter/typed_once.rs`).
+    "VICTORY_TYPED_ONCE",
     "VICTORY_TYPED_UNSWITCH",
     "VICTORY_TYPED_UNSWITCH_MAX",
     "VICTORY_TYPED_UNSWITCH_CODES",
@@ -158,9 +162,13 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_CHEAP_BOUNDS",
     "VICTORY_WIDE_LOADS",
     "VICTORY_GUARD_FLAT",
+    "VICTORY_VK_MEMORY_MODEL",
+    "VICTORY_BOUNDS_UNSWITCH",
     "VICTORY_KNOWN_RANGE",
     "VICTORY_ZERO_REDIRECT",
     "VICTORY_ZERO_REDIRECT_MIN",
+    "VICTORY_READ_LOAD_CSE",
+    "VICTORY_RESOLVE_REDIRECT",
     "VICTORY_REACH_SPLIT",
     "VICTORY_REACH_FUSE",
     "VICTORY_GUARD_INLINE_BUDGET",
@@ -174,6 +182,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_GVN_SMEM",
     "VICTORY_BARRIER_SCALAR_CMP",
     "VICTORY_BARRIER_UNIFORM_VALU",
+    "VICTORY_BARRIER_NO_SKIP",
     "VICTORY_GVN_LATE",
     "VICTORY_ROTATED_LOOPS",
     "VICTORY_RESOLVE_LICM",
@@ -244,6 +253,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LITERAL_MASK",
     // `0`: V# dword 2 / T# words 1..=5 from a table slot are memory's, not count / shape (`counted_views.rs`, `tsharp.rs`).
     "VICTORY_COUNTED_VIEWS", "VICTORY_TSHARP_FIELDS",
+    // `1`: proven f32-only `s_buffer_load_dwordx8` constants are not rewritten as T#s (`tsharp_reads.rs`).
+    "VICTORY_TSHARP_CONSTANTS",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
     "VICTORY_CODE_PATCH",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
@@ -512,7 +523,7 @@ pub(crate) fn load_in(dir: &std::path::Path, hash: &str) -> Option<CachedSpirv> 
         let mut file = std::fs::File::open(entry_path(dir, hash)).ok()?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
-        victory_core::pagecache::drop_file(&file);
+        victory_core::pagecache::drop_file_later(file, bytes.len() as u64);
         bytes
     };
     decode_zstd(&bytes).ok()

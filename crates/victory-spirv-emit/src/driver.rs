@@ -459,6 +459,7 @@ fn assemble<'a>(
     };
     let spirv = crate::emitter::post_licm::finish_all(
         emitter.stage(),
+        p,
         spirv,
         &roles,
         &protected,
@@ -467,6 +468,8 @@ fn assemble<'a>(
         |name| t.tick(name),
     );
     t.tick("inline");
+    // The interlock orders memory by rules of its own: such a program keeps the GLSL450 model.
+    let spirv = if interlock { spirv } else { crate::vk_memory::apply(program, p, spirv) };
     (spirv, emitter)
 }
 

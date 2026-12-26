@@ -7,6 +7,8 @@
 //! - `wcull:far`: also a vertex outside `FAR * |w|` in x or y.
 //! - `count`: the counters of `naninit` below, without its writes (the program draws as it
 //!   would).
+//! - `empty`: counts the workgroups that emit nothing ([`EMPTY_FIELDS`]), five adds per workgroup, and
+//!   changes no output.
 //! - `naninit`: at the allocation (`OpSetMeshOutputsEXT`) every vertex slot
 //!   below the allocated count gets a NaN position. Primitive slots always
 //!   start with a degenerate triangle. A real export later
@@ -53,6 +55,8 @@ pub const SLOT: u32 = 61;
 pub const BUCKETS: u32 = 4096;
 /// `u32` counters per bucket (see the module doc for each mode's four).
 pub const WORDS: u32 = 196;
+/// Words 0.. of a bucket under `empty`, in order (`victory_vulkan::mesh_probe::empty::FIELDS`).
+pub const EMPTY_FIELDS: [&str; 6] = ["groups", "zero_groups", "dummy_groups", "verts", "prims", "killed_verts"];
 /// `|w|` below this is degenerate.
 pub const EPS: f32 = 1e-5;
 /// `|x|` or `|y|` beyond `FAR * |w|` is far off screen.
@@ -67,6 +71,8 @@ pub enum Probe {
     /// `count`: every counter `naninit` keeps (and the seed comparison), without the NaN and
     /// degenerate-triangle writes: the program draws what it drew.
     Count,
+    /// `empty`: workgroups by what they allocated, and the vertices exported at `(0, 0, 0, 1)`.
+    Empty,
 }
 
 pub fn parse(v: Option<&str>) -> Probe {
@@ -75,6 +81,7 @@ pub fn parse(v: Option<&str>) -> Probe {
         Some("wcull:far") => Probe::WCullFar,
         Some("naninit") => Probe::NanInit,
         Some("count") => Probe::Count,
+        Some("empty") => Probe::Empty,
         _ => Probe::Off,
     }
 }
@@ -118,7 +125,10 @@ impl Emitter<'_> {
             self.mesh_probe_add(b, &adds);
             return self.mesh_cull_position(b, value, parts);
         }
-        if mode == Probe::Off {
+        if mode == Probe::Empty {
+            self.mesh_empty_killed(b, parts);
+        }
+        if matches!(mode, Probe::Off | Probe::Empty) {
             return self.mesh_cull_position(b, value, parts);
         }
         if parts.len() != 4 {
@@ -195,6 +205,10 @@ impl Emitter<'_> {
     /// position in every vertex slot this invocation owns (`LocalInvocationIndex +
     /// k * threads`), and invocation 0 counts the allocation.
     pub(crate) fn mesh_naninit(&mut self, b: &mut Builder, verts: Id, prims: Id) {
+        if probe() == Probe::Empty {
+            self.mesh_empty_allocated(b, verts, prims);
+            return;
+        }
         if !counting() {
             return;
         }
@@ -257,6 +271,57 @@ impl Emitter<'_> {
             e.mesh_probe_add(b, &adds);
         });
         self.flush_and_clear_ssa(b);
+    }
+
+    /// `empty`, right after the allocation: invocation 0 counts the workgroup by its counts.
+    fn mesh_empty_allocated(&mut self, b: &mut Builder, verts: Id, prims: Id) {
+        let Some(idx_row) = self.interface.builtin(victory_spirv::enums::BuiltIn::LocalInvocationIndex).copied() else {
+            return;
+        };
+        let (u32_, bool_) = (self.types.u32_, self.types.bool_);
+        self.flush_and_clear_ssa(b);
+        let lid = b.load(u32_, idx_row.variable.id);
+        let zero = b.constant_u32(0);
+        let first = b.iequal(bool_, lid, zero);
+        self.mesh_probe_if(b, first, |b, e| {
+            let (one, three) = (b.constant_u32(1), b.constant_u32(3));
+            let no_verts = b.iequal(bool_, verts, zero);
+            let no_prims = b.iequal(bool_, prims, zero);
+            let nothing = b.logical_or(bool_, no_verts, no_prims);
+            // One or two vertices are no triangle: the title's (1, 1) with a null primitive.
+            let few = b.ult(bool_, verts, three);
+            let something = b.logical_not(bool_, nothing);
+            let dummy = b.logical_and(bool_, few, something);
+            let nothing_n = b.select(u32_, nothing, one, zero);
+            let dummy_n = b.select(u32_, dummy, one, zero);
+            e.mesh_probe_add(
+                b,
+                &[
+                    (Word::At(0), one),
+                    (Word::At(1), nothing_n),
+                    (Word::At(2), dummy_n),
+                    (Word::At(3), verts),
+                    (Word::At(4), prims),
+                ],
+            );
+        });
+        self.flush_and_clear_ssa(b);
+    }
+
+    /// `empty`: counts a vertex exported at `(0, 0, 0, 1)`, where the title puts a hidden instance.
+    fn mesh_empty_killed(&mut self, b: &mut Builder, parts: &[Id]) {
+        let &[x, y, z, w] = parts else { return };
+        let bool_ = self.types.bool_;
+        let (zero, one) = (b.constant_f32(0.0), b.constant_f32(1.0));
+        let mut killed = b.ford_equal(bool_, w, one);
+        for c in [x, y, z] {
+            let at_zero = b.ford_equal(bool_, c, zero);
+            killed = b.logical_and(bool_, killed, at_zero);
+        }
+        self.mesh_probe_if(b, killed, |b, e| {
+            let one = b.constant_u32(1);
+            e.mesh_probe_add(b, &[(Word::At(5), one)]);
+        });
     }
 
     /// `body` in a selection on `cond`.
@@ -351,6 +416,7 @@ mod tests {
         assert_eq!(parse(Some("wcull:far")), Probe::WCullFar);
         assert_eq!(parse(Some("naninit")), Probe::NanInit);
         assert_eq!(parse(Some("count")), Probe::Count);
+        assert_eq!(parse(Some("empty")), Probe::Empty);
         assert_eq!(bucket("0000000000001001"), 1);
         assert_eq!(bucket("be45bb1201a39982"), (0xbe45bb1201a39982u64 % 4096) as u32);
         assert_eq!(bucket("be45bb1201a39982ffff"), bucket("be45bb1201a39982"), "only 16 digits count");

@@ -155,10 +155,9 @@ impl Module {
         // every `OpConvertUToPtr` need `Int64` (SPIR-V: "Using a 64-bit
         // integer type requires the Int64 capability").
         builder.capability(Capability::Int64);
-        // The addressing model is the physical one; the memory model stays
-        // GLSL 450's, because `VulkanMemoryModel` needs SPIR-V 1.5 and
-        // Vulkan 1.2 ("not allowed by Vulkan 1.1"). Physical addressing does
-        // not require it.
+        // The addressing model is the physical one; the memory model is
+        // GLSL 450's, which every device takes. `VICTORY_VK_MEMORY_MODEL`
+        // rewrites the finished module for Vulkan's (`crate::vk_memory`).
         // The Vulkan 1.2 promotion, not the EXT original: declaring
         // `SPV_EXT_physical_storage_buffer` makes the module require
         // `VK_EXT_buffer_device_address` specifically, and that extension may

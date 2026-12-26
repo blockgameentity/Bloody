@@ -4,10 +4,14 @@
 use super::gvn::Roles;
 use super::licm::Hoisted;
 use crate::module::Stage;
+use victory_shader::ir::Program;
 
-/// The hoist and the rest of the pipeline, to the finished module. `licm` is whether the hoist is on.
+/// The hoist and the rest of the pipeline, to the finished module. `licm` is whether the hoist is on;
+/// `program` is the decoded native program, for what the module no longer says about it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_all(
     stage: Stage,
+    program: &Program,
     spirv: Vec<u8>,
     roles: &Roles,
     protected: &victory_spirv::det::HashSet<u32>,
@@ -17,18 +21,18 @@ pub(crate) fn finish_all(
 ) -> Vec<u8> {
     if !licm {
         tick("licm");
-        return finish(stage, spirv, roles, protected, interlock, false);
+        return finish(stage, program, spirv, roles, protected, interlock, false);
     }
     let hoisted = super::licm::variants(spirv, roles);
     tick("licm");
     match hoisted {
-        Hoisted::One(m) => finish(stage, m, roles, protected, interlock, true),
+        Hoisted::One(m) => finish(stage, program, m, roles, protected, interlock, true),
         // `VICTORY_LICM_VARS=auto`: both builds finish, and the finished modules are compared (a resolve
         // call becomes its loads only once the guard helpers are inlined).
         Hoisted::Two { plain, vars } => {
             let (plain, vars) = (
-                finish(stage, plain, roles, protected, interlock, true),
-                finish(stage, vars, roles, protected, interlock, true),
+                finish(stage, program, plain, roles, protected, interlock, true),
+                finish(stage, program, vars, roles, protected, interlock, true),
             );
             super::licm_cost::pick(plain, vars)
         }
@@ -38,6 +42,7 @@ pub(crate) fn finish_all(
 /// The passes after the hoist; `hoisted`: the hoist ran, so the lane-condition pass runs again.
 fn finish(
     stage: Stage,
+    program: &Program,
     mut spirv: Vec<u8>,
     roles: &Roles,
     protected: &victory_spirv::det::HashSet<u32>,
@@ -48,6 +53,7 @@ fn finish(
         super::compute_opt::apply_lca(stage, &mut spirv, roles);
     }
     super::typed_unswitch::apply(&mut spirv, &roles.format_word, &roles.format_extracts);
+    super::typed_once::apply(&mut spirv, roles);
     if super::dead_calls::enabled() {
         spirv = super::dead_calls::run(spirv);
     }
@@ -94,8 +100,12 @@ fn finish(
     super::private_promote::apply(&mut spirv);
     super::late_gvn::apply(&mut spirv);
     super::known_range::apply(&mut spirv);
+    super::bounds_unswitch::apply(&mut spirv);
     super::cfg_simplify::apply(&mut spirv);
     super::zero_redirect::apply(&mut spirv);
+    if !super::read_load_cse::wants_fresh(program) {
+        super::read_load_cse::apply(&mut spirv);
+    }
     super::call_free::apply(stage, &mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {

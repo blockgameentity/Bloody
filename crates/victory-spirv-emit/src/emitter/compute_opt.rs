@@ -11,6 +11,9 @@
 //! 4. `inline_auto::pinned_ids`: keeps `ptr_check_search` `DontInline` for compute
 //!    shaders unless `VICTORY_GUARD_SPLIT_SEARCH=0`, avoiding huge loop/helper bloat.
 //!
+//! `VICTORY_COMPUTE_OPT=pixel` (off by default) is a separate mode for pixel programs only, without
+//! speculation: [`apply_pixel`].
+//!
 //! Default off (`VICTORY_COMPUTE_OPT` unset or `!= "1"`), except that `VICTORY_RESOLVE_SPECULATE`
 //! (default on) runs 2 and then 1 at the late step ([`apply_speculate`]). Both are keyed in both
 //! `victory_shaders::emitter::KEYED` and `victory_shaders::fast_cache::PROBE_VARS`.
@@ -40,6 +43,27 @@ pub(crate) fn enabled() -> bool {
         return on;
     }
     std::env::var_os("VICTORY_COMPUTE_OPT").is_some_and(|v| v == "1")
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_PIXEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Turns `VICTORY_COMPUTE_OPT=pixel` off or on for this thread (`None`: the variable). Tests.
+#[cfg(test)]
+pub(crate) fn force_pixel(on: Option<bool>) {
+    FORCE_PIXEL.with(|f| f.set(on));
+}
+
+/// Whether `VICTORY_COMPUTE_OPT=pixel` is active. A value of its own, not part of `=1`: compute programs then
+/// translate as with the variable unset. The shader caches key the variable by its value.
+pub(crate) fn pixel_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCE_PIXEL.with(|f| f.get()) {
+        return on;
+    }
+    std::env::var_os("VICTORY_COMPUTE_OPT").is_some_and(|v| v == "pixel")
 }
 
 /// Answers whether `spirv` declares a `GLCompute` entry point.
@@ -122,13 +146,60 @@ pub(crate) fn apply_speculate(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) 
 }
 
 /// Numbers table-helper calls again once [`apply_post`] has unified their arguments
-/// ([`super::compute_opt_calls`]); compute modules, `VICTORY_COMPUTE_OPT=1`.
+/// ([`super::compute_opt_calls`]); compute modules, `VICTORY_COMPUTE_OPT=1`. A pixel module goes to
+/// [`apply_pixel`] here: the late place where `mem2reg` and the loop hoist have run.
 pub(crate) fn apply_calls(stage: Stage, spirv: &mut Vec<u8>, roles: &Roles) {
+    if stage == Stage::Pixel {
+        apply_pixel(spirv, roles);
+        return;
+    }
     if stage != Stage::Compute || !enabled() {
         return;
     }
     let orig = std::mem::take(spirv);
     *spirv = super::compute_opt_calls::run(orig, roles);
+}
+
+/// Rounds of [`apply_pixel`]: each removes the repeats the previous round's shared results exposed.
+const PIXEL_ROUNDS: usize = 4;
+
+/// `VICTORY_COMPUTE_OPT=pixel`: removes a pixel program's repeated table resolves, never adding one to a path.
+///
+/// The SSA pass gives equal arguments one id, `gvn` drops a call an equal one dominates, and the LCA hoist
+/// merges the calls of sibling arms, until nothing changes. The limits:
+/// * **No speculation.** The hoist sees no `speculable` helper, so a call moves only to a block from which
+///   every path to an exit (`OpKill` included) already makes it. Hoisting out of arms the lanes never take
+///   cost `7989d90b` 31 % more instructions ([`speculate_in`]).
+/// * **No far moves.** `run_with(.., true)` is asked for its `MAX_GAP` limit (5 dominator levels) alone: the
+///   result of a call moved further stays live too long.
+/// * **No user memory.** Of the calls, only `roles.table` ones (descriptor words, which a draw does not write)
+///   are merged or moved. Guarded loads, SMEM ones included, are passed as neutral: they write nothing, and
+///   they are not numbered, so none is reused across a store. `gvn` also merges plain storage-buffer loads (the
+///   root block), and only in a program that writes no storage buffer.
+/// * `dead_branches` stays out, as on the default path ([`ssa_fold`]).
+fn apply_pixel(spirv: &mut Vec<u8>, roles: &Roles) {
+    if !pixel_enabled() || roles.table.is_empty() {
+        return;
+    }
+    let table_only = Roles {
+        table: roles.table.clone(),
+        neutral: roles.neutral.iter().chain(&roles.loads).copied().collect(),
+        stores: roles.stores.clone(),
+        ..Roles::default()
+    };
+    ssa_fold(spirv, false);
+    for _ in 0..PIXEL_ROUNDS {
+        let numbered = super::gvn::run(spirv.clone(), &table_only);
+        let mut next = super::compute_opt_lca::run_with(numbered, &table_only, true);
+        if next == *spirv {
+            break;
+        }
+        ssa_fold(&mut next, false);
+        if next.len() > spirv.len() {
+            break;
+        }
+        *spirv = next;
+    }
 }
 
 /// Runs post-`mem2reg` SSA folding, CSE, constant-branch pruning, and DCE for

@@ -65,7 +65,7 @@ pub(crate) fn mode() -> Mode {
 impl Emitter<'_> {
     /// The mode this program gets: `auto` is `zero` when every table access names a descriptor-table
     /// root parameter, else `table`.
-    fn untagged_mode(&self) -> Mode {
+    pub(super) fn untagged_mode(&self) -> Mode {
         match mode() {
             Mode::Auto if self.all_table_accesses_are_root_tables() => Mode::Zero,
             Mode::Auto => Mode::Table,
