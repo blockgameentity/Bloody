@@ -54,8 +54,9 @@ pub struct Extras {
     /// `VK_KHR_pipeline_executable_properties` (only with `VICTORY_SHADER_STATS=1`):
     /// the driver's compiled-code statistics per pipeline (`crate::shader_stats`).
     pub shader_stats: bool,
-    /// `VK_AMD_buffer_marker` (unless `VICTORY_BREADCRUMBS=0`): the started/finished markers
-    /// that name the command a stuck submission is in (`crate::breadcrumbs`).
+    /// `VK_AMD_buffer_marker`: the started/finished markers that name the command a stuck submission is in
+    /// (`crate::breadcrumbs`). Enabled with `VICTORY_BREADCRUMBS=0` too: NVIDIA's pipeline keys follow the device's
+    /// extensions, and w347 (switch off, extension off) found 826 of 1,668 stored pipelines missing.
     pub buffer_marker: bool,
     /// `VK_KHR_shader_maximal_reconvergence`: `MaximallyReconvergesKHR` (see
     /// `victory_shader::spv_features`).
@@ -308,7 +309,7 @@ pub(super) fn query(
             && on(latest.present_mode_fifo_latest_ready),
         robust_image_access2: false,
         shader_stats: stats_asked && on(exec.pipeline_executable_info),
-        buffer_marker: has(vk::AMD_BUFFER_MARKER_NAME) && crate::breadcrumbs::enabled(),
+        buffer_marker: has(vk::AMD_BUFFER_MARKER_NAME),
         maximal_reconvergence: on(reconv.shader_maximal_reconvergence),
         quad_control: on(quad.shader_quad_control) && on(reconv.shader_maximal_reconvergence),
         compute_derivative_linear: on(deriv.compute_derivative_group_linear),
