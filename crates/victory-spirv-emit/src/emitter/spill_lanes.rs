@@ -25,6 +25,13 @@
 //! is the same rewrite: no exchange is needed there either. On by default for both reasons: `ffdf73bd` matches the
 //! console with it and reads inactive lanes without, and `3036945a` is 22 % shorter.
 
+//! `VICTORY_SPILL_MOVREL` (default on since 2026-12-27, `=0` off; keyed): `v_movrels_b32` and its kin name every
+//! VGPR from their operand to the program's last one as read or written (`ir.rs`), so one of them made every spill
+//! VGPR "touched" and all its slots lane operations again. For a saved EXEC that is wrong in every lane but one: the
+//! register holds the lane's own bit, and a read of lane k gives all of them lane k's (`billboard_nobump:
+//! CS_RaytracingResolve_*`, 650ebbd7 and eb745a0b, restored EXEC so). Only the registers an indexed move names itself
+//! count now: the compiler puts no spilled SGPR into an array it indexes, and an index past the array is undefined.
+
 use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{Program, Reg};
 
@@ -33,6 +40,11 @@ use super::wave;
 /// Whether `VICTORY_SPILL_LANES` is on (the default).
 pub(crate) fn enabled() -> bool {
     super::switch::default_on("VICTORY_SPILL_LANES")
+}
+
+/// An indexed VGPR move whose unnamed registers do not count (`VICTORY_SPILL_MOVREL`).
+fn indexed_move(name: &str) -> bool {
+    (name.starts_with("v_movrel") || name.starts_with("v_swaprel")) && super::switch::default_on("VICTORY_SPILL_MOVREL")
 }
 
 /// The `(vgpr, lane)` slots of `ir` that become function variables: the
@@ -67,6 +79,16 @@ pub(crate) fn collect_with(ir: &Program, host_lanes: u32, all: bool) -> victory_
                         non_spill[reg as usize] = true;
                     }
                     if let Operand::Vector { reg, .. } = v.src[0] {
+                        non_spill[reg as usize] = true;
+                    }
+                }
+                continue;
+            }
+            if indexed_move(inst.name())
+                && let Fields::Valu(v) = &inst.fields
+            {
+                for op in v.dst.iter().chain(&v.src) {
+                    if let Operand::Vector { reg, .. } = *op {
                         non_spill[reg as usize] = true;
                     }
                 }

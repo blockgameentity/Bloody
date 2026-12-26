@@ -188,6 +188,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       cascade shadow writers whose body is past a branch's reach (3 -> 40 / 49 barriers), and no radiance from invalid rays in the water resolve. `docs/vodka-rules.md`.
     - `VICTORY_WRITELANE_NO_EXEC` (default on 2026-12-26, CPU-proved only, needs a warm; `=0` = old): `v_writelane_b32` writes its lane whatever EXEC holds (RDNA2 ISA). `e0679769` and
       `2cb99cc6` (ptfx `CS_FarScatter_*`) spilled a mask with it under a narrow EXEC, read 0 back and lost every store of such a group.
+    - `VICTORY_SPILL_MOVREL` (default on 2026-12-27, keyed, CPU-proved only, needs a warm; `=0` = old): an indexed register move (`v_movrel*`) no longer turns off the per-lane spill
+      slots of the whole program. EXEC saved in such a VGPR came back as one lane's bit for every lane (`650ebbd7`, `eb745a0b`: billboard `CS_RaytracingResolve`). `emitter/spill_lanes.rs`.
     - `VICTORY_STALE_LANES=1` (2026-12-26, **off**, CPU-proved on a test program): a lane that skips an `s_cbranch_execz` region sees the words
       `v_writelane_b32` left there. No archive program is known to need it; 12 vehicle `CS_RaytracingResolve` programs change.
     - `VICTORY_LDS_TABLES` (default on 2026-12-27, keyed, CPU-proved only, needs a warm; `=0` = old): a table each lane fills and its neighbours read behind one mask skip is ordered between the

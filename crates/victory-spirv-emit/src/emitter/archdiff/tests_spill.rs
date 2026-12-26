@@ -46,6 +46,55 @@ fn with_switch<T>(on: bool, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// EXEC narrowed to lanes 0..20, saved, spilled into lane 2 of v8, all lanes on, restored from v8 and used as a guard
+/// (v1 = 7 where on) with an indexed move of v2..v3 in the program (it names every VGPR after v2, v8 too).
+fn saved_exec_beside_movrels(wave64: bool) -> NativeProgram {
+    let s = |narrow: u32, wide: u32| if wave64 { wide } else { narrow };
+    let mov = s(3, 4);
+    let sop1 = |op: u32, dst: u32, src: u32| 0xBE80_0000 | dst << 16 | op << 8 | src;
+    let v_mov = |dst: u32, src: u32| 0x7E00_0000 | dst << 17 | 1 << 9 | src;
+    let mut w = vec![v_mov(2, 256), v_mov(3, 256), sop1(3, 124, 129)]; // v2 = v3 = v0; m0 = 1
+    w.push(0x7E00_0000 | 4 << 17 | 0x43 << 9 | (256 + 2)); // v_movrels_b32 v4, v2
+    w.extend([v_mov(1, 128), 0x7C00_0000 | 0xC4 << 17 | (128 + 20)]); // v1 = 0; vcc = 20 > v0
+    w.extend([sop1(mov, 126, 106), sop1(mov, 6, 126)]); // exec = vcc; s6 = exec
+    for half in 0..s(1, 2) {
+        w.extend(vop3(0x361, 8, [6 + half, 128 + 2 + half, 0]));
+    }
+    w.extend([sop1(mov, 126, 193), sop1(mov, 6, 128)]); // exec = -1; s6 = 0
+    for half in 0..s(1, 2) {
+        w.extend(vop3(0x360, 6 + half, [256 + 8, 128 + 2 + half, 0]));
+    }
+    w.extend([sop1(mov, 126, 6), v_mov(1, 128 + 7), sop1(mov, 126, 193), v_mov(5, 257), 0xBF81_0000]);
+    NativeProgram {
+        wave64,
+        io: StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [64, 1, 1] }),
+        code: w.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        ..program(false)
+    }
+}
+
+#[test]
+fn a_saved_exec_stays_the_lanes_own_beside_an_indexed_move() {
+    let live = BTreeSet::from([Reg::V(4), Reg::V(5)]);
+    for (wave64, host) in [(false, 32), (true, 32), (true, 64)] {
+        let p = saved_exec_beside_movrels(wave64);
+        let run = |on: &str| {
+            // SAFETY: nextest runs each test in its own process.
+            unsafe { std::env::set_var("VICTORY_SPILL_MOVREL", on) };
+            wg::compare(&p, 7, host, Some(&live))
+        };
+        let new = run("1");
+        assert!(matches!(new, WgVerdict::Match { registers, .. } if registers > 0), "wave64 {wave64} host {host}: {new:?}");
+        assert!(matches!(run("0"), WgVerdict::Mismatch { .. }), "wave64 {wave64} host {host}: the old slots agree too");
+        let ops_of = |on: &str| {
+            // SAFETY: as above.
+            unsafe { std::env::set_var("VICTORY_SPILL_MOVREL", on) };
+            ops(&p, host).0
+        };
+        assert!(ops_of("1") < ops_of("0"));
+    }
+}
+
 /// (cross-lane ops: shuffles + barriers + workgroup-memory variables, selects).
 fn ops(prog: &NativeProgram, host: u32) -> (usize, usize) {
     let t = victory_shader::emit::with_host_max_wave(host, || crate::driver::translate_program(prog)).expect("translates");

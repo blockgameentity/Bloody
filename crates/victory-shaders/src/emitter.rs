@@ -301,6 +301,7 @@ const KEYED: &[&str] = &[
     "VICTORY_SMEM_WHOLE", "VICTORY_SMEM_ROWS",
     // `1`: every constant-lane SGPR spill slot is a function variable (`emitter/spill_lanes.rs`).
     "VICTORY_SPILL_LANES",
+    "VICTORY_SPILL_MOVREL",
     // `1`: `spirv-opt -O` over compute modules >= `VICTORY_SPIRV_OPT_MIN_KIB` (`victory_spirv_emit::opt`).
     "VICTORY_SPIRV_OPT",
     "VICTORY_SPIRV_OPT_MIN_KIB",
