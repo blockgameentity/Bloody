@@ -74,8 +74,9 @@ fn padded_rows_are_written_packed_and_at_their_own_height() {
 #[test]
 fn mip_0_behind_the_smaller_mips_is_found_there() {
     let _serial = crate::test_serial::lock();
-    for (format, w, h) in [(61, 256, 64), (28, 70, 33)] {
-        let c = case(format, w, h, 4, 1);
+    // Both made before the first readability question: that snapshot of the mappings is kept a while.
+    for c in [case(61, 256, 64, 4, 1), case(28, 70, 33, 4, 1)] {
+        let w = c.d.width;
         let mip0 = c.level(0, 0);
         assert!(c.at(0, 0, 0, 0) > 0, "not at the start");
         let up = crate::target::made::linear_mip0(c.memory.as_ptr(), &c.desc, mip0.len() as u64);
