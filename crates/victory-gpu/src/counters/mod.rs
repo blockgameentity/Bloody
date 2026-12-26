@@ -395,6 +395,9 @@ pub fn fields() -> Vec<(String, u64)> {
     }
     out.extend(crate::target::tex_modes::counts());
     memory::fields(&mut out);
+    crate::descriptor::view_fields(&mut out);
+    let (rings, bytes) = victory_core::critpath::ring_memory();
+    out.extend([("critpath.rings".to_owned(), rings), ("critpath.ring_bytes".to_owned(), bytes)]);
     // Called with no lock held: a provider may take locks of its own.
     let providers = PROVIDERS.lock().clone();
     for p in providers {

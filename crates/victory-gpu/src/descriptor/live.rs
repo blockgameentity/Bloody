@@ -81,7 +81,7 @@ pub(crate) fn view_and_buffers(handle: u64) -> Option<(View, Bufs)> {
 /// dumps and traces; a hot path asks [`view_and_buffers`].
 pub(crate) fn buffers_of(view: &View) -> Bufs {
     let views = views_read();
-    if views.index.contains_key(view) { read_buffers(view) } else { [None, None] }
+    if views.number_of(view).is_some() { read_buffers(view) } else { [None, None] }
 }
 
 #[cfg(test)]

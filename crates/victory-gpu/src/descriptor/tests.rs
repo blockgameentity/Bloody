@@ -194,15 +194,7 @@ fn constant_views_fit_their_records() {
 #[test]
 fn ownerless_entries_are_capped() {
     let _serial = crate::test_serial::lock();
-    let mut views = Views {
-        list: Vec::new(),
-        index: rustc_hash::FxHashMap::default(),
-        by_resource: rustc_hash::FxHashMap::default(),
-        free: Vec::new(),
-        shapes: Vec::new(),
-        shape_index: rustc_hash::FxHashMap::default(),
-        ownerless: std::collections::VecDeque::new(),
-    };
+    let mut views = Views::new();
     let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
     let named = |views: &Views, words: [u32; 2], view: &View| {
         views.list.get(words[0] as usize).is_some_and(|(v, g)| *g == words[1] && v == view)

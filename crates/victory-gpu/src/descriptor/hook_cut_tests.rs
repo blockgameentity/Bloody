@@ -31,7 +31,7 @@ fn a_placed_view_gets_the_same_record_with_the_shape_memo_and_without() {
             let want = {
                 let View::Placed(u, r, d) = &view else { unreachable!() };
                 let (shape, address) = shape_of(*u, r, d);
-                let at = views_read().shape_index.get(&shape).copied().unwrap();
+                let at = views_read().shape_number(&shape).unwrap();
                 placed_words(at, address)
             };
             assert_eq!(words, want, "round {round} view {n}");

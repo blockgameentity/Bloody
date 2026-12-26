@@ -88,20 +88,23 @@ pub(super) fn record(handle: u64, view: View) {
 
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
-    let entries = {
-        let mut views = views_write();
-        let Some(entries) = views.by_resource.remove(&resource) else {
-            return;
-        };
-        let Views { list, index, free, .. } = &mut *views;
+    // (Freed once the lock is gone.)
+    let entries = views_write().drop_resource(resource);
+    drop(entries);
+}
+
+impl Views {
+    /// Frees the entries that name `resource`; the list of them, for the caller to drop.
+    pub(super) fn drop_resource(&mut self, resource: usize) -> Option<Vec<u32>> {
+        let entries = self.by_resource.remove(&resource)?;
+        let Views { list, index, free, .. } = self;
         for &i in &entries {
             let (view, generation) = &mut list[i as usize];
             // Entries freed through a view's other resource may hold another
             // view by now.
-            if index.get(view) != Some(&i) || !view.resources().contains(&resource) {
+            if !view.resources().contains(&resource) || !index.remove(view, i) {
                 continue;
             }
-            index.remove(view);
             // (Below the bits that say a record is no table entry.)
             *generation = ((*generation + 1) & GENERATIONS).max(1);
             note_freed(i);
@@ -109,9 +112,8 @@ pub(crate) fn forget(resource: usize) {
             // `forget` of that resource skips.
             free.push(i);
         }
-        entries
-    };
-    drop(entries);
+        Some(entries)
+    }
 }
 
 /// Times each table entry (folded by `i`) was freed: a stamp remembered for a

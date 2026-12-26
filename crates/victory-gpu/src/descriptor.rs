@@ -62,6 +62,8 @@ pub(crate) mod batch_memo;
 pub(crate) mod batch_memo_blood;
 pub(crate) mod live;
 mod shape_cache;
+mod numbers;
+pub(crate) use table::fields as view_fields;
 mod entry_cache;
 #[cfg(test)]
 mod hooks_bench;

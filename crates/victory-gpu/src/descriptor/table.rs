@@ -1,6 +1,7 @@
 //! The table of views and the two words that name an entry of it.
 
 use super::*;
+use super::numbers::{self, Numbers};
 
 /// Every distinct view in use; a descriptor holds a tag, an index into it
 /// and the entry's generation, which survive titles copying descriptors as
@@ -27,13 +28,14 @@ use super::*;
 pub(super) struct Views {
     /// Each entry's view and generation.
     pub(super) list: Vec<(View, u32)>,
-    pub(super) index: rustc_hash::FxHashMap<View, u32>,
+    /// Where each live view is in `list` ([`numbers`]).
+    pub(super) index: Numbers<View>,
     /// Entries naming each resource.
     pub(super) by_resource: rustc_hash::FxHashMap<usize, Vec<u32>>,
     pub(super) free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     pub(super) shapes: Vec<Shape>,
-    pub(super) shape_index: rustc_hash::FxHashMap<Shape, u32>,
+    pub(super) shape_index: Numbers<Shape>,
     /// Entries of views that no resource releases (constant buffer views
     /// and views of placed memory that did not fit a record), oldest first,
     /// with the generation each was made at: past [`ownerless_cap`] the
@@ -43,13 +45,17 @@ pub(super) struct Views {
 
 impl Views {
     pub(super) fn new() -> Self {
+        Self::with_index(numbers::slim())
+    }
+
+    pub(super) fn with_index(slim: bool) -> Self {
         Self {
             list: Vec::new(),
-            index: rustc_hash::FxHashMap::default(),
+            index: Numbers::new(slim),
             by_resource: rustc_hash::FxHashMap::default(),
             free: Vec::new(),
             shapes: Vec::new(),
-            shape_index: rustc_hash::FxHashMap::default(),
+            shape_index: Numbers::new(slim),
             ownerless: std::collections::VecDeque::new(),
         }
     }
@@ -234,7 +240,7 @@ impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     pub(super) fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
+        if let Some(at) = self.shape_number(&shape) {
             return Some(at);
         }
         if self.shapes.len() >= SHAPES {
@@ -242,8 +248,18 @@ impl Views {
         }
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
+        self.shape_index.insert(&shape, at);
         Some(at)
+    }
+
+    /// The number of `shape`, if it has one.
+    pub(super) fn shape_number(&self, shape: &Shape) -> Option<u32> {
+        self.shape_index.get(shape, |n| &self.shapes[n as usize])
+    }
+
+    /// The entry of `view`, if it has one.
+    pub(super) fn number_of(&self, view: &View) -> Option<u32> {
+        self.index.get(view, |i| &self.list[i as usize].0)
     }
 
     /// The view of placed memory [`placed_words`] named.
@@ -264,7 +280,7 @@ impl Views {
 
     /// The record words of `view` as a table entry, if it has one.
     pub(super) fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
-        let &i = self.index.get(view)?;
+        let i = self.number_of(view)?;
         Some([i, self.list[i as usize].1])
     }
 
@@ -296,17 +312,16 @@ impl Views {
         let Some((view, current)) = list.get_mut(i as usize) else {
             return;
         };
-        if *current != generation || index.get(view) != Some(&i) {
+        if *current != generation || !index.remove(view, i) {
             return;
         }
-        index.remove(view);
         *current = ((generation + 1) & GENERATIONS).max(1);
         note_freed(i);
         free.push(i);
     }
 
     pub(super) fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
-        if let Some(&i) = self.index.get(&view) {
+        if let Some(i) = self.number_of(&view) {
             return ([i, self.list[i as usize].1], false);
         }
         let i = match self.free.pop() {
@@ -322,7 +337,7 @@ impl Views {
         for r in view.resources().into_iter().filter(|&r| r != 0) {
             self.by_resource.entry(r).or_default().push(i);
         }
-        self.index.insert(view, i);
+        self.index.insert(&view, i);
         ([i, self.list[i as usize].1], true)
     }
 }
@@ -335,12 +350,12 @@ pub(super) fn shape_id(shape: Shape) -> Option<u32> {
         if let Some(n) = shape_cache::get(&shape) {
             return Some(n);
         }
-        let known = views_read().shape_index.get(&shape).copied();
+        let known = views_read().shape_number(&shape);
         let n = known.or_else(|| views_write().shape(shape))?;
         shape_cache::put(&shape, n);
         Some(n)
     } else {
-        let known = views_read().shape_index.get(&shape).copied();
+        let known = views_read().shape_number(&shape);
         known.or_else(|| views_write().shape(shape))
     }
 }
@@ -426,5 +441,21 @@ pub(super) fn views_write() -> parking_lot::RwLockWriteGuard<'static, Views> {
             waited(1, started);
             views
         }
+    }
+}
+
+/// `views.*`: what the table holds, for the counters file.
+pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
+    let Some(views) = VIEWS.get().map(|v| v.read()) else { return };
+    let list = views.list.capacity() * size_of::<(View, u32)>();
+    let shapes = views.shapes.capacity() * size_of::<Shape>();
+    for (name, n) in [
+        ("slim", usize::from(matches!(views.index, Numbers::Slim(_)))),
+        ("entries", views.index.len()),
+        ("shapes", views.shapes.len()),
+        ("list_bytes", list + shapes),
+        ("index_bytes", views.index.bytes() + views.shape_index.bytes()),
+    ] {
+        out.push((format!("views.{name}"), n as u64));
     }
 }
