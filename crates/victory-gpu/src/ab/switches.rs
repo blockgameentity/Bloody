@@ -7,7 +7,7 @@ use victory_core::ab::{Schedule, file::Block, live};
 pub(crate) trait World {
     fn now_ns(&mut self) -> u64;
     fn timers(&mut self) -> Vec<(String, u64, u64)>;
-    fn set(&mut self, s: live::Live, on: Option<bool>);
+    fn set(&mut self, s: live::Live, value: Option<u8>);
 }
 
 pub(crate) struct Now;
@@ -21,8 +21,8 @@ impl World for Now {
         crate::counters::stage_totals()
     }
 
-    fn set(&mut self, s: live::Live, on: Option<bool>) {
-        live::set(s, on);
+    fn set(&mut self, s: live::Live, value: Option<u8>) {
+        live::set(s, value);
     }
 }
 
@@ -33,7 +33,7 @@ struct Measure {
 }
 
 pub(crate) struct Driver {
-    arms: Vec<Vec<(live::Live, bool)>>,
+    arms: Vec<Vec<(live::Live, u8)>>,
     schedule: Schedule,
     settle: u64,
     block: Option<u64>,
@@ -43,7 +43,7 @@ pub(crate) struct Driver {
 }
 
 impl Driver {
-    pub(crate) fn new(arms: Vec<Vec<(live::Live, bool)>>, schedule: Schedule, settle: u64) -> Self {
+    pub(crate) fn new(arms: Vec<Vec<(live::Live, u8)>>, schedule: Schedule, settle: u64) -> Self {
         Self { arms, schedule, settle, block: None, measure: None, origin: None, blocks: Vec::new() }
     }
 
@@ -113,7 +113,7 @@ mod tests {
     struct Fake {
         t: u64,
         stamp: u64,
-        on: Option<bool>,
+        on: Option<u8>,
         sets: u32,
     }
 
@@ -124,7 +124,7 @@ mod tests {
         fn timers(&mut self) -> Vec<(String, u64, u64)> {
             vec![("table_stamp".into(), self.stamp, self.t / 10)]
         }
-        fn set(&mut self, _: Live, on: Option<bool>) {
+        fn set(&mut self, _: Live, on: Option<u8>) {
             self.on = on;
             self.sets += 1;
         }
@@ -133,11 +133,11 @@ mod tests {
     #[test]
     fn blocks_flip_abba_and_only_settled_frames_are_measured() {
         let (block, settle) = (10, 3);
-        let mut d = Driver::new(vec![vec![(Live::BindFacts, false)]], Schedule::new(2, block), settle);
+        let mut d = Driver::new(vec![vec![(Live::BindFacts, 0)]], Schedule::new(2, block), settle);
         let mut w = Fake::default();
         for n in 0..=80 {
             // The frame that ends here ran under the arm set before: slower with the switch off.
-            let cost = if w.on == Some(false) { 20 } else { 10 };
+            let cost = if w.on == Some(0) { 20 } else { 10 };
             w.t += cost;
             w.stamp += cost / 2;
             d.present(n, &mut w);

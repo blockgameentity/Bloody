@@ -54,6 +54,17 @@ fn wait_value(values: &[u64], width: usize, depth: usize, bank: usize, next: u64
     values.get(r.start.min(end)..end).map_or(0, |v| v.iter().copied().max().unwrap_or(0))
 }
 
+/// The banks in rotation: the ring's own `eff`, or what an arm of the in-run A/B says (`live`), of the `depth` that were
+/// made. Every slot waits for the value it last carried, so the number may change after any submission: banks left out
+/// rest until they come back, and after a shrink the older submissions are finished within one turn of the new rotation.
+/// A ring of one bank stays so: its fences and writes are told early (`crate::overlap`).
+fn rotation(eff: usize, depth: usize, live: Option<u8>) -> usize {
+    match live {
+        Some(n) if depth > 1 => usize::from(n).clamp(2, depth),
+        _ => eff,
+    }
+}
+
 impl Recorder {
     /// Before recording: counts what the GPU still holds (`ring.*`, [`super::inflight`]) and lets
     /// `VICTORY_QUEUE_OVERLAP=auto` ([`super::adapt`]) add a bank when the ring ran the GPU dry.
@@ -114,13 +125,14 @@ impl Recorder {
             *v = value;
         }
         self.timing.submitted(range, value);
-        self.bank = (self.bank + 1) % self.eff;
+        let live = victory_core::ab::live::number(victory_core::ab::live::Live::QueueOverlap);
+        self.bank = (self.bank + 1) % rotation(self.eff, self.depth, live);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{base_of, range_of, wait_value};
+    use super::{base_of, range_of, rotation, wait_value};
 
     /// Replays the bookkeeping of `subs` submissions (lists each) and returns
     /// the value each one waited for before recording.
@@ -285,6 +297,69 @@ mod tests {
                 run_growing(start, crate::overlap::MAX_DEPTH, every, seed.wrapping_mul(0x9E37_79B9_7F4A_7C15), 600, 9);
             }
         }
+    }
+
+    #[test]
+    fn a_rotation_that_shrinks_and_grows_never_records_into_a_slot_in_flight() {
+        let max = crate::overlap::MAX_DEPTH;
+        for seed in 1..=24u64 {
+            for (arms, block) in [([None, Some(4)], 40), ([Some(4), Some(8)], 23), ([Some(2), None], 7), ([Some(16), Some(3)], 5)] {
+                let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                let mut lists_of = move || {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    1 + rng as usize % 9
+                };
+                let (mut width, mut bank, mut next, mut completed) = (2usize, 0usize, 0u64, 0u64);
+                let mut values = vec![0u64; width * max];
+                for step in 0..600 {
+                    let eff = rotation(max, max, arms[step / block % 2]);
+                    let lists = lists_of();
+                    completed = completed.max(wait_value(&values, width, max, bank, next, lists));
+                    if lists > width {
+                        assert_eq!(completed, next, "a widening starts with the queue drained");
+                        width = lists;
+                        values = vec![0; width * max];
+                        bank = 0;
+                    }
+                    let range = range_of(width, bank, lists);
+                    assert!(values[range.clone()].iter().all(|&v| v <= completed), "{arms:?} step {step}: slots {range:?} in flight");
+                    next += 1;
+                    values[range].fill(next);
+                    bank = (bank + 1) % eff;
+                    assert!(next - completed <= max as u64);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shrunk_rotation_is_as_shallow_as_asked_after_one_turn() {
+        let (max, width) = (crate::overlap::MAX_DEPTH, 1);
+        let mut values = vec![0u64; max];
+        let (mut bank, mut next, mut completed) = (0usize, 0u64, 0u64);
+        let mut in_flight = Vec::new();
+        for step in 0..60 {
+            let eff = rotation(max, max, (step >= 40).then_some(4));
+            completed = completed.max(wait_value(&values, width, max, bank, next, 1));
+            next += 1;
+            values[bank] = next;
+            bank = (bank + 1) % eff;
+            in_flight.push(next - completed);
+        }
+        assert_eq!(in_flight[39], max as u64);
+        assert!(in_flight[45..].iter().all(|&n| n <= 4), "{in_flight:?}");
+    }
+
+    #[test]
+    fn an_arm_never_leaves_the_ring_that_was_made() {
+        assert_eq!(rotation(16, 16, None), 16);
+        assert_eq!(rotation(16, 16, Some(4)), 4);
+        assert_eq!(rotation(8, 8, Some(16)), 8);
+        assert_eq!(rotation(16, 16, Some(0)), 2);
+        // One bank (and the async compute ring): fences are told early there.
+        assert_eq!(rotation(1, 1, Some(4)), 1);
     }
 
     #[test]

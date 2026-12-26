@@ -701,7 +701,7 @@ impl Stream {
             )
         });
         let mut indirect_exact =
-            crate::command::IndirectExactTracker::new(crate::command::indirect_read_exact_enabled());
+            crate::command::IndirectExactTracker::new(crate::command::omissions_possible());
         if !self.widened_indirect.is_empty() {
             let fu = crate::command::count_widened_followups(
                 &self.commands,

@@ -18,6 +18,8 @@ use std::borrow::Cow;
 
 use ash::vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
 
+use victory_core::ab::live::{Live, get, named};
+
 use super::Barrier;
 use crate::frame_graph::stages::{expand_access, expand_stages};
 use crate::stream::Command;
@@ -51,13 +53,21 @@ fn init_mode(slot: &std::sync::atomic::AtomicU8) -> u8 {
 /// Whether `VICTORY_INDIRECT_READ_EXACT=1` is enabled (off by default, runtime).
 #[inline]
 pub fn indirect_read_exact_enabled() -> bool {
-    mode() == EXACT
+    get(Live::IndirectReadExact).unwrap_or_else(|| mode() == EXACT)
+}
+
+/// Whether a stream being recorded may hold barriers the widening was left out of. They were made when the title
+/// recorded its list, so with the in-run A/B on this switch the answer now says nothing about them: the tracker then
+/// watches every stream (over barriers that were widened it does nothing).
+#[inline]
+pub(crate) fn omissions_possible() -> bool {
+    mode() == EXACT || named(Live::IndirectReadExact)
 }
 
 /// Whether widened barriers and what follows them are counted (`=census`).
 #[inline]
 pub(crate) fn indirect_census_enabled() -> bool {
-    mode() == CENSUS
+    mode() == CENSUS && !named(Live::IndirectReadExact)
 }
 
 /// Whether a write barrier with these scopes must also reach indirect command fetch.

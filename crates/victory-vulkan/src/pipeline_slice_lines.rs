@@ -44,7 +44,10 @@ pub(super) fn enabled() -> bool {
         2 => return false,
         _ => {}
     }
-    cached_flag(&STATE, init)
+    // Either way leaves a mask that names every line that may hold something, so the in-run A/B may flip it. Slices
+    // the other arm wrote are known only as `ALL`: this arm's first write of each is a whole one.
+    use victory_core::ab::live::{Live, get};
+    get(Live::SliceLines).unwrap_or_else(|| cached_flag(&STATE, init))
 }
 
 /// The entry of slice `idx`. Threads claim neighbouring slices at the same time, so neighbours are kept 4096 entries apart

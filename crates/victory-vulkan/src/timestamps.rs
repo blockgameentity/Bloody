@@ -95,6 +95,18 @@ pub fn mode() -> Mode {
     *MODE.get_or_init(|| parse_mode(std::env::var("VICTORY_GPU_TIMESTAMPS").ok().as_deref()))
 }
 
+/// How a command buffer that begins now is marked: [`mode`], or the other of its two ways in an arm of the in-run A/B
+/// (which cannot turn marks on or off).
+fn recording_mode() -> Mode {
+    use victory_core::ab::live::{self, Live};
+    match (mode(), live::number(Live::GpuTimestamps)) {
+        (Mode::Off, _) => Mode::Off,
+        (own, None) => own,
+        (_, Some(live::MARKS_PER_BUFFER)) => Mode::PerBuffer,
+        (_, Some(_)) => Mode::PerBind,
+    }
+}
+
 /// Whether GPU timestamps are enabled.
 pub fn enabled() -> bool {
     mode() != Mode::Off
@@ -170,6 +182,8 @@ pub struct TimestampPool {
     overflow: u64,
     /// Queries of the pool that may hold a value: what the next reset has to clear.
     dirty: u32,
+    /// How the last recording was marked, settled at its [`reset`](Self::reset).
+    per_buffer: bool,
     /// `VICTORY_DRAW_STATS`: the draw queries of the same command buffer.
     pub(crate) draws: Option<Box<crate::draw_stats::pools::DrawStats>>,
 }
@@ -192,6 +206,7 @@ impl TimestampPool {
             labels: Vec::new(),
             overflow: 0,
             dirty: POOL_SLOTS,
+            per_buffer: false,
             draws: None,
         })
     }
@@ -202,6 +217,11 @@ impl TimestampPool {
 
     pub(crate) fn period_ns(&self) -> f32 {
         self.period_ns
+    }
+
+    /// Whether the last recording has only its first and last mark ([`Mode::PerBuffer`]).
+    pub fn per_buffer(&self) -> bool {
+        self.per_buffer
     }
 
     /// How many marks the last recording wrote.
@@ -227,6 +247,7 @@ impl TimestampPool {
         let written = std::mem::replace(&mut self.dirty, 0).max(self.labels.len() as u32);
         self.labels.clear();
         self.overflow = 0;
+        self.per_buffer = recording_mode() == Mode::PerBuffer;
         // Only what the last use wrote, and on the CPU where it can: every command buffer cleared all 8,192 queries on the GPU,
         // which showed as idle time between command buffers (G28).
         if HOST_RESET.load(std::sync::atomic::Ordering::Relaxed) {
@@ -242,7 +263,7 @@ impl TimestampPool {
     /// Writes a mark: the commands recorded after it, up to the next mark, are
     /// charged to `label`. Allowed inside a rendering pass.
     pub fn mark(&mut self, cb: vk::CommandBuffer, label: u64) {
-        let per_buffer = mode() == Mode::PerBuffer;
+        let per_buffer = self.per_buffer;
         if per_buffer && label != START {
             return;
         }
@@ -377,6 +398,19 @@ mod tests {
             }
         }
         assert_eq!(written, [1, GROUP, 2]);
+    }
+
+    #[test]
+    fn an_arm_changes_how_buffers_are_marked_but_never_whether() {
+        use victory_core::ab::live::{self, Live};
+        // The variable is not set in tests: an arm turns nothing on.
+        if mode() == Mode::Off {
+            live::set(Live::GpuTimestamps, Some(live::MARKS_PER_BIND));
+            live::latch();
+            assert_eq!(recording_mode(), Mode::Off);
+            live::set(Live::GpuTimestamps, None);
+            live::latch();
+        }
     }
 
     #[test]

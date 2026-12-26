@@ -3,11 +3,15 @@
 
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
+use victory_core::ab::live::{self, Live};
+
 pub(crate) struct Switch {
     env: &'static str,
     /// On without the variable.
     default: bool,
     on: AtomicU8,
+    /// Its in-run A/B override.
+    live: Option<Live>,
     /// Test hook: 0 = the variable decides, 1 = on, 2 = off (an A/B in one process).
     #[cfg(test)]
     pub(crate) force: AtomicU8,
@@ -23,11 +27,17 @@ impl Switch {
         Switch::with(env, false)
     }
 
+    /// The in-run A/B may flip it (`victory_core::ab::live`).
+    pub(crate) const fn flippable(self, live: Live) -> Switch {
+        Switch { live: Some(live), ..self }
+    }
+
     const fn with(env: &'static str, default: bool) -> Switch {
         Switch {
             env,
             default,
             on: AtomicU8::new(0),
+            live: None,
             #[cfg(test)]
             force: AtomicU8::new(0),
         }
@@ -40,6 +50,9 @@ impl Switch {
             1 => return true,
             2 => return false,
             _ => {}
+        }
+        if let Some(on) = self.live.and_then(live::get) {
+            return on;
         }
         match self.on.load(Relaxed) {
             1 => false,

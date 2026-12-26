@@ -14,8 +14,13 @@ use crate::target_layout::TargetWriter;
 
 const DEPTH_TESTS: S = S::from_raw(S::EARLY_FRAGMENT_TESTS.as_raw() | S::LATE_FRAGMENT_TESTS.as_raw());
 
-/// `VICTORY_DEPTH_COPY_LAYOUTS=1`: attachment and read-only layouts in the depth copy pass. Off by default.
+/// `VICTORY_DEPTH_COPY_LAYOUTS=1`: attachment and read-only layouts in the depth copy pass. Off by default. Asked once a copy, whose
+/// last dependency brings both images back to the tracked layouts: the in-run A/B may flip it between copies.
 fn asked() -> bool {
+    use victory_core::ab::live::{Live, get};
+    if let Some(on) = get(Live::DepthCopyLayouts) {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_DEPTH_COPY_LAYOUTS").is_ok_and(|v| v.trim() == "1"))
 }

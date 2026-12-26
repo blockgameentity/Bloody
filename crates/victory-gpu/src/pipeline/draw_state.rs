@@ -385,7 +385,7 @@ fn bind_on(d: &mut Draw, command: Command, shaders: &Shaders) {
 
 /// `VICTORY_BIND_ONE_LOCK=1` (off by default): a graphics bind files itself and works out its dynamic-state
 /// delta under one shard lock ([`set_bind_and_delta`]), not one each.
-pub(crate) static BIND_ONE_LOCK: Switch = Switch::opt_in("VICTORY_BIND_ONE_LOCK");
+pub(crate) static BIND_ONE_LOCK: Switch = Switch::opt_in("VICTORY_BIND_ONE_LOCK").flippable(victory_core::ab::live::Live::BindOneLock);
 
 /// [`set_bind`] and then `dynamic::delta_with`, under one shard lock. `emit` runs under it, as it does there.
 pub(crate) fn set_bind_and_delta(this: crate::object::This, command: Command, shaders: &Shaders, emit: impl FnMut(Command)) {

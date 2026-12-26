@@ -196,6 +196,7 @@ impl Section {
         variants(d, &mut out);
         if !d.switches.is_empty() {
             switches(d, crit, from_s, &mut out);
+            out.notes.extend(crate::inrun_base::notes(d.switches.iter().map(String::as_str)));
         }
         out
     }

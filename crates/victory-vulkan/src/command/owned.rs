@@ -286,6 +286,8 @@ impl Ring {
         if let [task] = tasks {
             return slot_slice[0].record(device, |commands| f(0, task, commands));
         }
+        // The lists were planned under this thread's arm of an in-run A/B: they are recorded under it.
+        let view = victory_core::ab::live::current();
         match recording_pool() {
             Some(pool) => pool.install(|| {
                 slot_slice
@@ -293,7 +295,7 @@ impl Ring {
                     .zip(tasks.par_iter_mut())
                     .enumerate()
                     .try_for_each(|(idx, (slot, task))| {
-                        slot.record(device, |commands| f(idx, task, commands))
+                        victory_core::ab::live::with(view, || slot.record(device, |commands| f(idx, task, commands)))
                     })
             }),
             _ => slot_slice

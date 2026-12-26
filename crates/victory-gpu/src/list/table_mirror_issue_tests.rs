@@ -265,7 +265,7 @@ fn a_slice_noted_with_the_switch_off_is_never_patched() {
     };
     // Its place holds a table of the same lap already: that must go too.
     note(256, &recs, (0, 1), wanted(&tables), true, &h);
-    flip(Some(false));
+    flip(Some(0));
     note(256, &recs, (0, 1), wanted(&tables), true, &h);
     flip(None);
     assert!(issue(&a, &recs, &h, &[(0, 1)]).is_empty(), "though the switch is back on at the issue");

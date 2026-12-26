@@ -98,7 +98,7 @@ pub use compute::{
 pub use indirect::{MultiDraw, MultiDrawIndexed};
 pub(crate) use indirect_exact::{
     IndirectExactTracker, barriers_cover_indirect_read, count_widened_followups,
-    indirect_census_enabled,
+    indirect_census_enabled, omissions_possible,
 };
 #[cfg(test)]
 pub(crate) use indirect_exact::widened as indirect_widened;

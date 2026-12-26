@@ -60,9 +60,14 @@ pub(crate) fn enabled_with(val: Option<&str>) -> bool {
 }
 
 /// `VICTORY_BARRIER_KEEP_STATE=1` keeps `StateCache` across
-/// `CommandBuffer::barrier()` (default OFF).
+/// `CommandBuffer::barrier()` (default OFF). The cache is one command buffer's and kept up either way, so the
+/// in-run A/B may flip this at any barrier.
 #[inline]
 pub(crate) fn barrier_keep_state() -> bool {
+    use victory_core::ab::live::{Live, get};
+    if let Some(on) = get(Live::BarrierKeepState) {
+        return on;
+    }
     // 0 = uninitialized, 1 = disabled, 2 = enabled.
     static ON: AtomicU8 = AtomicU8::new(0);
     match ON.load(Relaxed) {

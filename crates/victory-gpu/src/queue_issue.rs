@@ -75,6 +75,8 @@ fn lane_of(l: usize) -> QueueLane {
 
 /// The release worker's entry: issues a ticket on the process's queue.
 pub(crate) fn issue_released(t: Ticket<Pending>) {
+    // As the title's own thread does at its call (`crate::queue::submit_to_vulkan`).
+    victory_core::ab::live::latch();
     match crate::record::shared() {
         Some(shared) => issue(shared, t),
         None => tracing::warn!("xqueue: a released submission found no queue"),

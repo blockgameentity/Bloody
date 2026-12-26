@@ -4,7 +4,8 @@
 use ash::vk::{self, AccessFlags2 as A, Handle as _, PipelineStageFlags2 as S};
 
 use super::super::indirect_exact::{
-    IndirectExactTracker, WidenedFollowups, count_widened_followups, needs_indirect_widening,
+    IndirectExactTracker, WidenedFollowups, count_widened_followups, indirect_read_exact_enabled,
+    needs_indirect_widening, omissions_possible,
 };
 use super::{Barrier, enhanced_memory_barrier_full};
 use crate::stream::{Command, Stream};
@@ -370,4 +371,40 @@ fn stream_coalescing_and_clear_maintain_widened_ordinals() {
     assert_eq!(s.widened_indirect_ordinals(), &[1]);
     s.clear();
     assert!(s.widened_indirect_ordinals().is_empty());
+}
+
+/// The in-run A/B: a list recorded by the title under one arm may be replayed under the other, and one list may hold
+/// barriers of both.
+#[test]
+fn a_flip_between_the_titles_recording_and_ours_loses_no_barrier() {
+    use victory_core::ab::live::{self, Live};
+    let uav = [[SYNC_COMPUTE, SYNC_COMPUTE, ACC_UAV, ACC_UAV]];
+    let of = |exact| enhanced_memory_barrier_full(&uav, true, false, exact).0.unwrap();
+    let made = |on: u8| {
+        live::set(Live::IndirectReadExact, Some(on));
+        live::latch();
+        indirect_read_exact_enabled()
+    };
+    assert!(made(1));
+    let omitted = of(true);
+    assert!(!made(0));
+    // The arm is off again when the stream is recorded.
+    assert!(omissions_possible());
+    let reaches = |events: &[Event]| {
+        let at = events.iter().position(|e| *e == Event::Work("dispatch_ind")).unwrap();
+        events[..at].iter().any(|e| matches!(e, Event::Barrier(_, ds, _, da) if ds.contains(S::DRAW_INDIRECT) && da.contains(A::INDIRECT_COMMAND_READ)))
+    };
+    for barriers in [vec![omitted], vec![of(false)], vec![omitted, of(false)]] {
+        let cmds = [dispatch(), Command::Barrier(barriers), dispatch_indirect()];
+        assert!(reaches(&replay_exact(&cmds, omissions_possible(), |_| false)));
+    }
+    assert!(!reaches(&replay_exact(&[dispatch(), Command::Barrier(vec![omitted]), dispatch_indirect()], false, |_| false)), "why it watches");
+    // Over barriers that were widened, watching changes nothing.
+    let old = [
+        dispatch(), Command::Barrier(vec![of(false)]), dispatch_indirect(), begin_target(), draw(),
+        Command::Barrier(vec![of(false)]), draw_indirect(), Command::EndRendering, Command::Barrier(vec![of(false)]),
+    ];
+    assert_eq!(replay_exact(&old, true, |_| false), replay_exact(&old, false, |_| false));
+    live::set(Live::IndirectReadExact, None);
+    live::latch();
 }

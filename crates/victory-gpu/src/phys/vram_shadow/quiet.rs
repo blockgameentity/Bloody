@@ -29,7 +29,13 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::phys::note_repeat::Repeat;
 
+/// The in-run A/B may flip it between lists: a remembered note answers only for the state it was made in ([`State`]),
+/// and the other way makes the note.
 pub(super) fn enabled() -> bool {
+    use victory_core::ab::live::{Live, get};
+    if let Some(on) = get(Live::ShadowNoteQuiet) {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_NOTE_QUIET").is_some_and(|v| v == "1"))
 }

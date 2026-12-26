@@ -2,10 +2,14 @@
 //!
 //! A switch is here only when both of its ways leave the same state behind and it keeps nothing that the other
 //! way would not keep up to date: a flip then changes the cost of the next call and nothing else. Each one's
-//! owner asks [`get`] before its own variable. Everything else is refused by name ([`parse`]).
+//! owner asks [`get`] (or [`number`]) before its own variable. Everything else is refused by name ([`parse`]).
+//!
+//! Work that is decided on one thread and carried out on others (a submission is planned, then recorded by the
+//! `vk-record` threads) takes the deciding thread's view with it: [`current`] there, [`with`] here.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Live {
@@ -27,6 +31,16 @@ pub enum Live {
     PreciseDeep,
     Breadcrumbs,
     TableMirror,
+    IssueAhead,
+    ShadowNoteQuiet,
+    IndirectReadExact,
+    BindOneLock,
+    BarrierKeepState,
+    MergeHeldBarrier,
+    DepthCopyLayouts,
+    SliceLines,
+    GpuTimestamps,
+    QueueOverlap,
 }
 
 /// Every flippable switch, by its variable.
@@ -50,7 +64,59 @@ pub const SWITCHES: &[(&str, Live)] = &[
     ("VICTORY_BREADCRUMBS", Live::Breadcrumbs),
     // Only off: over a run whose own value is `issue` or `issue-all`.
     ("VICTORY_TABLE_MIRROR", Live::TableMirror),
+    ("VICTORY_ISSUE_AHEAD", Live::IssueAhead),
+    ("VICTORY_SHADOW_NOTE_QUIET", Live::ShadowNoteQuiet),
+    ("VICTORY_INDIRECT_READ_EXACT", Live::IndirectReadExact),
+    ("VICTORY_BIND_ONE_LOCK", Live::BindOneLock),
+    ("VICTORY_BARRIER_KEEP_STATE", Live::BarrierKeepState),
+    ("VICTORY_MERGE_HELD_BARRIER", Live::MergeHeldBarrier),
+    ("VICTORY_DEPTH_COPY_LAYOUTS", Live::DepthCopyLayouts),
+    ("VICTORY_SLICE_LINES", Live::SliceLines),
+    // Between its two ways of marking only.
+    ("VICTORY_GPU_TIMESTAMPS", Live::GpuTimestamps),
+    // Fewer banks of the ring that was made, never one.
+    ("VICTORY_QUEUE_OVERLAP", Live::QueueOverlap),
 ];
+
+/// The most banks `VICTORY_QUEUE_OVERLAP` makes, and makes without the variable (`victory_gpu::overlap`).
+pub const RING_DEPTH: u8 = 16;
+/// [`Live::GpuTimestamps`] as a number: a mark before every pipeline bind (`1`), or two a command buffer (`submit`).
+pub const MARKS_PER_BIND: u8 = 1;
+pub const MARKS_PER_BUFFER: u8 = 2;
+
+/// What `value` is for `s`; `Err` says what it takes.
+fn value_of(s: Live, value: &str) -> Result<u8, &'static str> {
+    let number = value.parse::<u8>().ok();
+    match s {
+        Live::IssueAhead => number.filter(|n| *n <= 16).ok_or("0 to 16"),
+        Live::QueueOverlap => number
+            .filter(|n| (2..=RING_DEPTH).contains(n))
+            .ok_or("2 to 16 (0 and 1 also change when fences are told, and `auto` carries its depth from block to block)"),
+        Live::GpuTimestamps => match value {
+            "1" => Ok(MARKS_PER_BIND),
+            "submit" => Ok(MARKS_PER_BUFFER),
+            _ => Err("1 or submit (the pools are not kept up while it is off)"),
+        },
+        _ => match value {
+            "0" | "off" => Ok(0),
+            "1" | "on" => Ok(1),
+            _ => Err("0 or 1"),
+        },
+    }
+}
+
+/// What the numbers of a run that flips `s` do not say by themselves.
+pub fn note(s: Live) -> Option<&'static str> {
+    match s {
+        Live::IssueAhead => Some("read `ahead.used` against `ahead.marked`: with none used both arms recorded in turn"),
+        Live::SliceLines => Some(
+            "biased against =1: the other arm's slices are written whole once more, so =1 gains only from the second lap of the \
+             65,536-slice ring in its block on. A gain is real, `not told apart` is no answer; take long blocks (60 or more)",
+        ),
+        Live::GpuTimestamps => Some("GPU time by pipeline covers only the blocks that marked every bind: judge the `frame` row alone"),
+        _ => None,
+    }
+}
 
 /// Named refusals with their reason (others: "not in the list").
 const REFUSED: &[(&str, &str)] = &[
@@ -60,7 +126,10 @@ const REFUSED: &[(&str, &str)] = &[
     ("VICTORY_BACKING_IO", "it decides how mappings are made, not audited for a flip"),
     ("VICTORY_VRAM_SHADOW", "buffers already shadowed stay so"),
     ("VICTORY_VRAM_POOL", "placement of memory already made"),
-    ("VICTORY_QUEUE_OVERLAP", "the ring is built once"),
+    ("VICTORY_RING_DEPTH", "the ring is built once (VICTORY_QUEUE_OVERLAP=<n> uses fewer of its banks)"),
+    ("VICTORY_SHADOW_WINDOW_HOLD", "a window displaced while it is off sends its shadow home with a ban that outlasts the block, and windows entered then are unknown to it"),
+    ("VICTORY_SHADOW_EDGE_REWRITES", "a shadow demoted while it is off stays banned for 4 to 64 s, into the other arm's blocks"),
+    ("VICTORY_STENCIL_LAZY", "descriptors stamped with the twin stay so, and its book of pairs must see every submission"),
     ("VICTORY_PTR_CHECK", "it changes the modules: a variant, and it is runtime-coupled"),
 ];
 
@@ -68,9 +137,15 @@ const UNSET: u8 = 0;
 static OVERRIDE: [AtomicU8; SWITCHES.len()] = [const { AtomicU8::new(UNSET) }; SWITCHES.len()];
 /// Set by the first [`set`]: until then [`get`] and [`latch`] cost one load.
 static ARMED: AtomicBool = AtomicBool::new(false);
+/// Switches that were ever [`set`], a bit each.
+static TOUCHED: AtomicU64 = AtomicU64::new(0);
+const _: () = assert!(SWITCHES.len() <= 64);
+
+/// A thread's view of every switch ([`current`]).
+pub type View = [u8; SWITCHES.len()];
 
 thread_local! {
-    static LATCHED: Cell<Option<[u8; SWITCHES.len()]>> = const { Cell::new(None) };
+    static LATCHED: Cell<Option<View>> = const { Cell::new(None) };
 }
 
 /// Takes this thread's view of the switches. Called where a command list starts and where a submission
@@ -83,25 +158,64 @@ pub fn latch() {
     }
 }
 
+/// This thread's view, for [`with`] on the threads that carry out what it decides.
+#[inline]
+pub fn current() -> Option<View> {
+    ARMED.load(Relaxed).then(|| LATCHED.get().unwrap_or_else(|| std::array::from_fn(|i| OVERRIDE[i].load(Relaxed))))
+}
+
+/// Runs `f` under `view`, then gives this thread its own back.
+#[inline]
+pub fn with<R>(view: Option<View>, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<View>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LATCHED.set(self.0);
+        }
+    }
+    let Some(view) = view else { return f() };
+    let _back = Back(LATCHED.replace(Some(view)));
+    f()
+}
+
+/// Whether this run may flip `s`: an arm names it (or a test has [`set`] it). For what has to be in place, or kept
+/// up, whichever way the switch stands now.
+pub fn named(s: Live) -> bool {
+    static NAMED: OnceLock<u64> = OnceLock::new();
+    let arms = *NAMED.get_or_init(|| {
+        let arms = std::env::var(super::SWITCHES_ENV).ok().and_then(|v| super::parse_arms(&v).ok()).unwrap_or_default();
+        let bit = |name: &str| SWITCHES.iter().position(|(n, _)| *n == name).map_or(0, |i| 1u64 << i);
+        arms.iter().flatten().fold(0, |all, (name, _)| all | bit(name))
+    });
+    (arms | TOUCHED.load(Relaxed)) >> (s as usize) & 1 != 0
+}
+
 /// The in-run A/B's answer for `s`: `None` = the switch's own variable decides.
 #[inline]
 pub fn get(s: Live) -> Option<bool> {
+    number(s).map(|n| n != 0)
+}
+
+/// [`get`] for a switch that takes a number.
+#[inline]
+pub fn number(s: Live) -> Option<u8> {
     if !ARMED.load(Relaxed) {
         return None;
     }
     match LATCHED.get().map_or_else(|| OVERRIDE[s as usize].load(Relaxed), |a| a[s as usize]) {
         UNSET => None,
-        v => Some(v == 2),
+        v => Some(v - 1),
     }
 }
 
-pub fn set(s: Live, on: Option<bool>) {
-    OVERRIDE[s as usize].store(on.map_or(UNSET, |b| 1 + u8::from(b)), Relaxed);
+pub fn set(s: Live, value: Option<u8>) {
+    TOUCHED.fetch_or(1 << s as usize, Relaxed);
+    OVERRIDE[s as usize].store(value.map_or(UNSET, |n| n.saturating_add(1)), Relaxed);
     ARMED.store(true, Relaxed);
 }
 
-/// `VICTORY_NAME=0|1` of an arm as `(switch, on)`; the refusal names what and why.
-pub fn parse(name: &str, value: &str) -> Result<(Live, bool), String> {
+/// `VICTORY_NAME=value` of an arm as `(switch, number)`; the refusal names what and why.
+pub fn parse(name: &str, value: &str) -> Result<(Live, u8), String> {
     let Some(&(_, s)) = SWITCHES.iter().find(|(n, _)| *n == name) else {
         let why = REFUSED.iter().find(|(n, _)| *n == name).map_or_else(
             || {
@@ -112,17 +226,13 @@ pub fn parse(name: &str, value: &str) -> Result<(Live, bool), String> {
         );
         return Err(format!("{name}: {why}"));
     };
-    match value {
-        "0" | "off" => Ok((s, false)),
-        "1" | "on" => Ok((s, true)),
-        _ => Err(format!("{name}={value}: only 0 or 1 can be flipped in a run")),
-    }
+    value_of(s, value.trim()).map(|n| (s, n)).map_err(|takes| format!("{name}={value}: in a run it can only be {takes}"))
 }
 
 /// Every arm checked and resolved; a switch named by no arm is left alone.
-pub fn parse_all(arms: &[super::Arm]) -> Result<Vec<Vec<(Live, bool)>>, String> {
+pub fn parse_all(arms: &[super::Arm]) -> Result<Vec<Vec<(Live, u8)>>, String> {
     if arms.is_empty() || arms.iter().any(Vec::is_empty) {
-        return Err("every switch arm needs at least one VICTORY_NAME=0|1".to_owned());
+        return Err("every switch arm needs at least one VICTORY_NAME=value".to_owned());
     }
     arms.iter().map(|arm| arm.iter().map(|(k, v)| parse(k, v)).collect()).collect()
 }
@@ -133,10 +243,10 @@ mod tests {
 
     #[test]
     fn unsafe_and_unknown_switches_are_refused_by_name() {
-        assert_eq!(parse("VICTORY_BIND_FACTS", "0"), Ok((Live::BindFacts, false)));
-        assert_eq!(parse("VICTORY_SPAN_MEMO_PAGE", "0"), Ok((Live::SpanMemoPage, false)));
-        assert_eq!(parse("VICTORY_TAINT_BIND_SHARDS", "1"), Ok((Live::TaintBindShards, true)));
-        assert_eq!(parse("VICTORY_TABLE_MIRROR", "0"), Ok((Live::TableMirror, false)));
+        assert_eq!(parse("VICTORY_BIND_FACTS", "0"), Ok((Live::BindFacts, 0)));
+        assert_eq!(parse("VICTORY_SPAN_MEMO_PAGE", "0"), Ok((Live::SpanMemoPage, 0)));
+        assert_eq!(parse("VICTORY_TAINT_BIND_SHARDS", "1"), Ok((Live::TaintBindShards, 1)));
+        assert_eq!(parse("VICTORY_TABLE_MIRROR", "0"), Ok((Live::TableMirror, 0)));
         assert!(parse("VICTORY_CH_BOOK_FX", "0").unwrap_err().contains("hasher"));
         assert!(parse("VICTORY_NOPE", "0").unwrap_err().contains("VICTORY_NOPE"));
         assert!(parse("VICTORY_BIND_FACTS", "7").is_err());
@@ -147,13 +257,55 @@ mod tests {
     }
 
     #[test]
+    fn numbers_are_taken_where_the_switch_has_them() {
+        assert_eq!(parse("VICTORY_ISSUE_AHEAD", "4"), Ok((Live::IssueAhead, 4)));
+        assert_eq!(parse("VICTORY_ISSUE_AHEAD", "0"), Ok((Live::IssueAhead, 0)));
+        assert_eq!(parse("VICTORY_QUEUE_OVERLAP", "8"), Ok((Live::QueueOverlap, 8)));
+        assert_eq!(parse("VICTORY_GPU_TIMESTAMPS", "submit"), Ok((Live::GpuTimestamps, MARKS_PER_BUFFER)));
+        for (name, value) in [
+            ("VICTORY_ISSUE_AHEAD", "17"),
+            ("VICTORY_QUEUE_OVERLAP", "1"),
+            ("VICTORY_QUEUE_OVERLAP", "17"),
+            ("VICTORY_QUEUE_OVERLAP", "auto"),
+            ("VICTORY_GPU_TIMESTAMPS", "0"),
+            ("VICTORY_SLICE_LINES", "2"),
+        ] {
+            assert!(parse(name, value).unwrap_err().contains(name), "{name}={value}");
+        }
+        for name in ["VICTORY_SHADOW_WINDOW_HOLD", "VICTORY_SHADOW_EDGE_REWRITES", "VICTORY_STENCIL_LAZY"] {
+            assert!(!parse(name, "1").unwrap_err().contains("not a switch"), "{name} is refused with its reason");
+        }
+    }
+
+    #[test]
+    fn a_view_goes_with_the_work_and_the_thread_gets_its_own_back() {
+        let s = Live::IssueAhead;
+        assert_eq!(number(s), None);
+        set(s, Some(4));
+        assert!(named(s));
+        latch();
+        let view = current();
+        set(s, Some(0));
+        std::thread::spawn(move || {
+            assert_eq!(number(s), Some(0));
+            assert_eq!(with(view, || number(s)), Some(4), "as where the work was decided");
+            assert_eq!(number(s), Some(0));
+        })
+        .join()
+        .unwrap();
+        set(s, None);
+        latch();
+        assert_eq!(number(s), None);
+    }
+
+    #[test]
     fn an_override_is_unset_until_set_and_can_be_given_back() {
         // A switch nothing else in this crate reads.
         let s = Live::CoveredFast;
         assert_eq!(get(s), None);
-        set(s, Some(false));
+        set(s, Some(0));
         assert_eq!(get(s), Some(false));
-        set(s, Some(true));
+        set(s, Some(1));
         assert_eq!(get(s), Some(true));
         set(s, None);
         assert_eq!(get(s), None);
@@ -162,9 +314,9 @@ mod tests {
     #[test]
     fn a_flip_waits_for_the_threads_next_latch() {
         let s = Live::RoomCache;
-        set(s, Some(false));
+        set(s, Some(0));
         latch();
-        set(s, Some(true));
+        set(s, Some(1));
         assert_eq!(get(s), Some(false), "mid-list: the value the list began with");
         std::thread::spawn(move || assert_eq!(get(s), Some(true), "no list here")).join().unwrap();
         latch();

@@ -164,8 +164,9 @@ impl Window {
         self.per_buffer_spans[usize::from(compute)].push((first, last));
     }
 
-    /// Replaces `by_pipeline[START].0` with the exact sorted-and-merged union GPU time
-    /// across both lanes for all `PerBuffer` intervals collected in this window.
+    /// Adds to `by_pipeline[START].0` the exact sorted-and-merged union GPU time across both lanes for all
+    /// `PerBuffer` intervals collected in this window. Only buffers marked at every bind have added to it before
+    /// (an in-run A/B of `VICTORY_GPU_TIMESTAMPS`). Once a window.
     fn finalize_per_buffer(&mut self) -> Option<f64> {
         if self.per_buffer_spans[0].is_empty() && self.per_buffer_spans[1].is_empty() {
             return None;
@@ -173,7 +174,7 @@ impl Window {
         let gfx_ns = union_merged_ns(&mut self.per_buffer_spans[0]);
         let cmp_ns = union_merged_ns(&mut self.per_buffer_spans[1]);
         let union_ms = (gfx_ns.saturating_add(cmp_ns)) as f64 * 1e-6;
-        self.by_pipeline.entry(timestamps::START).or_default().0 = union_ms;
+        self.by_pipeline.entry(timestamps::START).or_default().0 += union_ms;
         Some(union_ms)
     }
 }
@@ -212,7 +213,8 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     let Some((intervals, span)) = pool.resolve_into(ticks) else {
         return;
     };
-    let per_buffer = timestamps::mode() == timestamps::Mode::PerBuffer;
+    // The buffer's own way: an in-run A/B may have changed it since.
+    let per_buffer = pool.per_buffer();
     let own_span_ns = span.map(|(first, last)| last.saturating_sub(first));
     let mut guard = WINDOW_NOW.lock();
     let window = guard.get_or_insert_with(|| {
@@ -391,6 +393,17 @@ mod tests {
         // Covered: [100, 400) = 300, [500, 600) = 100 -> total 400.
         assert_eq!(union_merged_ns(&mut spans), 400);
         assert_eq!(union_merged_ns(&mut []), 0);
+    }
+
+    #[test]
+    fn a_window_of_both_kinds_of_buffers_counts_both() {
+        let mut w = Window::new(0);
+        // Marked at every bind: 1 ms before the first bind, 4 ms of a pipeline.
+        w.by_pipeline.insert(timestamps::START, (1.0, 1));
+        w.by_pipeline.insert(0xA, (4.0, 1));
+        w.record_per_buffer(false, 10_000_000, 12_000_000);
+        w.finalize_per_buffer();
+        assert_eq!(w.by_pipeline.values().map(|v| v.0).sum::<f64>(), 7.0);
     }
 
     #[test]

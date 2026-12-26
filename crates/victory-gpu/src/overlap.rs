@@ -38,6 +38,8 @@ pub(crate) const MAX_DEPTH: usize = 16;
 const _: () = {
     assert!(victory_vulkan::sanitize_publish::GENERATIONS >= 8 * MAX_DEPTH);
     assert!(crate::remap::MARGIN >= 32 * MAX_DEPTH as u64);
+    // What `victory-soak --ab-switches` checks an arm against.
+    assert!(victory_core::ab::live::RING_DEPTH as usize == MAX_DEPTH && DEFAULT_DEPTH == MAX_DEPTH);
 };
 
 /// What the queue does, decided once from the environment.

@@ -12,6 +12,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
+use victory_core::ab::live;
 
 use super::owned::{Slot, recording_pool};
 use crate::device::Device;
@@ -84,6 +85,8 @@ struct Job {
     streams: Arc<Vec<Stream>>,
     seed: LayoutMap,
     spare: Spare,
+    /// The in-run A/B's arm the lists were planned under.
+    view: Option<live::View>,
 }
 
 enum State {
@@ -111,10 +114,10 @@ impl Cell {
                 _ => return,
             }
         };
-        let Job { streams, seed, mut spare } = job;
+        let Job { streams, seed, mut spare, view } = job;
         let recorded = catch_unwind(AssertUnwindSafe(|| {
             let Spare { slot, timing, device } = &mut spare;
-            with_local_layouts(seed, || slot.record(device, |c| streams[at].record_with(c, timing.as_mut())))
+            live::with(view, || with_local_layouts(seed, || slot.record(device, |c| streams[at].record_with(c, timing.as_mut()))))
         }));
         let (result, end) = recorded.unwrap_or_else(|_| (Err("recording ahead panicked".to_owned()), LayoutMap::default()));
         // Before `Done`: whoever sees that takes the streams back.
@@ -166,11 +169,12 @@ impl Ahead {
             entry.recorded_serially(&seeds);
         }
         let streams = Arc::new(streams);
+        let view = live::current();
         let cells: Arc<[Cell]> = spares
             .into_iter()
             .zip(seeds)
             .map(|(spare, seed)| {
-                let job = Job { streams: Arc::clone(&streams), seed, spare };
+                let job = Job { streams: Arc::clone(&streams), seed, spare, view };
                 Cell { state: Mutex::new(State::Waiting(Box::new(job))), done: Condvar::new() }
             })
             .collect();

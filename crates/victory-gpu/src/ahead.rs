@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use parking_lot::Mutex;
+use victory_core::ab::live::{self, Live};
 use victory_vulkan::command::ahead::{Ahead, Ready, Spare};
 use victory_vulkan::device::Device;
 use victory_vulkan::stream::Stream;
@@ -45,16 +46,27 @@ static FINISH_NS: AtomicU64 = AtomicU64::new(0);
 const REASONS: [&str; 4] = ["image", "unplanned", "world", "failed"];
 static DISCARDED: [AtomicU64; REASONS.len()] = [const { AtomicU64::new(0) }; REASONS.len()];
 
-/// The switch: submissions in the window, the one being issued among them (`0`, `1`: off).
-pub(crate) fn depth() -> usize {
+/// The switch: submissions in the window, the one being issued among them (`0`, `1`: off). The in-run A/B may
+/// move it between two calls of [`look`]: what is marked is taken at its own turn whatever the window is then, and a
+/// window of 0 only marks nothing new ([`mark_window`] still sees what goes past).
+fn depth() -> usize {
+    live::number(Live::IssueAhead).map_or_else(own, usize::from)
+}
+
+/// The run's own setting.
+fn own() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        let n = setting(std::env::var("VICTORY_ISSUE_AHEAD").ok().as_deref());
-        if n > 1 {
-            crate::counters::register_provider(counts);
-        }
-        n
-    })
+    *N.get_or_init(|| setting(std::env::var("VICTORY_ISSUE_AHEAD").ok().as_deref()))
+}
+
+/// Whether the worker is to call [`look`] at all: the switch is on, or an arm of the in-run A/B may turn it on.
+pub(crate) fn wanted() -> bool {
+    let wanted = own() > 1 || live::named(Live::IssueAhead);
+    if wanted {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::counters::register_provider(counts));
+    }
+    wanted
 }
 
 fn setting(value: Option<&str>) -> usize {
@@ -197,6 +209,8 @@ pub(crate) fn commit(ready: Ready, n: usize) -> Option<Vec<Spare>> {
 
 /// The worker is about to issue `t`: marks what follows it, and answers the planning to do.
 pub(crate) fn look(model: &mut Model<Pending>, t: &mut Ticket<Pending>) -> Option<Box<dyn FnOnce()>> {
+    // Planned below and recorded by other threads under what is seen here.
+    live::latch();
     if !possible() {
         return None;
     }

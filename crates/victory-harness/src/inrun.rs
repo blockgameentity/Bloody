@@ -100,6 +100,7 @@ impl Flags {
         if !self.switches.is_empty() {
             live::parse_all(&self.switches).map_err(|e| anyhow::anyhow!("--ab-switches: {e}"))?;
             mirror_base(&self.switches, std::env::var("VICTORY_TABLE_MIRROR").ok().as_deref())?;
+            crate::inrun_base::check(&self.switches, !self.variants.is_empty(), |k| std::env::var(k).ok())?;
         }
         Ok(())
     }

@@ -104,3 +104,53 @@ fn a_released_queue_leaves_the_worker_nothing_to_plan() {
     assert_eq!(specs.iter().filter(|s| matches!(*s.0.lock(), Stage::Gone)).count(), specs.len() - 1);
     assert_eq!(OUT.load(Relaxed), 1, "the one being issued");
 }
+
+#[test]
+fn a_window_closed_in_the_middle_drains_in_order_and_opens_again() {
+    let mut m = backlog(9);
+    let mut seen = Vec::new();
+    // The in-run A/B turns the switch off with two marked ahead and on again once they are gone, then off and on while some are out.
+    for (value, depth) in [4, 0, 0, 0, 4, 0, 4, 4, 0].into_iter().enumerate() {
+        let value = value as u64 + 1;
+        let mut t = next(&mut m);
+        let ahead = t.payload.ahead.is_some();
+        let new = mark_window(depth, &mut m, &mut t).map(|(s, restart)| (s.len(), restart));
+        if depth == 0 {
+            assert!(new.is_none(), "submission {value}: nothing new is marked");
+        }
+        seen.push((ahead, new));
+        assert_eq!(issue(&mut m, t, value), value as usize, "every submission keeps its lists and its turn");
+    }
+    let want = [
+        (false, Some((4, true))),
+        (true, None),
+        (true, None),
+        (true, None),
+        // Nothing was out: a new chain, from what is issued.
+        (false, Some((4, true))),
+        (true, None),
+        // Two are still out and nothing went past them: the chain goes on.
+        (true, None),
+        (true, None),
+        (false, None),
+    ];
+    assert_eq!(seen, want);
+    assert_eq!(OUT.load(Relaxed), 0);
+}
+
+#[test]
+fn what_was_not_marked_while_closed_starts_a_new_chain() {
+    let mut m = backlog(3);
+    let mut t = next(&mut m);
+    assert_eq!(mark_window(2, &mut m, &mut t).map(|s| s.0.len()), Some(2));
+    issue(&mut m, t, 1);
+    // Closed: a submission nobody marked overtakes the marked one.
+    let Admit::Now(mut other) = m.submit(2, LANE, false, pending(1)) else { panic!() };
+    assert!(mark_window(0, &mut m, &mut other).is_none());
+    issue(&mut m, other, 2);
+    assert!(STALE.load(Relaxed), "seen although the window is closed");
+    let mut t = next(&mut m);
+    assert!(t.payload.ahead.is_some() && mark_window(4, &mut m, &mut t).is_none(), "open again, but not on that chain");
+    issue(&mut m, t, 3);
+    assert_eq!(OUT.load(Relaxed), 0);
+}

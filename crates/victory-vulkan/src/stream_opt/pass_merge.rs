@@ -35,7 +35,13 @@ pub fn merge_same_target_enabled() -> bool {
 }
 
 /// Whether a merge may leave attachment barriers waiting (`VICTORY_MERGE_HELD_BARRIER=1`, default off).
+/// A stream's layout plan and its recording must get one answer: the in-run A/B's arm goes with the submission
+/// (`victory_core::ab::live::with`).
 pub fn merge_held_enabled() -> bool {
+    use victory_core::ab::live::{Live, get};
+    if let Some(on) = get(Live::MergeHeldBarrier) {
+        return on;
+    }
     static ON: AtomicU8 = AtomicU8::new(0);
     switch(&ON, "VICTORY_MERGE_HELD_BARRIER")
 }
