@@ -188,7 +188,8 @@ fn planned_structure(program: &NativeProgram, p: &Program) -> Result<Structured,
     let ww = if narrow { super::whole_wave::plan(p, super::wave::host_lanes()).wave_skip } else { Vec::new() };
     let no_skip: Vec<bool> = (0..p.blocks.len())
         .map(|b| {
-            structure::mask_skip(p, b) && {
+            // A far skip (behind its switch) is always entered: its region is most of the program.
+            structure::far_skip(p, b) || structure::mask_skip(p, b) && {
                 let victory_shader::ir::Exit::Branch { taken, .. } = p.blocks[b].exit else { return false };
                 let (from, to) = (p.blocks[b].offset, p.blocks[taken].offset);
                 ww.get(b).copied().unwrap_or(false) || sites.iter().any(|&(_, at)| at > from && at < to)

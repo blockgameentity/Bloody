@@ -37,7 +37,11 @@ pub(crate) fn enabled() -> bool {
 /// The regions `st` enters with every lane, as `structure_plan` takes them.
 pub(crate) fn entered(p: &Program, st: &Structured) -> Vec<bool> {
     (0..p.blocks.len())
-        .map(|b| structure::mask_skip(p, b) && matches!(st.exits[b], LaneExit::Branch { when: Bool::FALSE, .. }))
+        .map(|b| match st.exits[b] {
+            LaneExit::Branch { when: Bool::FALSE, .. } => structure::mask_skip(p, b),
+            LaneExit::Branch { when: Bool::TRUE, .. } => structure::far_skip(p, b),
+            _ => false,
+        })
         .collect()
 }
 

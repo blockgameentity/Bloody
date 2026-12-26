@@ -113,8 +113,11 @@ impl<'a> Lanes<'a> {
                 && let Some(last) = p.blocks[b].insts.last()
             {
                 let skip = super::mask_skip(p, b);
-                let when = if self.skip_free.get(b).copied().unwrap_or(false) && skip {
+                let enter = self.skip_free.get(b).copied().unwrap_or(false);
+                let when = if enter && skip {
                     Bool::FALSE
+                } else if enter && super::far_skip(p, b) {
+                    Bool::TRUE
                 } else if self.wave_skip.get(b).copied().unwrap_or(false)
                     && let Some((mask, taken_by)) = self.wave_test(last)
                 {

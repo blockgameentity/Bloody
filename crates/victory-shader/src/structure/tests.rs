@@ -288,3 +288,35 @@ fn masked_retry_gating_ignores_a_bare_compare_into_vcc() {
     cmpx[2] = 0x7DA4_0081; // v_cmpx_eq_u32 exec, 1, v0
     assert!(!seeds::masked_repeat(&build(&cmpx, true), 1));
 }
+
+/// The compiler's `s_cbranch_execz` past a branch's reach: `s_cbranch_execnz body` over a far jump
+/// to the end. With every lane entering the regions the branch is constant, as an `execz` one is.
+#[test]
+fn a_far_skip_is_entered_by_every_lane_behind_its_switch() {
+    let p = build(
+        &[
+            0x7D8A_0083, // v_cmp_ne_u32 vcc, 3, v0
+            0xBE84_246A, // s_and_saveexec_b64 s[4:5], vcc
+            0xBF89_0005, // s_cbranch_execnz -> 32
+            0xBE86_1F00, // s_getpc_b64 s[6:7] (16)
+            0x8006_FF06, // s_add_u32 s6, s6, 20 -> 36
+            20,
+            0x8207_8007, // s_addc_u32 s7, s7, 0
+            0xBE80_2006, // s_setpc_b64 s[6:7]
+            0x7E02_0280, // 32: v_mov_b32 v1, 0
+            S_ENDPGM,    // 36
+        ],
+        true,
+    );
+    let entered = || {
+        let s = structure_with(&p, true).unwrap();
+        (matches!(s.exits[0], LaneExit::Branch { when: Bool::TRUE, taken: 2, not_taken: 1 }), s.guards[2][0].is_some())
+    };
+    assert_eq!(p.blocks[1].exit, Exit::Jump(3));
+    // SAFETY: nextest runs each test in its own process; this one is single-threaded.
+    unsafe { std::env::remove_var("VICTORY_LANE_EXACT_FAR") };
+    assert_eq!(entered(), (false, false), "off: each lane takes the branch on its own");
+    // SAFETY: as above.
+    unsafe { std::env::set_var("VICTORY_LANE_EXACT_FAR", "1") };
+    assert_eq!(entered(), (true, true), "entered by all, the write under its lane guard");
+}

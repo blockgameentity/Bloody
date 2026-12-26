@@ -119,3 +119,85 @@ fn a_readlane_of_the_upper_half_reads_its_own_console_wave() {
         }
     }
 }
+
+/// [`count_program`] behind the form `CS_ShadowRenderTiledCascades{,Alpha}CBPPPC` (761c7957, 02765e48)
+/// open with, an `s_cbranch_execz` to an end out of a branch's reach: `s_and_saveexec; s_cbranch_execnz
+/// body; s_getpc / s_add / s_addc / s_setpc end`. `test`: the compare choosing the lanes that stay.
+fn far_skip_program(test: u32) -> NativeProgram {
+    make(
+        &[
+            test,
+            sop1(0x24, 4, VCC_LO),              // s_and_saveexec_b64 s[4:5], vcc
+            0xBF89_0005,                        // s_cbranch_execnz body
+            sop1(0x1F, 6, 0),                   // s_getpc_b64 s[6:7] -> 16
+            0x8006_FF06,                        // s_add_u32 s6, s6, 32 -> 48
+            32,
+            0x8207_8007,                        // s_addc_u32 s7, s7, 0
+            sop1(0x20, 0, 6),                   // s_setpc_b64 s[6:7]
+            0x7C00_0000 | 0xC2 << 17 | int(40), // 32, body: v_cmp_eq_u32 vcc, 40, v0
+            sop1(0x10, 2, VCC_LO),              // s_bcnt1_i32_b64 s2, vcc
+            0xBF84_0001,                        // s_cbranch_scc0 +1
+            vop1(0x01, 3, int(7)),              // v_mov_b32 v3, 7
+            0xBF81_0000,                        // 48: s_endpgm
+        ],
+        [128, 1, 1],
+    )
+}
+
+#[test]
+fn a_wave_count_behind_a_far_skip_is_the_console_waves() {
+    let v3 = std::collections::BTreeSet::from([victory_shader::ir::Reg::V(3)]);
+    let far = |on: bool| {
+        // SAFETY: nextest runs each test in its own process; these tests are single-threaded.
+        unsafe { std::env::set_var("VICTORY_LANE_EXACT_FAR", if on { "1" } else { "0" }) }
+    };
+    set_waves(true);
+    // Lane 3 stays out; then the whole of console wave 1, whose invocations must still meet every barrier.
+    for test in [0x7C00_0000 | 0xC5 << 17 | int(3), 0x7C00_0000 | 0xC4 << 17 | int(64)] {
+        let program = far_skip_program(test);
+        far(true);
+        validates(&program);
+        for seed in [7u64, 8, 9] {
+            let v = wg::compare(&program, seed, 32, Some(&v3));
+            println!("{test:#x} seed {seed}: {v:?}");
+            assert!(matches!(v, WgVerdict::Match { .. }), "{test:#x} seed {seed}: {v:?}");
+        }
+        far(false);
+        let old = wg::compare(&program, 7, 32, Some(&v3));
+        println!("{test:#x} old: {old:?}");
+        assert!(matches!(old, WgVerdict::Mismatch(_)), "{test:#x}: lanes 0-31 should miss lane 40's vote: {old:?}");
+    }
+}
+
+/// The two archive programs of that form: the switch gives them the exchanges the other tiled shadow
+/// writers have (3 barriers before, all in front of the far jump).
+#[test]
+#[ignore = "needs shaders.rpf (ARCHDIFF_ARCHIVE); translates two 100 KB programs twice"]
+fn the_far_skip_shadow_writers_get_their_exchanges() {
+    // SAFETY: nextest runs each test in its own process; single-threaded.
+    unsafe { std::env::set_var("ARCHDIFF_HASH", "02765e480405d562,761c7957143f6f0b") };
+    let data = super::archive::open().expect("shaders.rpf");
+    let programs = super::archive::compute(&data, "CS_ShadowRenderTiled", 2);
+    assert_eq!(programs.len(), 2);
+    set_waves(true);
+    let barriers = |program: &NativeProgram, on: &str| {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_LANE_EXACT_FAR", on) };
+        let m = victory_shader::emit::with_host_max_wave(32, || crate::driver::translate_program(program)).expect("translates");
+        if let Some(reason) = crate::validate::validate(&m.spirv).reason() {
+            panic!("spirv-val: {reason}");
+        }
+        let words: Vec<u32> = m.spirv.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let (mut at, mut n) = (5, 0);
+        while at < words.len() {
+            n += usize::from(words[at] & 0xFFFF == 224); // OpControlBarrier
+            at += (words[at] >> 16).max(1) as usize;
+        }
+        (n, words.len())
+    };
+    for e in &programs {
+        let (off, on) = (barriers(&e.program, "0"), barriers(&e.program, "1"));
+        println!("{} {}: (barriers, words) {off:?} -> {on:?}", e.hash, e.name);
+        assert!(on.0 > off.0, "{}: {off:?} -> {on:?}", e.hash);
+    }
+}

@@ -180,13 +180,53 @@ pub fn mask_skip(p: &Program, b: usize) -> bool {
             .any(|k| k.offset > from && k.offset < to && matches!(k.exit, Exit::End | Exit::Indirect))
 }
 
+/// `VICTORY_LANE_EXACT_FAR=1` (keyed; off by default until measured): [`far_skip`] regions are
+/// entered by every lane of the exact plan, as [`mask_skip`] ones are.
+fn far_skips() -> bool {
+    std::env::var_os("VICTORY_LANE_EXACT_FAR").is_some_and(|v| v == "1")
+}
+
+/// [`mask_skip`] where the skip's target is out of a branch's reach (over 128 KiB): the compiler
+/// turns `s_cbranch_execz end` into `s_cbranch_execnz body; s_getpc_b64; s_add_u32; s_addc_u32;
+/// s_setpc_b64 end`, with the body behind the jump. The region is the *taken* side, so entering it
+/// with every lane makes the branch always taken. Taken per lane instead, it left the exact plan no
+/// uniform point after it: `CS_ShadowRenderTiledCascades{,Alpha}CBPPPC` (761c7957, 02765e48) kept
+/// half-wave counts where the other tiled shadow writers are exact.
+pub fn far_skip(p: &Program, b: usize) -> bool {
+    let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+        return false;
+    };
+    if p.blocks[b].insts.last().is_none_or(|i| i.name() != "s_cbranch_execnz") || !far_skips() {
+        return false;
+    }
+    let hop = &p.blocks[not_taken];
+    let Exit::Jump(end) = hop.exit else {
+        return false;
+    };
+    let (from, body, to) = (p.blocks[b].offset, p.blocks[taken].offset, p.blocks[end].offset);
+    // Nothing but the jump on the way round the body, reached from this branch only.
+    hop.preds == [b]
+        && hop.insts.last().is_some_and(|i| i.name() == "s_setpc_b64")
+        && hop.insts.iter().all(|i| {
+            matches!(i.name(), "s_getpc_b64" | "s_add_u32" | "s_sub_u32" | "s_addc_u32" | "s_subb_u32" | "s_setpc_b64")
+        })
+        && from < hop.offset
+        && hop.offset < body
+        && body < to
+        && !p
+            .blocks
+            .iter()
+            .any(|k| k.offset > from && k.offset < to && matches!(k.exit, Exit::End | Exit::Indirect))
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     structure_with(program, false)
 }
 
 /// [`structure`], optionally with every [`mask_skip`] branch never taken: the
-/// region it jumps over is entered by all lanes and guarded per instruction.
+/// region it jumps over is entered by all lanes and guarded per instruction
+/// (a [`far_skip`] branch always taken, for the same).
 pub fn structure_with(program: &Program, skip_free: bool) -> Result<Structured, ShaderError> {
     structure_keeping(program, if skip_free { vec![true; program.blocks.len()] } else { Vec::new() })
 }
