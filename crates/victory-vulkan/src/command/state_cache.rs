@@ -270,6 +270,7 @@ pub(crate) struct StateCache {
     depth_compare: Option<vk::CompareOp>,
     depth_bounds_test: Option<bool>,
     depth_bias_enable: Option<bool>,
+    depth_bias: Option<[u32; 3]>,
     stencil_test: Option<bool>,
     stencil_front: Option<StencilOpState>,
     stencil_back: Option<StencilOpState>,
@@ -311,6 +312,7 @@ impl StateCache {
             depth_compare: None,
             depth_bounds_test: None,
             depth_bias_enable: None,
+            depth_bias: None,
             stencil_test: None,
             stencil_front: None,
             stencil_back: None,
@@ -370,6 +372,7 @@ impl StateCache {
         self.depth_compare = None;
         self.depth_bounds_test = None;
         self.depth_bias_enable = None;
+        self.depth_bias = None;
         self.stencil_test = None;
         self.stencil_front = None;
         self.stencil_back = None;
@@ -515,6 +518,10 @@ impl StateCache {
 
     pub(crate) fn same_or_set_depth_bias_enable(&mut self, on: bool) -> bool {
         same_or_set(&mut self.depth_bias_enable, on)
+    }
+
+    pub(crate) fn same_or_set_depth_bias(&mut self, bias: [f32; 3]) -> bool {
+        same_or_set(&mut self.depth_bias, bias.map(f32::to_bits))
     }
 
     pub(crate) fn same_or_set_stencil_test(&mut self, on: bool) -> bool {
@@ -698,6 +705,29 @@ fn same_or_set<T: Copy + PartialEq>(slot: &mut Option<T>, val: T) -> bool {
 mod tests {
     use super::*;
     use vk::Handle;
+
+    #[test]
+    fn a_depth_bias_is_elided_only_while_it_stands() {
+        let mut c = StateCache::new();
+        let bias = [1.0, 0.00225, 1.8125];
+        assert!(!c.same_or_set_depth_bias(bias));
+        assert!(c.same_or_set_depth_bias(bias));
+        for at in 0..3 {
+            let mut other = bias;
+            other[at] += 1.0;
+            assert!(!c.same_or_set_depth_bias(other), "word {at}");
+            assert!(!c.same_or_set_depth_bias(bias));
+        }
+        // Switched off and on again: the values still stand.
+        assert!(!c.same_or_set_depth_bias_enable(true));
+        assert!(!c.same_or_set_depth_bias_enable(false));
+        assert!(c.same_or_set_depth_bias(bias));
+        // Another pipeline's static state (`depth_copy`), a pass's end, a new command buffer: said again.
+        c.invalidate_graphics();
+        assert!(!c.same_or_set_depth_bias(bias) && !c.same_or_set_depth_bias_enable(false));
+        c.reset();
+        assert!(!c.same_or_set_depth_bias(bias) && !c.same_or_set_depth_bias_enable(false));
+    }
 
     #[test]
     fn dedup_defaults_on_and_rolls_back_on_zero() {

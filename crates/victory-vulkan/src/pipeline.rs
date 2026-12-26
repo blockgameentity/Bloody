@@ -1816,8 +1816,8 @@ pub struct Stage<'a> {
     pub module: &'a ShaderModule,
 }
 
-/// The rasterization state every title pipeline has: filled. The faces it culls and its front are
-/// dynamic (`crate::raster_mode`); what stands here for them is not used.
+/// The rasterization state every title pipeline has: filled. The faces it culls, its front and its
+/// depth bias are dynamic (`crate::raster_mode`, `crate::raster::bias`); what stands here for them is not used.
 pub(crate) fn raster_state() -> vk::PipelineRasterizationStateCreateInfo<'static> {
     vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
@@ -2017,11 +2017,13 @@ pub struct Pipeline {
 
 /// Dynamic states for mesh-shader graphics pipelines: `PIPELINE_STATES` without
 /// vertex-input / primitive-topology states.
-const MESH_PIPELINE_STATES: [vk::DynamicState; 16] = [
+const MESH_PIPELINE_STATES: [vk::DynamicState; 18] = [
     vk::DynamicState::VIEWPORT,
     vk::DynamicState::SCISSOR,
     vk::DynamicState::CULL_MODE,
     vk::DynamicState::FRONT_FACE,
+    vk::DynamicState::DEPTH_BIAS_ENABLE,
+    vk::DynamicState::DEPTH_BIAS,
     vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
     vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
     vk::DynamicState::COLOR_WRITE_MASK_EXT,

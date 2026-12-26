@@ -292,7 +292,7 @@ mod tests {
         let state = entry_key(&other, &c, "t1", |_, c| Some((vec![c[0]], vec![7]))).unwrap().unwrap();
         assert_ne!(a, state);
         // The dual-source variant is another key; the plain entry names the graphics state version.
-        assert_eq!(state_text(&gfx("aaaaaaaaaaaaaaaa")), "g [97] None 3 [(34, 0, 0)] [\"vertex\", \"pixel\"] warm-state-4");
+        assert_eq!(state_text(&gfx("aaaaaaaaaaaaaaaa")), "g [97] None 3 [(34, 0, 0)] [\"vertex\", \"pixel\"] warm-state-5");
         let mut dual = gfx("aaaaaaaaaaaaaaaa");
         if let Entry::Graphics { dual: d, .. } = &mut dual {
             *d = true;

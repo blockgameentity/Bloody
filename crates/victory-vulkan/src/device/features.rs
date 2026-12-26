@@ -97,6 +97,8 @@ pub struct Extensions {
     pub fragment_shader_interlock: bool,
     /// `dualSrcBlend` enabled: `SRC1_*` blend factors read a pixel shader's `Location 0 Index 1`.
     pub dual_src_blend: bool,
+    /// `depthBiasClamp` enabled: `vkCmdSetDepthBias` may bound the bias.
+    pub depth_bias_clamp: bool,
     /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
     /// depth and stencil state, vertex strides as commands.
     pub extended_dynamic_state: bool,
@@ -239,6 +241,7 @@ impl Extensions {
             pipeline_binary = self.pipeline_binary,
             mesh_shader = self.mesh_shader,
             dual_src_blend = self.dual_src_blend,
+            depth_bias_clamp = self.depth_bias_clamp,
             fragment_shader_interlock = self.fragment_shader_interlock,
             sparse_strict = self.sparse_strict,
             sparse_residency_aliased = self.sparse.residency_aliased,
@@ -277,6 +280,8 @@ pub(super) struct Offered {
     pub(super) geometry_shader: bool,
     /// `dualSrcBlend`: `VK_BLEND_FACTOR_SRC1_*` in `vkCmdSetColorBlendEquationEXT`.
     pub(super) dual_src_blend: bool,
+    /// `depthBiasClamp`: a title's `DepthBiasClamp` (`raster::bias`).
+    pub(super) depth_bias_clamp: bool,
     /// `shaderClipDistance`, `shaderCullDistance`: what `exp pos1..` becomes.
     pub(super) clip_distance: bool,
     pub(super) cull_distance: bool,
@@ -356,6 +361,7 @@ impl Offered {
         if self.dual_src_blend {
             core = core.dual_src_blend(true);
         }
+        core = core.depth_bias_clamp(self.depth_bias_clamp);
         core = core.shader_clip_distance(self.clip_distance).shader_cull_distance(self.cull_distance);
         if self.independent_blend {
             core = core.independent_blend(true);
@@ -554,6 +560,7 @@ pub(super) fn available_features(
         vertex_stores: core.vertex_pipeline_stores_and_atomics == vk::TRUE,
         geometry_shader: core.geometry_shader == vk::TRUE,
         dual_src_blend: core.dual_src_blend == vk::TRUE,
+        depth_bias_clamp: core.depth_bias_clamp == vk::TRUE,
         clip_distance: core.shader_clip_distance == vk::TRUE,
         cull_distance: core.shader_cull_distance == vk::TRUE,
         independent_blend: core.independent_blend == vk::TRUE,

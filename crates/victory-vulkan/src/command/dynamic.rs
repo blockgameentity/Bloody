@@ -183,6 +183,17 @@ impl CommandBuffer<'_> {
         Ok(())
     }
 
+    /// `vkCmdSetDepthBias`. A device without `depthBiasClamp` takes no clamp but 0 (`VUID-vkCmdSetDepthBias-depthBiasClamp-00790`):
+    /// the bias is then unbounded, as it is for a title that states no clamp.
+    pub fn set_depth_bias(&self, constant: f32, clamp: f32, slope: f32) {
+        let clamp = if self.backend_device().extensions.depth_bias_clamp { clamp } else { 0.0 };
+        if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_depth_bias([constant, clamp, slope]) {
+            return;
+        }
+        // SAFETY: core 1.0 state; recording is open, and the clamp is 0 without its feature.
+        unsafe { self.device().cmd_set_depth_bias(self.raw(), constant, clamp, slope) };
+    }
+
     /// `vkCmdSetStencilTestEnable`.
     pub fn set_stencil_test(&self, on: bool) -> Result<(), String> {
         let device = self.eds1()?;

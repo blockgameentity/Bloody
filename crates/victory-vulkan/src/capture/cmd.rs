@@ -45,6 +45,8 @@ pub enum DynRec {
     /// bindings `[binding, stride, per_instance, divisor]`, attributes `[location, binding, format, offset]`.
     VertexInput { bindings: Vec<[u32; 4]>, attributes: Vec<[i32; 4]> },
     BindVertexBuffers2 { first: u32, buffers: Vec<VBuf> },
+    /// `[constant, clamp, slope]` as bits: the bias on, with these.
+    DepthBias([u32; 3]),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

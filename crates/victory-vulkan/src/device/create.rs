@@ -539,6 +539,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         mesh_shader: offered.mesh_shader && enabled.contains(&vk::EXT_MESH_SHADER_NAME), shader_float16: offered.shader_float16, fragment_shader_interlock: interlock_offered.pixel,
         ray_tracing: offered.ray_tracing,
         dual_src_blend: offered.dual_src_blend,
+        depth_bias_clamp: offered.depth_bias_clamp,
         sparse_strict: sparse && sparse_caps.residency_non_resident_strict,
         sparse: sparse_caps,
         ..Extensions::default()

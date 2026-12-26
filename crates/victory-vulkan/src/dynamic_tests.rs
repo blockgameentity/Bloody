@@ -25,6 +25,7 @@ fn every_state() -> Vec<DynamicState> {
         DynamicState::DepthCompare(vk::CompareOp::LESS_OR_EQUAL),
         DynamicState::DepthBoundsTest(false),
         DynamicState::DepthBiasEnable(false),
+        DynamicState::DepthBias { constant: 1.0, clamp: 0.00225, slope: 1.8125 },
         DynamicState::StencilTest(true),
         DynamicState::StencilOp {
             faces: vk::StencilFaceFlags::FRONT_AND_BACK,
@@ -118,7 +119,9 @@ fn dynamic_state_records_where_the_device_has_it_or_refuses() {
             | DynamicState::StencilTest(_)
             | DynamicState::StencilOp { .. }
             | DynamicState::BindVertexBuffers2 { .. } => e.extended_dynamic_state,
-            DynamicState::PrimitiveRestart(_) | DynamicState::DepthBiasEnable(_) => {
+            DynamicState::PrimitiveRestart(_)
+            | DynamicState::DepthBiasEnable(_)
+            | DynamicState::DepthBias { .. } => {
                 e.extended_dynamic_state2
             }
             DynamicState::ColorBlendEnable { .. } => e.eds3.color_blend_enable,

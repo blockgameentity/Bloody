@@ -271,3 +271,39 @@ fn an_older_image_record_without_kind_or_depth_is_a_2d_image() {
     let rec: model::ImageRec = serde_json::from_str(json).unwrap();
     assert_eq!((rec.kind.as_str(), rec.depth), ("", 0));
 }
+
+#[test]
+fn a_depth_bias_travels_as_bits_and_an_older_capture_opens_its_passes_without_one() {
+    use crate::dynamic::DynamicState;
+    struct Same;
+    impl decode::RawMap for Same {
+        fn image(&self, raw: u64) -> Option<u64> { Some(raw) }
+        fn view(&self, raw: u64) -> Option<u64> { Some(raw) }
+        fn buffer(&self, raw: u64) -> Option<u64> { Some(raw) }
+        fn pipeline(&self, raw: u64) -> Option<u64> { Some(raw) }
+        fn layout(&self, raw: u64) -> Option<u64> { Some(raw) }
+        fn set(&self, raw: u64) -> Option<u64> { Some(raw) }
+    }
+    let bias = Command::Dynamic(DynamicState::DepthBias { constant: 1.0, clamp: f32::NAN, slope: 1.8125 });
+    let rec = encode::encode(&bias).unwrap();
+    let json = serde_json::to_string(&rec).unwrap();
+    let back: CmdRec = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, rec);
+    assert_eq!(encode::encode(&decode::decode(&back, &decode::Identity).unwrap()).unwrap(), rec);
+
+    let old: Vec<CmdRec> = commands().iter().map(|c| encode::encode(c).unwrap()).collect();
+    assert!(old.iter().all(|c| !matches!(c, CmdRec::Dynamic(cmd::DynRec::DepthBiasEnable(_)))));
+    let passes = old.iter().filter(|c| matches!(c, CmdRec::BeginTarget { .. })).count();
+    assert!(passes > 0);
+    let stream = decode::stream_of(&old, &Same).unwrap().into_commands();
+    assert_eq!(stream.len(), old.len() + passes);
+    for (at, c) in stream.iter().enumerate() {
+        if matches!(c, Command::BeginTarget { .. }) {
+            assert!(matches!(stream[at + 1], Command::Dynamic(DynamicState::DepthBiasEnable(false))));
+        }
+    }
+    // A capture that states the bias anywhere is replayed command for command.
+    let mut new = old.clone();
+    new.push(rec);
+    assert_eq!(decode::stream_of(&new, &Same).unwrap().into_commands().len(), new.len());
+}

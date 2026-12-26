@@ -77,6 +77,13 @@ pub enum DynamicState {
     DepthCompare(vk::CompareOp),
     DepthBoundsTest(bool),
     DepthBiasEnable(bool),
+    /// The bias on, with its three numbers (`raster::bias`); [`Self::DepthBiasEnable`]`(false)` is the bias off, so a
+    /// block has one slot for both and a pipeline without a bias always undoes the one before it.
+    DepthBias {
+        constant: f32,
+        clamp: f32,
+        slope: f32,
+    },
     StencilTest(bool),
     StencilOp {
         faces: vk::StencilFaceFlags,
@@ -125,6 +132,7 @@ impl DynamicState {
             DynamicState::DepthCompare(_) => "set_depth_compare",
             DynamicState::DepthBoundsTest(_) => "set_depth_bounds_test",
             DynamicState::DepthBiasEnable(_) => "set_depth_bias_enable",
+            DynamicState::DepthBias { .. } => "set_depth_bias",
             DynamicState::StencilTest(_) => "set_stencil_test",
             DynamicState::StencilOp { .. } => "set_stencil_op",
             DynamicState::StencilCompareMask(_) => "set_stencil_compare_mask",
@@ -152,6 +160,11 @@ impl DynamicState {
             DynamicState::DepthCompare(op) => commands.set_depth_compare(*op),
             DynamicState::DepthBoundsTest(on) => commands.set_depth_bounds_test(*on),
             DynamicState::DepthBiasEnable(on) => commands.set_depth_bias_enable(*on),
+            DynamicState::DepthBias { constant, clamp, slope } => {
+                commands.set_depth_bias_enable(true)?;
+                commands.set_depth_bias(*constant, *clamp, *slope);
+                Ok(())
+            }
             DynamicState::StencilTest(on) => commands.set_stencil_test(*on),
             DynamicState::StencilOp {
                 faces,
@@ -252,11 +265,13 @@ impl DynamicState {
 
 /// The dynamic states every graphics pipeline declares: what the recorder
 /// sets before a draw (`docs/vulkan-dynamic-state.md`, step 3).
-pub const PIPELINE_STATES: [vk::DynamicState; 18] = [
+pub const PIPELINE_STATES: [vk::DynamicState; 20] = [
     vk::DynamicState::VIEWPORT,
     vk::DynamicState::SCISSOR,
     vk::DynamicState::CULL_MODE,
     vk::DynamicState::FRONT_FACE,
+    vk::DynamicState::DEPTH_BIAS_ENABLE,
+    vk::DynamicState::DEPTH_BIAS,
     vk::DynamicState::PRIMITIVE_TOPOLOGY,
     vk::DynamicState::VERTEX_INPUT_EXT,
     vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
@@ -293,6 +308,8 @@ pub fn missing(device: &crate::device::Device) -> Vec<&'static str> {
     let e = &device.extensions;
     [
         ("extendedDynamicState", e.extended_dynamic_state),
+        // `DEPTH_BIAS_ENABLE`; core in Vulkan 1.3.
+        ("extendedDynamicState2", e.extended_dynamic_state2),
         ("vertexInputDynamicState", e.vertex_input_dynamic_state),
         (
             "extendedDynamicState3ColorBlendEnable",

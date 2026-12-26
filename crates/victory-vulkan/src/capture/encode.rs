@@ -52,6 +52,9 @@ fn dynamic(d: &DynamicState) -> DynRec {
         DynamicState::DepthCompare(v) => DynRec::DepthCompare(v.as_raw()),
         DynamicState::DepthBoundsTest(v) => DynRec::DepthBoundsTest(*v),
         DynamicState::DepthBiasEnable(v) => DynRec::DepthBiasEnable(*v),
+        DynamicState::DepthBias { constant, clamp, slope } => {
+            DynRec::DepthBias([*constant, *clamp, *slope].map(f32::to_bits))
+        }
         DynamicState::StencilTest(v) => DynRec::StencilTest(*v),
         DynamicState::StencilOp { faces, fail, pass, depth_fail, compare } => DynRec::StencilOp {
             faces: faces.as_raw(),

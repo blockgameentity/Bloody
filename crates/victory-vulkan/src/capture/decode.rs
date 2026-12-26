@@ -116,6 +116,10 @@ fn dynamic(c: &Ctx, d: &DynRec) -> R<DynamicState> {
         DynRec::DepthCompare(v) => DynamicState::DepthCompare(vk::CompareOp::from_raw(*v)),
         DynRec::DepthBoundsTest(v) => DynamicState::DepthBoundsTest(*v),
         DynRec::DepthBiasEnable(v) => DynamicState::DepthBiasEnable(*v),
+        DynRec::DepthBias(bits) => {
+            let [constant, clamp, slope] = bits.map(f32::from_bits);
+            DynamicState::DepthBias { constant, clamp, slope }
+        }
         DynRec::StencilTest(v) => DynamicState::StencilTest(*v),
         DynRec::StencilOp { faces, fail, pass, depth_fail, compare } => DynamicState::StencilOp {
             faces: vk::StencilFaceFlags::from_raw(*faces),
@@ -463,7 +467,24 @@ impl Resolve for Raw<'_> {
 pub fn stream_of(recs: &[CmdRec], map: &dyn RawMap) -> Result<crate::stream::Stream, Unresolved> {
     let r = Raw(map);
     let commands = recs.iter().map(|c| decode(c, &r)).collect::<Result<Vec<_>, _>>()?;
-    Ok(crate::stream::Stream::from_commands(commands))
+    Ok(crate::stream::Stream::from_commands(with_bias_off(recs, commands)))
+}
+
+/// A capture of before 2026-12-26 says nothing of the depth bias, which the pipelines a replay makes leave to the stream:
+/// each of its passes starts with the bias off, as it ran. A newer capture's commands are left alone.
+fn with_bias_off(recs: &[CmdRec], commands: Vec<Command>) -> Vec<Command> {
+    if recs.iter().any(|c| matches!(c, CmdRec::Dynamic(DynRec::DepthBiasEnable(_) | DynRec::DepthBias(_)))) {
+        return commands;
+    }
+    let mut out = Vec::with_capacity(commands.len() + 8);
+    for c in commands {
+        let opens = matches!(c, Command::BeginTarget { .. });
+        out.push(c);
+        if opens {
+            out.push(Command::Dynamic(DynamicState::DepthBiasEnable(false)));
+        }
+    }
+    out
 }
 
 /// [`stream_of`], but a copy that names a handle the capture does not hold is left out
@@ -478,7 +499,7 @@ pub fn stream_of_lossy(recs: &[CmdRec], map: &dyn RawMap) -> Result<(crate::stre
             Err(e) => return Err(e),
         }
     }
-    Ok((crate::stream::Stream::from_commands(commands), dropped))
+    Ok((crate::stream::Stream::from_commands(with_bias_off(recs, commands)), dropped))
 }
 
 /// `VICTORY_REPLAY_DEPTH_EQUAL=always` (replay probe).
