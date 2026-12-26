@@ -170,3 +170,53 @@ fn constants_are_judged_by_both_dwords() {
         }
     }
 }
+
+struct EnvGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvGuard {
+    fn set(key: &'static str, value: &str) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: nextest isolates tests per process; run with --test-threads=1 under libtest.
+        unsafe { std::env::set_var(key, value) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the previous value set by `EnvGuard::set`.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+/// Under `s_wqm_b64`, a mask's diagram carries `Atom::Quad(_)`, so `lane_bit_now` returns `None`.
+/// `VICTORY_MASK_LANE_BITS_QUAD=1` computes the complement from the operands before the write
+/// instead of leaving `vcc_01 ^ -1` (always nonzero), matching `a54b626c:0x3858..0x3860`.
+#[test]
+fn xor_complement_under_wqm_keeps_lane_bit() {
+    // Quad-aligned outer mask (lanes 20..63), so `wqm(vcc)` matches `vcc` per lane while its
+    // diagram still carries `Atom::Quad(_)`.
+    let cmp19 = 0x7c00_0000 | (0xc1 << 17) | (128 + 19);
+    let cmp40 = 0x7c00_0000 | (0xc1 << 17) | (128 + 40);
+    let mut words = vec![
+        cmp19,
+        sop1(0x0a, EXEC, VCC),      // s_wqm_b64 exec, vcc
+        cmp40,                      // v_cmp_lt_u32 vcc, 40, v0 (diagram has Atom::Quad)
+        sop2(0x13, 4, VCC, ONES),   // s_xor_b64 s[4:5], vcc, -1
+        sop1(4, EXEC, ONES),        // s_mov_b64 exec, -1
+    ];
+    words.extend(vop3(0x101, 8, [128, ONES, 4])); // v_cndmask_b32 v8, 0, -1, s[4:5]
+    let p = program(words, true);
+    let _guard = EnvGuard::set("VICTORY_MASK_LANE_BITS_QUAD", "1");
+    for host in [32, 64] {
+        compare(&p, &[8], host);
+    }
+}

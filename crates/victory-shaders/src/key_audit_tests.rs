@@ -122,6 +122,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_WATER_REJECT",
         "VICTORY_READFIRST_WIDE",
         "VICTORY_MASK_LANE_BITS",
+        "VICTORY_MASK_LANE_BITS_QUAD",
         "VICTORY_WRITELANE_NO_EXEC",
         "VICTORY_SAMPLER_PICK_REUSE",
         "VICTORY_OUTPUT",

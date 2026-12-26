@@ -21,6 +21,9 @@
 //! so it may as well be data, and the word stays.
 //!
 //! `VICTORY_MASK_LANE_BITS=0` (keyed) = the words as they fall.
+//! `VICTORY_MASK_LANE_BITS_QUAD=1` (keyed, off by default) = where a fixed mask's diagram
+//! contains `Atom::Quad(_)` (so `lane_bit_now` returns `None`), compute the lane's bit directly
+//! from the instruction's source operands before it writes instead of leaving the raw word.
 
 use victory_shader::gfx10::{Fields, NULL, Operand};
 use victory_shader::ir::{EXEC, Inst, Program, Reg, Value};
@@ -40,12 +43,88 @@ const FULL: Kind = 2;
 /// A constant that is neither: its bits are the lanes'.
 const WORD: Kind = 4;
 
+fn quad_fallback_enabled() -> bool {
+    std::env::var_os("VICTORY_MASK_LANE_BITS_QUAD").is_some_and(|v| v == "1")
+}
+
+/// Bitwise constant operand value extended to 64 bits (literals zero-extend, inline ints sign-extend).
+fn const_mask_u64(op: &Operand, wave64: bool) -> Option<u64> {
+    match *op {
+        Operand::Literal(w) => Some(u64::from(w)),
+        Operand::Const(c @ 128..=192) => Some(u64::from(c - 128)),
+        Operand::Const(c @ 193..=208) => {
+            let v = (192 - i64::from(c)) as u64;
+            Some(if wave64 { v } else { v & 0xFFFF_FFFF })
+        }
+        _ => None,
+    }
+}
+
+fn quad_bit_op(b: &mut Builder, bool_: Id, f: &str, a: Id, c: Option<Id>) -> Option<Id> {
+    Some(match (f, c) {
+        ("mov", _) => a,
+        ("not", _) => b.logical_not(bool_, a),
+        ("and", Some(c)) => b.logical_and(bool_, a, c),
+        ("or", Some(c)) => b.logical_or(bool_, a, c),
+        ("xor", Some(c)) => match b.bool_of(c) {
+            Some(true) => b.logical_not(bool_, a),
+            Some(false) => a,
+            None => {
+                let nc = b.logical_not(bool_, c);
+                b.select(bool_, a, nc, c)
+            }
+        },
+        ("andn2", Some(c)) => {
+            let nc = b.logical_not(bool_, c);
+            b.logical_and(bool_, a, nc)
+        }
+        ("andn1", Some(c)) => {
+            let na = b.logical_not(bool_, a);
+            b.logical_and(bool_, na, c)
+        }
+        ("orn2", Some(c)) => {
+            let nc = b.logical_not(bool_, c);
+            b.logical_or(bool_, a, nc)
+        }
+        ("orn1", Some(c)) => {
+            let na = b.logical_not(bool_, a);
+            b.logical_or(bool_, na, c)
+        }
+        ("nand", Some(c)) => {
+            let r = b.logical_and(bool_, a, c);
+            b.logical_not(bool_, r)
+        }
+        ("nor", Some(c)) => {
+            let r = b.logical_or(bool_, a, c);
+            b.logical_not(bool_, r)
+        }
+        ("xnor", Some(c)) => match b.bool_of(c) {
+            Some(true) => a,
+            Some(false) => b.logical_not(bool_, a),
+            None => {
+                let nc = b.logical_not(bool_, c);
+                b.select(bool_, a, c, nc)
+            }
+        },
+        _ => return None,
+    })
+}
+
+/// Values computed before an instruction overwrites its destination.
+pub(super) enum Before {
+    Half(Id),
+    QuadFix(Vec<(Reg, Id)>),
+}
+
 #[derive(Default)]
 pub(crate) struct LaneBits {
     /// Half writes of EXEC (their value) whose register is read.
     halves: HashSet<Value>,
     /// Low dword of the mask an instruction writes -> the lane's bit of it.
     fix: HashMap<Value, Bool>,
+    /// Values in `fix` whose diagram contains `Atom::Quad(_)` and whose sources
+    /// can be combined per lane directly (`VICTORY_MASK_LANE_BITS_QUAD=1`).
+    quad_fix: HashSet<Value>,
 }
 
 fn code_of(op: &Operand) -> Option<u8> {
@@ -266,7 +345,10 @@ impl LaneBits {
         };
         let mut pairs = Pairs::new(ir, words);
         let halves = insts().any(|i| half_write(i, ir.wave64).is_some());
+        let quad_on = quad_fallback_enabled();
         let mut fix = HashMap::default();
+        let mut quad_fix = HashSet::default();
+        let mut quad_bad = HashSet::default();
         for &(_, v) in &ir.inputs {
             kinds.insert(v, BIT);
         }
@@ -331,7 +413,20 @@ impl LaneBits {
                     };
                     let to_exec = into == Some(EXEC) && f == "mov" && a & WORD != 0;
                     let k = if (to_exec || saved || form != "save" && wrong(f, a, c)) && mask.is_some() {
-                        fix.extend(mask.map(|m| (value, m)));
+                        if let Some(m) = mask {
+                            fix.insert(value, m);
+                            if quad_on && st.bools.support(m).iter().any(|at| matches!(at, Atom::Quad(_))) {
+                                let a_ok = const_mask_u64(&src[0], ir.wave64).is_some() || a & WORD == 0;
+                                let c_ok = second.as_ref().is_none_or(|op| {
+                                    const_mask_u64(op, ir.wave64).is_some() || c & WORD == 0
+                                });
+                                if !matches!(f, "wqm" | "cselect") && a_ok && c_ok {
+                                    quad_fix.insert(value);
+                                } else {
+                                    quad_bad.insert(value);
+                                }
+                            }
+                        }
                         BIT
                     } else {
                         match f {
@@ -358,12 +453,13 @@ impl LaneBits {
             if !changed {
                 let seen = observed(ir, st, &fix);
                 fix.retain(|v, _| seen.contains(v));
+                quad_fix.retain(|v| seen.contains(v) && !quad_bad.contains(v));
                 let halves = insts()
                     .filter(|i| half_write(i, ir.wave64).is_some())
                     .flat_map(|i| i.writes.iter().map(|w| w.1))
                     .filter(|v| seen.contains(v))
                     .collect();
-                return Self { halves, fix };
+                return Self { halves, fix, quad_fix };
             }
         }
     }
@@ -378,36 +474,95 @@ impl LaneBits {
 }
 
 impl Emitter<'_> {
-    /// Before an instruction: EXEC's bit in this lane after an `s_mov_b32` of one half of it.
-    pub(super) fn lane_bits_before(&mut self, b: &mut Builder, inst: &Inst) -> Option<Id> {
-        let high = half_write(inst, self.ir.wave64)?;
-        if !inst.writes.iter().any(|w| self.lane_bits.halves.contains(&w.1)) {
+    fn operand_lane_bit(&mut self, b: &mut Builder, inst: &Inst, op: Operand) -> Option<Id> {
+        if let Some(mask) = const_mask_u64(&op, self.ir.wave64) {
+            return self.atom(b, Atom::Constant(mask));
+        }
+        let code = code_of(&op)?;
+        let word = self.load_reg_i32(b, Reg::S(code));
+        let zero = b.constant_i32(0);
+        let _ = inst;
+        Some(b.inotequal(self.types.bool_, word, zero))
+    }
+
+    fn store_mask_bit(&mut self, b: &mut Builder, inst: &Inst, code: u8, bit: Id) {
+        let mut codes = vec![code];
+        // `_wrexec` leaves the same mask in its destination.
+        if let (Fields::Sop { dst: Some(dst), .. }, true) = (&inst.fields, inst.name().contains("_wrexec")) {
+            codes.extend(code_of(dst));
+        }
+        for code in codes {
+            self.store_bit(b, Reg::S(code), bit);
+            if self.ir.wave64 {
+                self.store_bit(b, Reg::S(code + 1), bit);
+            }
+        }
+    }
+
+    /// Before an instruction: EXEC's bit in this lane after an `s_mov_b32` of one half of it,
+    /// or operand-derived bits for `quad_fix` mask writes before their destination is overwritten.
+    pub(super) fn lane_bits_before(&mut self, b: &mut Builder, inst: &Inst) -> Option<Before> {
+        if let Some(high) = half_write(inst, self.ir.wave64) {
+            if !inst.writes.iter().any(|w| self.lane_bits.halves.contains(&w.1)) {
+                return None;
+            }
+            let Fields::Sop { src, .. } = &inst.fields else { return None };
+            let bool_ = self.types.bool_;
+            let zero = b.constant_i32(0);
+            let shift = if high { 32 } else { 0 };
+            let half = self.atom(b, Atom::Constant(0xFFFF_FFFF << shift))?;
+            let word = inst.write(Reg::S(EXEC + u8::from(high))).and_then(|v| self.literal_words.get(&v).copied());
+            let new = match word {
+                Some(word) => self.atom(b, Atom::Constant(u64::from(word) << shift))?,
+                None => {
+                    let word = self.scalar_operand(b, inst, *src.first()?);
+                    b.inotequal(bool_, word, zero)
+                }
+            };
+            let old = self.load_reg_i32(b, Reg::S(EXEC));
+            let old = b.inotequal(bool_, old, zero);
+            return Some(Before::Half(b.select(bool_, half, new, old)));
+        }
+        if self.lane_bits.quad_fix.is_empty() {
             return None;
         }
-        let Fields::Sop { src, .. } = &inst.fields else { return None };
-        let bool_ = self.types.bool_;
-        let zero = b.constant_i32(0);
-        let shift = if high { 32 } else { 0 };
-        let half = self.atom(b, Atom::Constant(0xFFFF_FFFF << shift))?;
-        let word = inst.write(Reg::S(EXEC + u8::from(high))).and_then(|v| self.literal_words.get(&v).copied());
-        let new = match word {
-            Some(word) => self.atom(b, Atom::Constant(u64::from(word) << shift))?,
-            None => {
-                let word = self.scalar_operand(b, inst, *src.first()?);
-                b.inotequal(bool_, word, zero)
-            }
+        let targets: Vec<Reg> =
+            inst.writes.iter().filter(|w| self.lane_bits.quad_fix.contains(&w.1)).map(|w| w.0).collect();
+        if targets.is_empty() {
+            return None;
+        }
+        let (Fields::Sop { src, .. }, Some((f, form))) = (&inst.fields, mask_op(inst.name(), self.ir.wave64))
+        else {
+            return None;
         };
-        let old = self.load_reg_i32(b, Reg::S(EXEC));
-        let old = b.inotequal(bool_, old, zero);
-        Some(b.select(bool_, half, new, old))
+        let exec = Operand::Scalar { code: EXEC, dwords: 1 };
+        let second = if form.is_empty() { src.get(1).copied() } else { Some(exec) };
+        let a = self.operand_lane_bit(b, inst, *src.first()?)?;
+        let c = match second {
+            Some(op) => Some(self.operand_lane_bit(b, inst, op)?),
+            None => None,
+        };
+        let bit = quad_bit_op(b, self.types.bool_, f, a, c)?;
+        Some(Before::QuadFix(targets.into_iter().map(|r| (r, bit)).collect()))
     }
 
     /// After an instruction: the lane's bit where the word it wrote is none.
-    pub(super) fn lane_bits_after(&mut self, b: &mut Builder, inst: &Inst, half: Option<Id>) {
-        if let Some(bit) = half {
-            self.store_bit(b, Reg::S(EXEC), bit);
-            self.store_bit(b, Reg::S(EXEC + 1), bit);
-            return;
+    pub(super) fn lane_bits_after(&mut self, b: &mut Builder, inst: &Inst, before: Option<Before>) {
+        match before {
+            Some(Before::Half(bit)) => {
+                self.store_bit(b, Reg::S(EXEC), bit);
+                self.store_bit(b, Reg::S(EXEC + 1), bit);
+                return;
+            }
+            Some(Before::QuadFix(entries)) => {
+                for (reg, bit) in entries {
+                    if let Reg::S(code) = reg {
+                        self.store_mask_bit(b, inst, code, bit);
+                    }
+                }
+                return;
+            }
+            None => {}
         }
         if self.lane_bits.fix.is_empty() {
             return;
@@ -416,17 +571,7 @@ impl Emitter<'_> {
             inst.writes.iter().filter_map(|&(r, v)| Some((r, *self.lane_bits.fix.get(&v)?))).collect();
         for (reg, mask) in written {
             let (Reg::S(code), Some(bit)) = (reg, self.lane_bit_now(b, inst, mask)) else { continue };
-            let mut codes = vec![code];
-            // `_wrexec` leaves the same mask in its destination.
-            if let (Fields::Sop { dst: Some(dst), .. }, true) = (&inst.fields, inst.name().contains("_wrexec")) {
-                codes.extend(code_of(dst));
-            }
-            for code in codes {
-                self.store_bit(b, Reg::S(code), bit);
-                if self.ir.wave64 {
-                    self.store_bit(b, Reg::S(code + 1), bit);
-                }
-            }
+            self.store_mask_bit(b, inst, code, bit);
         }
     }
 }

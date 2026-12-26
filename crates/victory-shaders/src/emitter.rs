@@ -78,6 +78,7 @@ const KEYED: &[&str] = &[
     // `0`: `v_cndmask_b32` on a constant SGPR mask tests the word, not the lane's bit (`literal_mask.rs`).
     "VICTORY_LITERAL_MASK",
     "VICTORY_MASK_LANE_BITS",
+    "VICTORY_MASK_LANE_BITS_QUAD",
     "VICTORY_WRITELANE_NO_EXEC",
     // Keyed by the node test's answer (`victory_shader::bvh_miss::key_value`), which the builder
     // switches decide while it is unset.
