@@ -595,8 +595,8 @@ pub fn soak_with_env(
         perf: Some(perf),
         score: None,
         tax: None,
-        placement: None,
-        inrun: None,
+        placement: None, inrun: None,
+        draw_stats: Vec::new(),
         revision: crate::revision::current(),
         host_notes: crate::host_notes::lines(options),
     };

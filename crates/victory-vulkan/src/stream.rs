@@ -833,6 +833,8 @@ impl Stream {
         if let Some(t) = timing.as_deref_mut() {
             t.reset(commands.raw());
         }
+        // `VICTORY_DRAW_STATS`: statistics queries around the draws of this buffer.
+        let draw_stats = timing.as_deref_mut().is_some_and(|t| t.draws_start(commands.raw(), &self.commands));
         // `VICTORY_BREADCRUMBS`: started/finished markers per tracked command (`breadcrumbs`).
         let crumbs = crate::breadcrumbs::current();
         let mut crumb_open: Option<usize> = None;
@@ -977,6 +979,10 @@ impl Stream {
             }
             if let Some(w) = crumbs {
                 w.step(commands.raw(), &mut crumb_open, command_index, command);
+            }
+            // Ends an open query while the pass it began in is still open.
+            if draw_stats && let Some(t) = timing.as_deref_mut() {
+                t.draws_before(commands.raw(), command, clamp.starts_batch(command_index));
             }
             if let (Some(t), Command::BindPipeline { pipeline, .. }) =
                 (timing.as_deref_mut(), command)
@@ -1603,6 +1609,13 @@ impl Stream {
                 _ => {}
             }
             let emitted = redirected.as_ref().unwrap_or(command);
+            if draw_stats
+                && is_draw_cmd
+                && (commands.can_draw() || commands.can_draw_mesh())
+                && let Some(t) = timing.as_deref_mut()
+            {
+                t.draws_draw(commands.raw(), emitted, commands.can_draw_mesh(), &open);
+            }
             // A pass `BeginTarget` opened with a mesh pipeline bound: what `repeat_probe::draws` can open again.
             if is_draw_cmd
                 && last_begin.is_some()
@@ -1665,6 +1678,9 @@ impl Stream {
                 }
                 _ => {}
             }
+        }
+        if draw_stats && let Some(t) = timing.as_deref_mut() {
+            t.draws_finish(commands.raw());
         }
         if commands.pass_is_open() {
             commands.end_rendering();

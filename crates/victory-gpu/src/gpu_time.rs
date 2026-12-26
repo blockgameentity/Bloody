@@ -71,7 +71,9 @@ impl Slots {
         }
         self.pending[slot] = true;
         self.frames[slot] = crate::frame::current();
-        self.pools[slot].as_mut()
+        let pool = self.pools[slot].as_mut()?;
+        pool.sample_draws(self.frames[slot]);
+        Some(pool)
     }
 
     /// Prepares the timestamp pools of `range` sequentially (resolving any
@@ -109,6 +111,9 @@ impl Slots {
             }
             self.pending[slot] = true;
             self.frames[slot] = crate::frame::current();
+            if let Some(pool) = &mut self.pools[slot] {
+                pool.sample_draws(self.frames[slot]);
+            }
         }
         Some(&mut self.pools[range])
     }
@@ -231,6 +236,9 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     if crate::gpu_marks::enabled() {
         crate::gpu_marks::write(pool.marks(ticks), label_text);
     }
+    if let Some((spans, lost)) = pool.draw_spans(ticks) {
+        crate::draw_stats::add(frame, &spans, lost);
+    }
     if let Some((first, last)) = span {
         let duration_us = if per_buffer {
             last.saturating_sub(first) / 1000
@@ -241,6 +249,9 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     }
     if let Some(mut done) = done {
         log(&mut done);
+        if crate::draw_stats::enabled() {
+            crate::draw_stats::flush(done.began.elapsed().as_secs_f64());
+        }
     }
 }
 

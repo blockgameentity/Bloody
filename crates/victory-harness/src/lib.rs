@@ -18,6 +18,7 @@ pub mod frame_dump_digest;
 pub mod collector;
 pub mod contact_sheet;
 pub mod data_dir;
+pub mod draw_stats;
 pub mod env_banner;
 pub mod gpu_bisect;
 pub mod gpu_guard;

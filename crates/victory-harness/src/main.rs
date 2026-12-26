@@ -23,6 +23,7 @@ mod frame_dump_digest;
 mod collector;
 mod contact_sheet;
 mod data_dir;
+mod draw_stats;
 mod env_banner;
 mod gpu_bisect;
 mod gpu_guard;

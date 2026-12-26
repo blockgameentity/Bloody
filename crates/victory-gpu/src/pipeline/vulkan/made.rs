@@ -451,6 +451,10 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> (O
                         std::mem::take(&mut linked.stages),
                     );
                     victory_vulkan::repeat_probe::draws::same_program(fast.handle(), better.handle());
+                    if crate::draw_stats::enabled() {
+                        let raw = victory_vulkan::stream::handles::pipeline_raw;
+                        crate::draw_stats::same_program(raw(fast.handle()), raw(better.handle()));
+                    }
                     let better = Arc::new(better);
                     let _ = slot.better.set(Arc::clone(&better));
                     super::superseded::fast_link_replaced(&fast, &better);
@@ -673,6 +677,10 @@ pub(super) fn made_ok(
     if victory_vulkan::repeat_probe::draws::enabled() {
         let keeps = shaders.iter().all(|s| victory_shader::effects::keeps_memory(s.container()));
         victory_vulkan::repeat_probe::draws::program(pipeline.handle(), keeps);
+    }
+    if crate::draw_stats::enabled() {
+        let threads = shaders.iter().find(|s| s.stage == "mesh").and_then(|s| victory_shader::effects::mesh_threads(s.container()));
+        crate::draw_stats::pipeline(victory_vulkan::stream::handles::pipeline_raw(pipeline.handle()), threads);
     }
     if let Some(queue) = crate::record::shared() {
         let label: Vec<String> = shaders.iter().map(|s| crate::pipeline::compute::labelled(s)).collect();

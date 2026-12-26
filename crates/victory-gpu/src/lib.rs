@@ -42,6 +42,7 @@ mod buffer_dump;
 mod gpu_time;
 mod gpu_time_all;
 mod gpu_marks;
+mod draw_stats;
 mod import_dedup;
 mod prefault;
 mod isolator;

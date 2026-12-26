@@ -35,6 +35,9 @@ pub fn attach(report: &mut Report, log: &Path) {
     report.score = root_of(report, cache.as_ref()).as_ref().and_then(Scoreboard::from_json);
     report.tax = crate::tax::after_run(report.perf.as_ref(), log);
     report.placement = crate::placement::after_run(report.perf.as_ref(), report.counters.as_ref(), log);
+    if let (Some(dir), Some(steady)) = (log.parent(), report.perf.as_ref().and_then(|p| p.steady_window)) {
+        report.draw_stats = crate::draw_stats::lines(dir, Some(steady));
+    }
 }
 
 /// `delta score` and `delta tax` against a previous `report.json`.
@@ -88,6 +91,7 @@ pub fn rereport_lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
         let prev = vs.map(|p| if p.is_dir() { p.join("report.json") } else { p.to_path_buf() });
         out.extend(prev.and_then(|p| read_json(&p)).map(|p| ab.vs_lines(&p)).unwrap_or_default());
     }
+    out.extend(crate::draw_stats::lines(dir, None));
     if let Ok(text) = std::fs::read_to_string(dir.join("tax.txt")) {
         out.extend(text.lines().map(str::to_owned));
     }

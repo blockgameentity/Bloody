@@ -25,6 +25,16 @@ pub fn keeps_memory(container: &[u8]) -> bool {
         && programs.iter().all(|p| crate::gfx10::decode(&p.code).is_ok_and(|insts| !insts.iter().any(writes)))
 }
 
+/// Threads of a workgroup of `container`'s mesh program, as the emitter declares them; `None` without one that can be read.
+pub fn mesh_threads(container: &[u8]) -> Option<u32> {
+    let c = crate::Container::parse(container).ok()?;
+    let programs = crate::native::native_programs(c.part(crate::FourCC::DXIL)?.data).ok()?;
+    programs.iter().find_map(|p| match &p.io {
+        crate::native::StageIo::Ms(ms) => Some(ms.threads.clamp(1, 128)),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +77,7 @@ mod tests {
     #[test]
     fn a_container_that_cannot_be_read_is_not_vouched_for() {
         assert!(!keeps_memory(&[]));
+        assert_eq!(mesh_threads(&[]), None);
         assert!(!keeps_memory(b"DXBC but not really"));
     }
 }

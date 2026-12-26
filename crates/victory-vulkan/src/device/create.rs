@@ -397,7 +397,10 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
             .descriptor_binding_variable_descriptor_count(true)
             .descriptor_binding_sampled_image_update_after_bind(true);
     }
-    let mut core = offered.core_features(want_robust);
+    // `VICTORY_DRAW_STATS`: nothing unless the switch is on.
+    let has_mesh = offered.mesh_shader && enabled.contains(&vk::EXT_MESH_SHADER_NAME);
+    let draw_stats = crate::draw_stats::offered(instance, chosen.physical, has_mesh);
+    let mut core = offered.core_features(want_robust).pipeline_statistics_query(draw_stats.core);
     if sparse || (sparse_caps.binding && sparse_caps.residency_buffer) {
         core = core
             .sparse_binding(true)
@@ -415,7 +418,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     let mut desc_buf_features = offered.descriptor_buffer_features();
     let mut heap_features = offered.descriptor_heap_features();
     let mut binary_features = offered.pipeline_binary_features();
-    let mut mesh_features = offered.mesh_shader_features();
+    let mut mesh_features = offered.mesh_shader_features().mesh_shader_queries(draw_stats.mesh);
     let mut create_info = vk::DeviceCreateInfo::default()
         .queue_create_infos(&queue_info)
         .enabled_extension_names(&enabled_ptrs)

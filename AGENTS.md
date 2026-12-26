@@ -386,6 +386,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   Depth-only mesh draws are probed too (2026-12-26, never run on a device; `VICTORY_REPEAT_PROBE_DRAWS=<n>`, default the same n, `=0` none): mesh / raster / miss / doubled per pipeline.
   Take an odd n, or the same draw of a pipeline is sampled every frame. Which depth and stencil states may be repeated, and why: `repeat_probe/draws.rs`.
   `scripts/gpu-counters/run` = hardware counters; sampling needs root and has never been run.
+- **What a draw's time follows (2026-12-26, never run on a device): `VICTORY_DRAW_STATS=<n>`** (off; runtime, no warm; needs `VICTORY_GPU_TIMESTAMPS=1`) puts pipeline
+  statistics queries around the draws of one frame in n. `<out>/draw-stats.tsv`, and in `report.txt` the `draw stats` table: the 30 dearest draw pipelines of the steady window with ms/frame,
+  ns per fragment, ns per mesh workgroup, us per draw and frag/px (fragments per pixel of the whole target: the least the overdraw can be). `--rereport` prints it again from the file (second half of the run).
+  Off together with `VICTORY_REPEAT_PROBE`, `VICTORY_GPU_MARKS=kinds` and `VICTORY_GPU_TS_HOT`; not with `--repeat` (one file per out dir). The queries may slow the measured frames: no speed claims from such a load.
 - **A dispatch the title makes once must not be lost (2026-12-25, fixed; the slab heads).** `cold_evict` dropped idle compute pipelines and the reload lost the next head's only
   dispatch. Used ones are now kept, and a compute bind waits up to `VICTORY_COMPUTE_BIND_WAIT_MS` (400); `compute_bind_wait.late` must be 0 on a warm cache. For "written once, wrong for good"
   use `VICTORY_OUT_WITNESS=<hash>` first. `docs/status/lost-dispatch-2026-12-25.md`.

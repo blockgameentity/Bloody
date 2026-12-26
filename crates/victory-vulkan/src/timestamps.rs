@@ -170,6 +170,8 @@ pub struct TimestampPool {
     overflow: u64,
     /// Queries of the pool that may hold a value: what the next reset has to clear.
     dirty: u32,
+    /// `VICTORY_DRAW_STATS`: the draw queries of the same command buffer.
+    pub(crate) draws: Option<Box<crate::draw_stats::pools::DrawStats>>,
 }
 
 impl TimestampPool {
@@ -190,7 +192,27 @@ impl TimestampPool {
             labels: Vec::new(),
             overflow: 0,
             dirty: POOL_SLOTS,
+            draws: None,
         })
+    }
+
+    pub(crate) fn raw_device(&self) -> &ash::Device {
+        &self.device
+    }
+
+    pub(crate) fn period_ns(&self) -> f32 {
+        self.period_ns
+    }
+
+    /// How many marks the last recording wrote.
+    pub(crate) fn marks_len(&self) -> usize {
+        self.labels.len()
+    }
+
+    /// [`Self::mark`], and the mark that now holds what follows; `None` when it did not fit.
+    pub(crate) fn mark_at(&mut self, cb: vk::CommandBuffer, label: u64) -> Option<u32> {
+        self.mark(cb, label);
+        (self.labels.last() == Some(&label)).then(|| self.labels.len() as u32 - 1)
     }
 
     /// Resets the pool at the start of a command buffer and writes the first
