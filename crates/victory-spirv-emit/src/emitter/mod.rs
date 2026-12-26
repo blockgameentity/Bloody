@@ -157,6 +157,8 @@ mod bounds_unswitch;
 mod known_range;
 mod movrel_own;
 mod movrel_range;
+#[cfg(test)]
+mod movrel_range_tests;
 mod zero_redirect;
 mod resolve_batch;
 mod resolve_batch_flat;

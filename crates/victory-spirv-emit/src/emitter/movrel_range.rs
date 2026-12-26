@@ -20,7 +20,7 @@ use victory_spirv::ops::Op;
 
 use super::guard_spv::{
     GLSL_UMAX, GLSL_UMIN, Inst, ModMeta, OP_BITCAST, OP_BRANCH, OP_BRANCH_CONDITIONAL, OP_CONSTANT_FALSE, OP_COPY_OBJECT, OP_EXT_INST, OP_FUNCTION,
-    OP_FUNCTION_END, OP_LABEL, OP_SELECT, OP_SWITCH, OP_UGT_EQ, OP_ULE, OP_ULT, def_id, encode, find_functions, ops_of, rewrite_values,
+    OP_FUNCTION_END, OP_LABEL, OP_LOGICAL_AND, OP_LOGICAL_OR, OP_SELECT, OP_SWITCH, OP_UGT_EQ, OP_ULE, OP_ULT, def_id, encode, find_functions, ops_of, rewrite_values,
     scan_meta, to_bytes, to_words,
 };
 
@@ -41,6 +41,7 @@ const OP_SGT: u32 = Op::SGreaterThan as u32;
 const OP_SGE: u32 = Op::SGreaterThanEqual as u32;
 const OP_EQ: u32 = Op::IEqual as u32;
 const OP_NE: u32 = Op::INotEqual as u32;
+const OP_LNOT: u32 = Op::LogicalNot as u32;
 
 /// A value compared with this many constants in one block is the index of a register access.
 const CHAIN: usize = 8;
@@ -277,6 +278,33 @@ impl<'a> Flow<'a> {
         self.meta.const_u32.get(&id).or_else(|| self.meta.const_i32_bits.get(&id)).copied()
     }
 
+    /// The value `id` is another name of. Registers are `u32`, arithmetic is `i32`: until the driver's last clean-up
+    /// a counter, its bound and its compares each have a bitcast between them.
+    fn root(&self, mut id: u32) -> u32 {
+        while let Some((i, o)) = self.def(id)
+            && matches!(i.op, OP_BITCAST | OP_COPY_OBJECT)
+        {
+            id = o[2];
+        }
+        id
+    }
+
+    /// The compares that `cond` being `yes` answers, with their answers.
+    fn compares(&self, cond: u32, yes: bool) -> Vec<(Inst, &'a [u32], bool)> {
+        let (mut found, mut open) = (Vec::new(), vec![(cond, yes)]);
+        while let Some((id, yes)) = open.pop()
+            && open.len() + found.len() < BACK
+        {
+            match self.def(id) {
+                Some((i, o)) if is_compare(i.op) => found.push((i, o, yes)),
+                Some((i, o)) if (i.op == OP_LOGICAL_AND && yes) || (i.op == OP_LOGICAL_OR && !yes) => open.extend([(o[2], yes), (o[3], yes)]),
+                Some((i, o)) if i.op == OP_LNOT => open.push((o[2], !yes)),
+                _ => {}
+            }
+        }
+        found
+    }
+
     /// The indices: values compared with at least [`CHAIN`] constants in one block.
     fn chains(&self) -> HashSet<u32> {
         let mut seen: HashMap<(usize, u32), HashSet<u32>> = HashMap::new();
@@ -292,11 +320,11 @@ impl<'a> Flow<'a> {
         seen.into_iter().filter(|(_, k)| k.len() >= CHAIN).map(|((_, x), _)| x).collect()
     }
 
-    /// The value and the constant of a compare that has one of each.
+    /// The value (its [`Flow::root`]) and the constant of a compare that has one of each.
     fn against_constant(&self, o: &[u32]) -> Option<(u32, u32)> {
         match (self.constant(o[2]), self.constant(o[3])) {
-            (None, Some(k)) => Some((o[2], k)),
-            (Some(k), None) => Some((o[3], k)),
+            (None, Some(k)) => Some((self.root(o[2]), k)),
+            (Some(k), None) => Some((self.root(o[3]), k)),
             _ => None,
         }
     }
@@ -304,7 +332,7 @@ impl<'a> Flow<'a> {
     /// Compares of an integer with itself, and their answers: what is left of a loop over the lanes' indices.
     fn same_operands(&self) -> Vec<(u32, bool)> {
         let all = self.blocks.iter().flat_map(|b| &self.insts[b.insts.clone()]);
-        all.filter(|i| matches!(i.op, OP_EQ | OP_NE)).map(|&i| (i.op, ops_of(self.w, i))).filter(|(_, o)| o[0] == self.meta.bool_ty && o[2] == o[3]).map(|(op, o)| (o[1], op == OP_EQ)).collect()
+        all.filter(|i| matches!(i.op, OP_EQ | OP_NE)).map(|&i| (i.op, ops_of(self.w, i))).filter(|(_, o)| o[0] == self.meta.bool_ty && self.root(o[2]) == self.root(o[3])).map(|(op, o)| (o[1], op == OP_EQ)).collect()
     }
 
     /// The answer of `cond` if it asks an index of `chains` for one register.
@@ -372,7 +400,8 @@ impl<'a> Flow<'a> {
                 return r;
             }
         };
-        let (at, block) = self.defs[&id];
+        // A parameter or a constant under a bitcast has no instruction here.
+        let Some(&(at, block)) = self.defs.get(&id) else { return Some(ANY) };
         let i = self.insts[at];
         let o = ops_of(self.w, i);
         match i.op {
@@ -463,11 +492,11 @@ impl<'a> Flow<'a> {
     /// The interval of `id` where each condition has its answer.
     fn where_true(&self, all: &mut Ranges, id: u32, conditions: &[(u32, bool)]) -> Option<Range> {
         let mut r = self.value(all, id)?;
-        for &(cond, yes) in conditions {
-            let Some((i, o)) = self.def(cond).filter(|(i, _)| is_compare(i.op)) else { continue };
-            if o[2] == id {
+        let id = self.root(id);
+        for (i, o, yes) in conditions.iter().flat_map(|&(cond, yes)| self.compares(cond, yes)) {
+            if self.root(o[2]) == id {
                 r = kept(i.op, yes, r, self.value(all, o[3])?)?;
-            } else if o[3] == id {
+            } else if self.root(o[3]) == id {
                 r = kept(flipped(i.op), yes, r, self.value(all, o[2])?)?;
             }
         }
