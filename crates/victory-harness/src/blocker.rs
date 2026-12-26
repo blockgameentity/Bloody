@@ -7,8 +7,8 @@
 //! lines, and the compile-queue depth line).
 //!
 //! The walk: take the frame-sized (>= ~1.4 MP) targets of `passes.md` with the
-//! presented target's aspect (any aspect when the dump names none) in pass
-//! order -- the G-buffer, lighting, composite, post chain -- as the chain that
+//! presented target's aspect (when the dump names none, that of `VICTORY_OUTPUT`,
+//! else 16:9) in pass order -- the G-buffer, lighting, composite, post chain -- as the chain that
 //! feeds the presented image, find the first one that is ~0% non-zero after
 //! content existed upstream (or the first at all when nothing ever drew), and
 //! say why from that pass's draws in the dump.
@@ -22,6 +22,8 @@ use crate::blocker_parse::{self as parse, Audit, DumpPass, Row, Unbound};
 const EMPTY_PCT: f64 = 0.05;
 /// "Frame sized": 2560x1440 is 3.7 MP; anything above this is on the chain.
 const CHAIN_MIN_PIXELS: u64 = 1_400_000;
+/// The title's own output, whose aspect is assumed when nothing names another.
+const STOCK_OUTPUT: (u32, u32) = (3840, 2160);
 /// Rows of each family table in the report.
 const TOP_FAMILIES: usize = 15;
 
@@ -62,6 +64,8 @@ pub struct Blocker {
     pub dump_frame: Option<u64>,
     pub passes_frame: Option<u64>,
     pub presented: Option<String>,
+    /// The output size whose aspect chose the chain, when no presented target is known.
+    pub assumed: Option<(u64, u64)>,
     pub chain: Vec<Link>,
     /// Index into `chain` of the first empty link.
     pub first_empty: Option<usize>,
@@ -82,10 +86,17 @@ impl Blocker {
         let log_text = log.and_then(|p| std::fs::read_to_string(p).ok());
         let mut names = parse::names_in(dump.as_deref().unwrap_or(""));
         parse::load_names_file(&mut names);
-        Self::build(md.as_deref(), dump.as_deref(), log_text.as_deref(), &names)
+        Self::build(md.as_deref(), dump.as_deref(), log_text.as_deref(), &names, victory_core::output::asked())
     }
 
-    pub fn build(md: Option<&str>, dump: Option<&str>, log: Option<&str>, names: &HashMap<String, String>) -> Self {
+    /// `output` is the size `VICTORY_OUTPUT` asks for, if it is on.
+    pub fn build(
+        md: Option<&str>,
+        dump: Option<&str>,
+        log: Option<&str>,
+        names: &HashMap<String, String>,
+        output: Option<(u32, u32)>,
+    ) -> Self {
         let mut b = Self::default();
         let (passes_frame, rows) = md.map(parse::passes_md).unwrap_or_default();
         b.passes_frame = passes_frame;
@@ -116,6 +127,10 @@ impl Blocker {
             return b;
         }
         let shown = present.map(|p| (p.w, p.h)).filter(|&(w, h)| w > 0 && h > 0);
+        let shown = shown.unwrap_or_else(|| {
+            let (w, h) = output.unwrap_or(STOCK_OUTPUT);
+            *b.assumed.insert((u64::from(w), u64::from(h)))
+        });
         let mut chain: Vec<Link> = rows
             .into_iter()
             .filter(|r| on_chain((r.w, r.h), shown))
@@ -143,6 +158,9 @@ impl Blocker {
             at(self.dump_frame),
             self.presented.as_deref().unwrap_or("unknown")
         )];
+        if let Some((w, h)) = self.assumed {
+            out.push(format!("  presented size not known: only targets with the aspect of {w}x{h} are listed"));
+        }
         if let Some(note) = &self.note {
             out.push(format!("  {note}"));
         }
@@ -242,10 +260,9 @@ impl Blocker {
 }
 
 /// Whether a target of `size` is on the chain that feeds a presented target of
-/// `shown`: large enough, and within 3 % of its aspect when that is known.
-fn on_chain(size: (u64, u64), shown: Option<(u64, u64)>) -> bool {
-    let (w, h) = size;
-    w * h >= CHAIN_MIN_PIXELS && shown.is_none_or(|(sw, sh)| (w * sh).abs_diff(h * sw) * 33 <= h * sw)
+/// `shown`: large enough, and within 3 % of its aspect.
+fn on_chain((w, h): (u64, u64), (sw, sh): (u64, u64)) -> bool {
+    w * h >= CHAIN_MIN_PIXELS && (w * sh).abs_diff(h * sw) * 33 <= h * sw
 }
 
 /// The first empty link after content existed upstream, else the first empty

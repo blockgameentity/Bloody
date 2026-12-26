@@ -63,7 +63,7 @@ fn passes_md_and_dump_parse() {
 
 #[test]
 fn first_empty_pass_is_the_composite_with_content_upstream() {
-    let b = Blocker::build(Some(MD), Some(DUMP), Some(LOG_OLD), &names());
+    let b = Blocker::build(Some(MD), Some(DUMP), Some(LOG_OLD), &names(), None);
     // 128x128 and 1280x720 targets are not on the chain.
     let ids: Vec<usize> = b.chain.iter().map(|l| l.row.idx).collect();
     assert_eq!(ids, vec![6, 81, 100, 102, 127, 140]);
@@ -83,7 +83,7 @@ fn first_empty_pass_is_the_composite_with_content_upstream() {
 #[test]
 fn dropped_draws_name_the_family_and_pending_or_refused() {
     let log = "2026 INFO x: a title pipeline binds as no pipeline site=\"set_pipeline\" why=\"still being made on a worker (async compiling)\" stages=[vertex d0d412510c3a637d, pixel 7ab8b6968e97cdd5] distinct=1\n";
-    let b = Blocker::build(Some(MD), Some(DUMP), Some(log), &names());
+    let b = Blocker::build(Some(MD), Some(DUMP), Some(log), &names(), None);
     let why = b.why.reasons.join(" | ");
     assert!(why.contains("1 of 1 draws dropped for no pipeline, pending compile: PS_BlitColour x1"), "{why}");
 }
@@ -94,7 +94,7 @@ fn empty_gbuffer_blames_zero_indirect_args() {
     let md = MD.replace("87.22%", "0.00%").replace("9.27%", "0.00%").replace("9.67%", "0.00%").replace("2.41%", "0.00%");
     let dump = DUMP.replace("target=unknown 2560x1440", "target=0x20066c75800 2560x1440");
     let md = md.replace("pixel:8424e87879ebe15c(PS_DeferredTextured)", "pixel:8424e87879ebe15c(PS_DeferredTextured)+mesh:5a2f03dced040456(MS_VS_PedTransformPreSkinD_PositionOnly)");
-    let b = Blocker::build(Some(&md), Some(&dump), None, &names());
+    let b = Blocker::build(Some(&md), Some(&dump), None, &names(), None);
     assert_eq!(b.first_empty.map(|i| b.chain[i].row.idx), Some(6));
     let why = b.why.reasons.join(" | ");
     assert!(why.contains("draw_mesh_indirect: indirect args 0/204 non-zero, producer cs:c112edc0eb599dcb(avgLuminanceCompute:ComputeLuxCompressionInfo) (bound)"), "{why}");
@@ -116,7 +116,7 @@ x unbound-top|refused|900|7|compute:63cac6a56371e315
     assert_eq!((grass.pending, grass.live), (3000, 1));
     let old = fam.iter().find(|f| f.name == "PS_DeferredTextured").unwrap();
     assert_eq!((old.pending, old.live), (40, 0), "pending long ago is not still pending");
-    let b = Blocker::build(None, None, Some(log), &names());
+    let b = Blocker::build(None, None, Some(log), &names(), None);
     assert!(b.note.is_some());
     let text = b.queue_lines().join("\n");
     assert!(text.contains("still pending") && text.contains("PS_DeferredTextured_Foliage"), "{text}");
@@ -124,23 +124,30 @@ x unbound-top|refused|900|7|compute:63cac6a56371e315
 
 #[test]
 fn nothing_to_analyse_says_how_to_get_it() {
-    let b = Blocker::build(None, None, None, &HashMap::new());
+    let b = Blocker::build(None, None, None, &HashMap::new(), None);
     assert!(b.lines().join("\n").contains("VICTORY_PASS_TARGETS=1"));
     assert!(b.json().contains("\"first_empty\":null"));
 }
 
 #[test]
 fn the_chain_takes_the_aspect_of_the_presented_target() {
-    let chain = |md: &str, dump: Option<&str>| -> Vec<usize> {
-        Blocker::build(Some(md), dump, None, &names()).chain.iter().map(|l| l.row.idx).collect()
+    let build = |md: &str, dump: Option<&str>, output| Blocker::build(Some(md), dump, None, &names(), output);
+    let chain = |md: &str, dump: Option<&str>, output| -> Vec<usize> {
+        build(md, dump, output).chain.iter().map(|l| l.row.idx).collect()
     };
+    let wide = Some((3440, 1440));
     // A square atlas above the size threshold, beside the 3840x2160 frame.
     let atlas = MD.replace("128x128", "4096x4096");
-    assert_eq!(chain(&atlas, Some(DUMP)), vec![6, 81, 100, 102, 127, 140]);
+    assert_eq!(chain(&atlas, Some(DUMP), None), vec![6, 81, 100, 102, 127, 140]);
     // The same frame at 3440x1440: the 16:9 target left over (#140) is off the chain.
     let wide_md = atlas.replace("2560x1440", "3440x1440");
     let wide_dump = DUMP.replace("3840x2160", "3440x1440");
-    assert_eq!(chain(&wide_md, Some(&wide_dump)), vec![6, 81, 100, 102, 127]);
-    // No dump names the presented target: size alone decides.
-    assert_eq!(chain(&wide_md, None), vec![5, 6, 81, 100, 102, 127, 140]);
+    assert_eq!(chain(&wide_md, Some(&wide_dump), None), vec![6, 81, 100, 102, 127]);
+    // No dump names the presented target: 16:9, so the atlas stays off, or what the switch asks for.
+    assert_eq!(chain(&atlas, None, None), vec![6, 81, 100, 102, 127, 140]);
+    assert_eq!(chain(&wide_md, None, wide), vec![6, 81, 100, 102, 127]);
+    // A presented target that is known decides, whatever the switch says.
+    assert_eq!(chain(&atlas, Some(DUMP), wide), vec![6, 81, 100, 102, 127, 140]);
+    assert!(build(&atlas, None, None).lines()[1].contains("3840x2160"));
+    assert_eq!(build(&atlas, Some(DUMP), None).assumed, None);
 }
