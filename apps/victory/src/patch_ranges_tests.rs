@@ -62,7 +62,7 @@ fn overlaps(all: &[Named]) -> Vec<String> {
 #[test]
 fn no_two_features_write_to_the_same_bytes() {
     let all = ranges();
-    assert!(all.len() > 113, "only {} ranges", all.len());
+    assert!(all.len() > 120, "only {} ranges", all.len());
     assert_eq!(overlaps(&all), Vec::<String>::new());
 }
 

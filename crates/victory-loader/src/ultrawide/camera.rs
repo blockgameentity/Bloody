@@ -18,7 +18,8 @@
 // DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
 // OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-//! The real aspect ratio for the scene and cutscene cameras: a wider view, the same height (Hor+).
+//! The real aspect ratio for the scene and cutscene cameras, a wider view of the same height (Hor+),
+//! and for what must agree with that view: view volumes, targeting, the off-screen arrow.
 
 use super::plan::{Plan, data};
 use super::sites::{ASPECT_CALL, ASPECTS, FOV_BASE, FOV_SNAP};

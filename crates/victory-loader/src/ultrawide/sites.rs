@@ -64,14 +64,32 @@ pub const PAGE_ARRAY: [Site; 4] = [
 pub const SCENE_SCALE: Site = site(0x28f1e78, 10, "d72f155f37db424e88f3c70c2365a82b");
 /// Eight aspect ratios the title snaps to.
 pub const ASPECTS: Site = site(0x654fc80, 32, "69281ade2b454b66befa1b7d5cf5ab38");
-/// Calls of the base aspect getter (always 16:9) by the scene and cutscene cameras.
-pub const ASPECT_CALL: [Site; 5] = [
+/// Calls of the base aspect getter (`+0x73c0d0`, always 16:9) that must give the output's ratio. The
+/// getter is a leaf that writes nothing but `xmm0`, and so is ours: whatever its callers keep in other
+/// registers or flags across the call stays as it was.
+pub const ASPECT_CALL: [Site; 12] = [
+    // The scene and cutscene cameras (VI-Ultrawide's five).
     site(0x417ab11, 5, "6e3f8a784b402cbebd640e9bbcf5042b"),
     site(0x4193a69, 5, "d2f81a6b9eef40d3755c8821094261a2"),
     site(0x418aac9, 5, "ff7fa2cecfb11ced4de8736dfd2f0bf6"),
     site(0x41798aa, 5, "1408bd6a740265a68b3604b0e0b6b896"),
     site(0x4163225, 5, "5471654aa77ea842af5e824ef7c612e6"),
+    // View volumes made from a camera's vertical field of view: the five-plane search volume, the
+    // frustum an entity job tests against, and the camera frustum kept at its owner's +0x820.
+    site(0x1295e52, 5, "77e0bb9f403895635d3f211d07f1666d"),
+    site(0x2e2075e, 5, "934727ee4c0d88f85b8ae522b4aa578b"),
+    site(0x737d0d, 5, "af33915a7a033318de847000d1dc5d0b"),
+    // The view cone an entity's box is tested with before its share of the screen is measured.
+    site(0x36aa738, 5, "fce6258661b97db431a22d0e77d84b85"),
+    // Targeting: distance from the screen's centre in screen heights, for a target and for its parts.
+    site(0x73be75, 5, "1fbe359b47b2330adb52466c619d17b7"),
+    site(0x73bf6d, 5, "feac80743d9ce370f9b1c3fb28ddcac1"),
+    // The off-screen arrow's circle, 0.4 screen heights around the centre.
+    site(0xe45f87, 5, "a18c22c7c1c553ee77d38614e0244eb3"),
 ];
+/// The getter's other three callers, which keep 16:9 (`docs/ultrawide.md` says why): the cinematic
+/// bars, the aim offset of a framed shot, and the distance that fits a box into the view.
+pub const ASPECT_KEPT: [usize; 3] = [0x1914852, 0x1d5030d, 0x4a24418];
 /// The multiply by 16:9 in the field-of-view scaling.
 pub const FOV_BASE: Site = site(0x4163240, 8, "4a9f763fccb524a3e44eb8d64ce9709c");
 /// The call that snaps the aspect ratio to the table in the field-of-view scaling.

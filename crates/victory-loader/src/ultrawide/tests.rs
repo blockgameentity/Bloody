@@ -129,7 +129,10 @@ fn sizes_and_refusals() {
     };
     assert_eq!(ask(&[], true), Ok(None));
     assert_eq!(ask(&[("VICTORY_NATIVE_1440P", "1")], false), Ok(None));
-    assert_eq!(ask(&[("VICTORY_OUTPUT", "0")], true), Ok(None));
+    for off in ["", " ", "0", "off", "OFF", "Off"] {
+        let var = |n: &str| (n == "VICTORY_OUTPUT").then(|| off.to_owned());
+        assert_eq!(asked(var, true), Ok(None), "{off:?}");
+    }
     assert_eq!(
         ask(&[("VICTORY_OUTPUT", " 3440x1440 ")], true),
         Ok(Some(WIDE))
@@ -178,8 +181,20 @@ fn sizes_and_refusals() {
         "5120x1440",
         "3840x1080",
         "3840x2160",
+        "1440x3440",
+        "2560x600",
     ] {
         assert!(Output::parse(bad).is_err(), "{bad}");
+        let var = |n: &str| (n == "VICTORY_OUTPUT").then(|| bad.to_owned());
+        assert_eq!(asked(var, true).is_err(), !bad.is_empty(), "{bad}");
+    }
+    // Every size taken here is one the window and the reports read the same way.
+    for spec in ["3440x1440", " 2560 X 1080 "] {
+        let output = Output::parse(spec).expect(spec);
+        assert_eq!(
+            victory_core::output::parse_size(spec),
+            Some((output.width, output.height))
+        );
     }
     for good in [
         "640x360",
@@ -211,7 +226,7 @@ fn every_site_is_edited_once_and_none_overlap() {
     let mut ranges: Vec<(usize, usize)> =
         sites::all().iter().map(|s| (s.at, s.at + s.len)).collect();
     ranges.sort_unstable();
-    assert_eq!(ranges.len(), 113);
+    assert_eq!(ranges.len(), 120);
     assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0));
     assert!(sites::all().iter().all(|s| s.hash.len() == 32));
     let p = plan(WIDE);
@@ -321,6 +336,20 @@ fn resolution_group() {
     }
 }
 
+/// The title calls its aspect getter in 15 places (`victory inspect --xrefs 0x73c0d0`).
+#[test]
+fn every_caller_of_the_aspect_getter_is_decided_once() {
+    let mut callers: Vec<usize> = ASPECT_CALL
+        .iter()
+        .map(|s| s.at)
+        .chain(ASPECT_KEPT)
+        .collect();
+    callers.sort_unstable();
+    callers.dedup();
+    assert_eq!(callers.len(), 15);
+    assert!(ASPECT_CALL.iter().all(|s| s.len == 5), "a near call");
+}
+
 #[test]
 fn camera_group() {
     let p = plan(WIDE);
@@ -333,7 +362,9 @@ fn camera_group() {
     );
     for call in ASPECT_CALL {
         let getter = routine(&p, call);
+        assert_eq!(edited(&p, call)[0].mnemonic(), Mnemonic::Call);
         assert_eq!(getter[0].mnemonic(), Mnemonic::Vmovss);
+        assert_eq!(getter[0].op0_register(), iced_x86::Register::XMM0);
         assert_eq!(
             getter[0].ip_rel_memory_address(),
             (BLOCK + data::ASPECT) as u64
@@ -487,7 +518,7 @@ mod in_memory {
         let base = image.as_ptr() as usize;
         // SAFETY: our own memory; none of it runs but the getter below.
         let done = unsafe { install(base, IMAGE, WIDE, &checked) }.expect("patched");
-        assert_eq!(done.sites, 113);
+        assert_eq!(done.sites, 120);
         assert!(done.block >= base + IMAGE);
         let p = build(WIDE, done.block - base, &stock);
         for edit in &p.edits {
@@ -521,7 +552,7 @@ mod in_memory {
         // SAFETY: our own memory, and nothing runs it.
         let why = unsafe { install(base, IMAGE, WIDE, &checked) }.expect_err("refused");
         assert!(
-            why.contains("1 of 113") && why.contains("+0x2324701"),
+            why.contains("1 of 120") && why.contains("+0x2324701"),
             "{why}"
         );
         // Not `checked`: its hashes are ours, and `stock` knows a site by its whole value.

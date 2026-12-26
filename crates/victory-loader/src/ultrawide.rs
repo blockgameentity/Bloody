@@ -118,6 +118,12 @@ unsafe fn install(
         let old = unsafe { std::slice::from_raw_parts(at as *const u8, edit.bytes.len()) }.to_vec();
         // SAFETY: as above.
         if let Err(why) = unsafe { write(at, &edit.bytes) } {
+            // SAFETY: as above.
+            let now = unsafe { std::slice::from_raw_parts(at as *const u8, old.len()) };
+            if now != old.as_slice() {
+                // Written, but the page could not be given its protection back.
+                written.push((at, old));
+            }
             let mut back = true;
             for (at, old) in &written {
                 // SAFETY: written a moment ago.

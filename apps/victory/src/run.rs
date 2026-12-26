@@ -175,8 +175,8 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     let main_image = run_host::load_main(exe, &images)?;
     let image = main_image.image;
-    // Code patches before the probes: a write leaves its page R+X, and a
-    // probe needs its page writable to re-arm.
+    // Code patches before the probes: a write puts its page's own
+    // protection back, and a probe needs its page writable to re-arm.
     let size = image.info().size_of_image as usize;
     if execute {
         boot_patch_run::apply_boot_patches(image.base(), size);

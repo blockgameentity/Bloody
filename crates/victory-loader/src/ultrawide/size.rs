@@ -18,7 +18,10 @@
 // DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
 // OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-//! The output size asked for, what follows from it, and what is refused.
+//! The output size asked for, what follows from it, and what is refused. The value is read by
+//! `victory_core::output`, as everywhere else; only what the title cannot do is refused here.
+
+use victory_core::output::{VAR, parse_size, parse_switch};
 
 /// The title's stock Series X output, in pixels.
 const PIXELS_4K: u64 = 3840 * 2160;
@@ -39,19 +42,15 @@ pub struct Output {
 impl Output {
     /// `<width>x<height>`, or why not.
     pub fn parse(spec: &str) -> Result<Self, String> {
-        let bad = |why: &str| Err(format!("VICTORY_OUTPUT={spec}: {why}"));
-        let size = spec.trim().split_once(['x', 'X']).and_then(|(w, h)| {
-            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
-        });
-        let Some((width, height)) = size else {
-            return bad("expected <width>x<height>, such as 3440x1440");
+        let Some(size) = parse_size(spec) else {
+            return Err(unusable(spec));
         };
-        if width < 640 || height < 360 {
-            return bad("smaller than 640x360");
-        }
-        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            return bad("the width and the height must be even");
-        }
+        Self::supported(size)
+    }
+
+    /// The size, if the patches can serve it.
+    fn supported((width, height): (u32, u32)) -> Result<Self, String> {
+        let bad = |why: &str| Err(format!("{VAR}={width}x{height}: {why}"));
         // Past 4096 the title's tiled lighting needs changed shaders, which are not ported.
         if width > 4096 || height > 4096 {
             return bad("wider or higher than 4096: the title's lighting tiles do not cover it");
@@ -111,6 +110,13 @@ impl Output {
     }
 }
 
+fn unusable(spec: &str) -> String {
+    format!(
+        "{VAR}={spec}: expected <width>x<height>, such as 3440x1440 (both even, at least 640x360, from \
+         1:1 to 4:1)"
+    )
+}
+
 /// What `VICTORY_OUTPUT` asks for: `None` when it is unset, empty, `0` or `off`. An error names what
 /// cannot be done; the run must stop on it rather than go on at another size.
 pub fn asked(
@@ -118,10 +124,10 @@ pub fn asked(
     series_x: bool,
 ) -> Result<Option<Output>, String> {
     let on = |value: &str| !matches!(value.trim(), "" | "0" | "off");
-    let Some(spec) = var("VICTORY_OUTPUT").filter(|v| on(v)) else {
+    let Some(size) = parse_switch(var(VAR).as_deref()).map_err(|spec| unusable(&spec))? else {
         return Ok(None);
     };
-    let output = Output::parse(&spec)?;
+    let output = Output::supported(size)?;
     if !series_x {
         return Err("VICTORY_OUTPUT needs the Series X profile".to_owned());
     }
