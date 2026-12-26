@@ -558,11 +558,16 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Compaction interrupts every core 1-4 million times a second (2026-12-26, measured beside w366).** The kernel tries to move the title's pages, which the driver has pinned: ~14
   interrupts a try, about a fifth of each recording thread's time. `VICTORY_NO_THP=1` (off, runtime, no warm, never loaded; `--ab-switches` knows it): no huge pages for the process, so its faults no longer ask for compaction.
   Read `pages/s could not be moved | M TLB interrupts/s` at the end of `perf memory`. `docs/status/tlb-shootdowns-2026-12-26.md`.
-- **`VICTORY_HOST_SLIM=1` (2026-12-26, off, runtime, no warm, CPU-proved only, never loaded): five cuts of our own host memory, no answer changes.** Each has its own variable that wins (`=0`/`=1`):
+- **DirectStorage threads are held on the P cores by accident (2026-12-26): `VICTORY_DSTORAGE_CPUS=e`** (`=all` = every core; off, runtime, no warm, never loaded) moves them. They are made on a guest thread and
+  inherit its P-core mask; in w364's heavy stretches they use 109-113 % of a core beside the critical path (light: 17-59 %). Expect about 1.4 ms (at most 3.5) of a 47 ms frame there, 0.2-0.7 ms elsewhere (arithmetic, not measured). Boot reads have fewer cores with `e`: compare
+  the time to the first world frame too. The log says `VICTORY_DSTORAGE_CPUS: where DirectStorage threads run`. `victory-core/src/helper_cpus.rs`.
+- **The critical path's "blocked" and "run" of short stretches are not exact:** `/proc/thread-self/schedstat` lags by up to one tick (1 ms) on a running thread (a 200 us spin reads 27 us), and the missing time shows up in the next
+  wait. Trust sums over readings taken at the end of a wait. `CLOCK_THREAD_CPUTIME_ID` is exact and cheaper (237 against 385 ns); `critpath/sched.rs` does not use it yet.
+- **`VICTORY_HOST_SLIM` (default on since 2026-12-26: PSS at 90 s 15.7 -> 11.6 GiB with it and `VICTORY_WG_FOLD_LAZY`, w363/w364 against w365, frame rate the same; `=0` = old; runtime, no warm): four cuts of our own host memory, no answer changes.** Each has its own variable that wins (`=0`/`=1`):
   `VICTORY_VIEW_NUMBERS` (views table keeps each shape once; read `views.{shapes,index_bytes}`: the map is ~970 MiB at the 4,194,304 shapes a half hour of play reaches, the slim index ~72),
   `VICTORY_SHADER_BORROW` (stream pipelines' containers read from the kept file; `shader_bytes.{owned_bytes,borrowed_bytes}`, counted with it off too), `VICTORY_CRIT_RING_LAZY` (`critpath.ring_bytes`, ~53 MiB
   of the standard load) and `VICTORY_TABLE_STORE_SMALL` (24 MiB for the 96 MiB array while `VICTORY_TABLE_RECENT` is on; `table_store.used`, `table_store.evicted` must stay near 0).
-  Fifth: `VICTORY_SCRATCH_POOL` (tile upload buffers in one pool of `VICTORY_SCRATCH_POOL_MIB`, 32, instead of four of up to 16 MiB a thread: 112-118 MiB in w361;
+  A fifth is still off (not measured, its bench is not settled): `VICTORY_SCRATCH_POOL=1` (tile upload buffers in one pool of `VICTORY_SCRATCH_POOL_MIB`, 32, instead of four of up to 16 MiB a thread: 112-118 MiB in w361;
   `phys.scratch.{held_bytes,held_peak_bytes,made_bytes}`, counted with it off too).
 - **mimalloc's "rss" is not memory (2026-12-26).** On Linux it is its commit counter, which a purge never lowers (w361: 4,351 MiB against 1,445 in smaps). Read `smaps.t<N>.other.mimalloc.{pss_kb,swap_kb}`; every
   smaps class has `swap_kb` now, and PSS alone shrinks when the machine swaps. `VICTORY_MI_STATS=1` or `VICTORY_HEAP_SAMPLE=256` logs `heap-walk split` every 10 s: live, never touched, free inside held

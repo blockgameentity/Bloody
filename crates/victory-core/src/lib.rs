@@ -34,6 +34,7 @@ pub mod guest_pin;
 pub mod hash;
 /// `VICTORY_HOOK_PMC=1`: hardware counters around sampled record hooks.
 pub mod hook_pmc;
+pub mod helper_cpus;
 /// A job's memory from its cgroup, without holding its address-space lock.
 pub mod job_memory;
 pub mod logging;

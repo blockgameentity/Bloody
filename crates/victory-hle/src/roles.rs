@@ -1,7 +1,8 @@
 //! The threads this crate starts itself, placed by what they do (`docs/windows-tuning.md`).
 //!
 //! On Windows `victory_windows::tune::apply_role` sets priority, preferred cores,
-//! EcoQoS and MMCSS for the calling thread; elsewhere a role is a no-op (Linux places
+//! EcoQoS and MMCSS for the calling thread; on Linux only `Background` can do something
+//! (`VICTORY_DSTORAGE_CPUS`, `victory_core::helper_cpus`; Linux places
 //! its threads in `victory-loader` / `victory-core::topology`). The title's own
 //! threads are made by the title's native `CreateThread` on Windows, so they are
 //! placed by `victory-windows`, not here.
@@ -37,6 +38,9 @@ pub(crate) fn apply(role: Role) {
         );
         APPLIED.with_borrow_mut(|slot| *slot = Some(applied));
     }
+    // The other roles stay where their maker was (`victory-loader` pins the guest threads).
     #[cfg(not(windows))]
-    let _ = role;
+    if role == Role::Background {
+        victory_core::helper_cpus::place_dstorage_thread();
+    }
 }
