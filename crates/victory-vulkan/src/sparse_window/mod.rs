@@ -226,6 +226,11 @@ fn gib(var: &str) -> Option<u64> {
         .map(|g| g << 30)
 }
 
+/// The window's size before the adapter's limits.
+pub(crate) fn wanted_bytes() -> u64 {
+    gib("VICTORY_SPARSE_WINDOW_GIB").unwrap_or(512 << 30)
+}
+
 fn create(device: &Device) -> Option<Window> {
     if QUEUE.get().is_none() {
         tracing::warn!("sparse_window: the device made no bind queue; window off");
@@ -239,8 +244,7 @@ fn create(device: &Device) -> Option<Window> {
         );
         return None;
     }
-    let desired = gib("VICTORY_SPARSE_WINDOW_GIB").unwrap_or(512 << 30);
-    let size = device.extensions.sparse.clamped_window_bytes(desired);
+    let size = device.extensions.sparse.clamped_window_bytes(wanted_bytes());
     if size == 0 {
         tracing::warn!("sparse_window: adapter clamped window size to 0; window off");
         return None;
@@ -248,17 +252,9 @@ fn create(device: &Device) -> Option<Window> {
     // Default origin is 0 so the entire `[0, 512 GiB)` title reservation space fits directly.
     let origin = gib("VICTORY_SPARSE_ORIGIN_GIB").unwrap_or(0);
     let raw = device.device();
-    // Never bound: an access that starts in the window's last bytes ends in the buffer (`guard_flat::window_word`).
-    let pad = {
-        let p = victory_shader::emit::SPARSE_PAD_BYTES;
-        let max_b = device.extensions.sparse.max_buffer_size;
-        if max_b == 0 || size.saturating_add(p) <= max_b { p } else { 0 }
-    };
-    // Room to start the window on a 4 GiB boundary: the guard then tells its addresses by their high dword alone.
-    let slack = {
-        let max_b = device.extensions.sparse.max_buffer_size;
-        if max_b == 0 || size + pad + (4 << 30) <= max_b { 4 << 30 } else { 0 }
-    };
+    // The pad is never bound: an access that starts in the window's last bytes ends in the buffer (`guard_flat::window_word`).
+    // The slack is room to start the window on a 4 GiB boundary: the guard then tells its addresses by their high dword alone.
+    let (pad, slack) = crate::guard_form::window_room(size, device.extensions.sparse.max_buffer_size);
     let shared = device.compute_sharing_families();
     let mut info = vk::BufferCreateInfo::default()
         .size(size + pad + slack)
@@ -296,6 +292,15 @@ fn create(device: &Device) -> Option<Window> {
     let start = unsafe { raw.get_buffer_device_address(&address) };
     let lead = if slack == 0 { 0 } else { start.next_multiple_of(4 << 30) - start };
     let base = start + lead;
+    if !crate::guard_form::window_ok(base, size + pad) {
+        tracing::error!(
+            base = format_args!("{base:#x}"),
+            "sparse_window: the guard's flat table cannot name a window here (it starts below 64 GiB); window off. VICTORY_GUARD_FLAT=0 allows it"
+        );
+        // SAFETY: made above; nothing is bound to it and nothing names it.
+        unsafe { raw.destroy_buffer(buffer, None) };
+        return None;
+    }
     let timeline = Timeline::new(device).ok()?;
     crate::sanitize::imported(base, size + pad);
     for &(at, len) in POOLS.lock().iter() {

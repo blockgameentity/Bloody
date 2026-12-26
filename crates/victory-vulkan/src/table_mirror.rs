@@ -163,10 +163,15 @@ pub fn open(device: &crate::device::Device) -> Result<bool, String> {
     let area = area_bytes_from_env();
     let bytes = PARAMETERS_SLICES * u64::from(area);
     // SAFETY: the device is live and outlives this heap, which is never freed.
-    let heap = unsafe { device.heap(crate::resource::Class::Upload, bytes)? };
+    let mut heap = unsafe { device.heap(crate::resource::Class::Upload, bytes)? };
     let (Some(dev), Some(ptr)) = (heap.address(), heap.pointer()) else {
         return Err("the table mirror heap has no device address or no mapping".to_owned());
     };
+    if let Err(e) = crate::guard_form::admit(dev, bytes, false) {
+        // SAFETY: made above on this device; nothing names it.
+        unsafe { heap.destroy(device.device()) };
+        return Err(e);
+    }
     // The memory lasts as long as the device: forgetting the handle keeps it (as the guard's table does).
     std::mem::forget(heap);
     // SAFETY: the heap was asked for `bytes`, is mapped and never freed.

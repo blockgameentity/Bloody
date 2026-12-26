@@ -235,6 +235,7 @@ pub fn precompile(limit: Option<usize>, jobs: Option<usize>) -> Result<()> {
     else {
         anyhow::bail!("no Vulkan device on this machine, so there is no cache to warm");
     };
+    victory_vulkan::guard_form::settle(&device);
     let subgroup_size = device.subgroup_size();
     if subgroup_size != 0 && victory_shader::emit::host_max_wave() == 0 {
         victory_shader::emit::set_host_max_wave(subgroup_size);

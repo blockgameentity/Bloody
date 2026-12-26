@@ -86,6 +86,21 @@ pub fn of_best_adapter_both() -> Option<(u32, u32)> {
     bits
 }
 
+/// The PCI vendor of the best adapter.
+fn vendor_of_best_adapter() -> Option<u32> {
+    let entry = crate::loader::entry().ok()?;
+    let app = vk::ApplicationInfo::default().api_version(crate::instance::requested_version());
+    let info = vk::InstanceCreateInfo::default().application_info(&app);
+    // SAFETY: a valid create info that outlives the call; the loader is open.
+    let instance = unsafe { entry.create_instance(&info, None) }.ok()?;
+    let vendor = super::adapter::pick(&instance).ok().flatten().map(|chosen| {
+        // SAFETY: the adapter belongs to `instance`, which is live.
+        unsafe { instance.get_physical_device_properties(chosen.physical) }.vendor_id
+    });
+    super::adapter::close(&instance);
+    vendor
+}
+
 /// States the best adapter's float controls to the translator unless something
 /// (a device, `VICTORY_FLOAT_CONTROLS`) already did: what an offline translation
 /// (`translate --warm`, `precompile`, the shader gate) runs before anything
@@ -94,6 +109,10 @@ pub fn of_best_adapter_both() -> Option<(u32, u32)> {
 pub fn state_from_adapter() -> u32 {
     // The interlock answer rides along: every offline translation states both (`interlock.rs`).
     super::interlock::state_from_adapter();
+    // And the pointer guard's form, which the translations and their folder follow.
+    if let Some(vendor) = vendor_of_best_adapter() {
+        crate::guard_form::settle_from_adapter(vendor);
+    }
     let fc_stated = victory_shader::float_mode::float_controls_stated();
     let spv_stated = victory_shader::spv_features::stated();
     if (!fc_stated || !spv_stated)

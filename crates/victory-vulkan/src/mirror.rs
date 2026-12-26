@@ -126,7 +126,7 @@ impl Mirror {
         // SAFETY: `memory_type` came from this adapter's list and `class`
         // or `want` asked for exactly the properties it has; the device outlives the
         // heap because `Mirror` keeps the handle it needs to free it.
-        let heap = unsafe {
+        let mut heap = unsafe {
             Heap::new_with_usage(
                 device.device(),
                 memory_type,
@@ -159,6 +159,11 @@ impl Mirror {
         };
         // A shader reaches this heap by its device address, so its range is
         // one `VICTORY_PTR_CHECK`'s table must hold (`crate::sanitize`).
+        if let Err(e) = crate::guard_form::admit(placement.device_address, placement.size, false) {
+            // SAFETY: made above on this device and not handed out.
+            unsafe { heap.destroy(device.device()) };
+            return Err(e);
+        }
         crate::sanitize::imported(placement.device_address, placement.size);
         tracing::debug!(
             size = placement.size,
@@ -390,6 +395,14 @@ pub fn import(
     // guard would refuse an access outside of (`crate::sanitize`). Recorded on
     // the import itself, so the per-mapping import and P3's chunk import are
     // both in the table without either caller knowing the table exists.
+    if let Err(e) = crate::guard_form::admit(device_address, bytes, true) {
+        // SAFETY: both were created above and nothing names them yet.
+        unsafe {
+            device.device().destroy_buffer(buffer, None);
+            device.device().free_memory(memory, None);
+        }
+        return Err(e);
+    }
     crate::sanitize::imported(device_address, bytes);
     // The memory type an import landed in decides whether the GPU may read it
     // through a physical pointer at all: a `PhysicalStorageBuffer` address is a

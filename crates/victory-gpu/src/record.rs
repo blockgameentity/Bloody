@@ -249,6 +249,8 @@ impl Recorder {
             key = %victory_shader::spv_features::key_suffix(),
             "SPIR-V features reported to shader translator"
         );
+        // The pointer guard's form for this device's addresses, too.
+        victory_vulkan::guard_form::settle(&device);
         let subgroup_size = device.subgroup_size();
         if subgroup_size != 0 && victory_shader::emit::host_max_wave() == 0 {
             let override_wave = std::env::var("VICTORY_HOST_MAX_WAVE")

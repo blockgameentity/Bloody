@@ -120,8 +120,13 @@ impl DeviceHeap {
         }
         // SAFETY: the type is this adapter's; `Class::Device` is not mapped; the
         // heap is destroyed with this device in `Drop`.
-        let heap = unsafe { Heap::new_with_usage(device.device(), memory_type, Class::Device, bytes, true, families, crate::accel::input_usage(device)) }?;
+        let mut heap = unsafe { Heap::new_with_usage(device.device(), memory_type, Class::Device, bytes, true, families, crate::accel::input_usage(device)) }?;
         let address = heap.address().filter(|&a| a != 0).ok_or("a device heap reports no device address")?;
+        if let Err(e) = crate::guard_form::admit(address, heap.size(), false) {
+            // SAFETY: made above on this device and not handed out.
+            unsafe { heap.destroy(device.device()) };
+            return Err(e);
+        }
         crate::sanitize::imported(address, heap.size());
         Ok(DeviceHeap(crate::guarded::Guarded::new(HeapMemory { device: device.device().clone(), heap, memory_type })))
     }
