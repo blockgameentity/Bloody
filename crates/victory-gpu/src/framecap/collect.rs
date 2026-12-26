@@ -136,6 +136,9 @@ pub(crate) fn prepare(
     ];
     meta.created_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     meta.env = std::env::vars().filter(|(k, _)| k.starts_with("VICTORY_")).collect();
+    // On by default since 2026-12-26: a capture that does not name it is from before and has no slot 55.
+    let heap = if victory_shader::emit::sampler_heap() { "1" } else { "0" };
+    meta.env.insert("VICTORY_SAMPLER_HEAP".to_owned(), heap.to_owned());
     meta.unsupported_commands = frame.unsupported;
     meta.presented_image = presented;
     meta.pointer_check_table = victory_vulkan::sanitize::table_address();

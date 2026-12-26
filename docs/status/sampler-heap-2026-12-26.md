@@ -1,7 +1,8 @@
 # Sampler heap slot (`VICTORY_SAMPLER_HEAP`, 2026-12-26)
 
-Off by default, keyed (needs a warm), coupled to the runtime: shader and host must run with the same value.
-Not compiled, tested or loaded when this was written.
+**On by default since 2026-12-26 (`=0` = old)**, keyed (needs a warm), coupled to the runtime: shader and host must run with
+the same value. Loaded in w324 (`=1`): 10.9M slices with the heap, `no_device` 0, `slot_taken` 0, 82 samplers made, no collision;
+ped caps, fence and wall textures and the lens glass that were wrong without it were right.
 
 - **What was wrong.** A program that indexes samplers has a `SamplerHeap` root parameter, which its layout gives root
   slot 0, the slot of the title's first table. `8c964b1ce250023f` reads 52 S# at heap `+0x400..+0x430`; the translation
@@ -18,8 +19,10 @@ Not compiled, tested or loaded when this was written.
   A program with a root argument of its own in slot 55 is refused.
 - **Replay** writes slot 55 on its own (`framereplay/samplers.rs`): where the captured heap is now, `--no-relocate` or not;
   0 and a WARNING when the capture does not hold it.
-- **Read** `sampler_heap.{published,no_device,slot_taken}`: the last two must be 0.
-- **Old captures** hold no slot 55: with the switch on, a replay of one reads zero samplers.
+- **Read** `sampler_heap.{published,none,no_device,slot_taken}`: the last two must be 0. `none` = slices of a list with no heap set
+  (comparison samples through a zero S# answer 0 there). `sampler made` log lines give each slot's S# words once.
+- **Old captures** hold no slot 55. A capture records the switch's effective value now; one that does not name it is replayed as off.
+  `--retranslate` on such a capture needs `VICTORY_SAMPLER_HEAP=0`.
 
 ## Review fixes (2026-12-26, not compiled or run here)
 
@@ -31,7 +34,8 @@ Not compiled, tested or loaded when this was written.
 
 ## Which programs change with the switch on
 
-All eight declare the heap and sample through it; none through `image_sample_c*`, so **compare state cannot change**.
+**870 of the 3,092 modules in w324's cache read slot 55** (81 mesh, 700 with an implicit-LOD sample), +0.03 % SPIR-V at the median.
+The eight below were the ones first read by hand. All eight declare the heap and sample through it; none through `image_sample_c*`, so **compare state cannot change**.
 Off, they take the stand-in (linear, clamp, no anisotropy, no bias) unless the table bytes hash to a known sampler.
 
 | programs | heap offsets (index) | sampled with | can change |

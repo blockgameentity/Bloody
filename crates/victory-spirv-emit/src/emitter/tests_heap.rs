@@ -58,22 +58,22 @@ fn sampler_heap(on: bool) {
     unsafe { std::env::set_var("VICTORY_SAMPLER_HEAP", if on { "1" } else { "0" }) };
 }
 
-/// The sampler heap also has layout slot 0: with the switch on it is read from its own block slot,
-/// off the module is the one an unset switch gives, and no other parameter moves either way.
+/// The sampler heap also has layout slot 0: it is read from its own block slot unless the switch is `0`,
+/// and no other parameter moves either way.
 #[test]
-fn the_sampler_heap_is_read_from_its_own_block_slot_when_asked() {
+fn the_sampler_heap_is_read_from_its_own_block_slot_by_default() {
     super::tests_ptr::with_ptr_check(true, || {
         // SAFETY: as above.
         unsafe { std::env::remove_var("VICTORY_SAMPLER_HEAP") };
         let roots = [RootType::SamplerHeap, RootType::Table, RootType::ResourceHeap];
         let unset = roots.map(|r| loads_through_s0(r, 0));
         sampler_heap(false);
-        assert_eq!(roots.map(|r| loads_through_s0(r, 0)), unset);
+        let off = roots.map(|r| loads_through_s0(r, 0));
         sampler_heap(true);
-        let on = roots.map(|r| loads_through_s0(r, 0));
-        assert!(names_block_slot(&on[0], SAMPLER_HEAP_SLOT));
-        assert_ne!(on[0], unset[0]);
-        assert_eq!(on[1..], unset[1..], "a table and the resource heap keep their slots");
+        assert_eq!(roots.map(|r| loads_through_s0(r, 0)), unset);
+        assert!(names_block_slot(&unset[0], SAMPLER_HEAP_SLOT));
+        assert_ne!(unset[0], off[0]);
+        assert_eq!(unset[1..], off[1..], "a table and the resource heap keep their slots");
     });
 }
 

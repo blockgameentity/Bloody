@@ -51,6 +51,28 @@ pub(crate) fn learn(words: [u32; 4]) {
     learn_one(words, false);
 }
 
+/// One log line for each S# a slot is given, the first [`LOGGED`] of them: the handles name the heap index
+/// a program reads (16 bytes a slot, the lowest handle is the heap's start), the rest says what Vulkan
+/// cannot give (a border colour of the title's own, type 3).
+pub(crate) fn log_made(handle: u64, words: [u32; 4], desc: &victory_shader::sampler_state::Desc) {
+    const LOGGED: usize = 512;
+    static SEEN: LazyLock<Mutex<FxHashSet<(u64, [u32; 4])>>> = LazyLock::new(Default::default);
+    let mut seen = SEEN.lock();
+    if seen.len() >= LOGGED || !seen.insert((handle, words)) {
+        return;
+    }
+    drop(seen);
+    tracing::info!(
+        handle = format_args!("{handle:#x}"),
+        words = format_args!("{:08x} {:08x} {:08x} {:08x}", words[0], words[1], words[2], words[3]),
+        anisotropy = desc.max_anisotropy,
+        border_type = words[3] >> 30,
+        border = ?desc.border,
+        address = ?desc.address,
+        "sampler made"
+    );
+}
+
 /// Learns the literal S# of a translated shader.
 pub(crate) fn learn_module(module: &victory_vulkan::device::ShaderModule) {
     for w in module.literal_samplers() {

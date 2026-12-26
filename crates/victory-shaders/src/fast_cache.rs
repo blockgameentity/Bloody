@@ -96,7 +96,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
-    // `1`: sampler heap descriptors are read from the heap, not from root table 0 (`victory_shader::emit::sampler_heap`).
+    // `0`: sampler heap descriptors are read from root table 0, not from the heap (`victory_shader::emit::sampler_heap`).
     "VICTORY_SAMPLER_HEAP",
     // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare / carry-out keeps stale mask bits (`guard`).
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).

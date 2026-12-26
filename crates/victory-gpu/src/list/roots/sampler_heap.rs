@@ -1,4 +1,4 @@
-//! `VICTORY_SAMPLER_HEAP=1` (off; keyed, the shader reads the slot only then): the sampler heap a list
+//! `VICTORY_SAMPLER_HEAP` (default on; keyed, with `=0` the shader does not read the slot): the sampler heap a list
 //! named with `SetDescriptorHeaps`, in a parameter slot of its own.
 //!
 //! A program that indexes samplers takes the heap's address in a user SGPR (`RootType::SamplerHeap`),
@@ -12,7 +12,7 @@
 //! stamp. A slice that belongs to no list (`super::last_words`) names no heap.
 //!
 //! Slot 55 stays 0 (samplers read zero words) for a list with no sampler heap and for one that has no
-//! device address (`sampler_heap.no_device`); it is never given another address instead. The guard is
+//! device address (`sampler_heap.{none,no_device}`); it is never given another address instead. The guard is
 //! what makes a read through 0 a zero, so without it the switch is off (`emit::sampler_heap`).
 
 use std::sync::OnceLock;
@@ -31,6 +31,9 @@ use crate::sharded::Sharded;
 const PLACED: u64 = 1 << 63;
 
 static PUBLISHED: Sharded = Sharded::new();
+/// Slices of a list that has set no sampler heap: a program that samples through it there reads a zero S#,
+/// with which a comparison sample answers 0.
+static NONE: Sharded = Sharded::new();
 static NO_DEVICE: Sharded = Sharded::new();
 static SLOT_TAKEN: Sharded = Sharded::new();
 
@@ -50,6 +53,7 @@ pub(crate) fn enabled() -> bool {
 /// `sampler_heap.*` counters.
 fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("sampler_heap.published".into(), PUBLISHED.get()));
+    out.push(("sampler_heap.none".into(), NONE.get()));
     out.push(("sampler_heap.no_device".into(), NO_DEVICE.get()));
     out.push(("sampler_heap.slot_taken".into(), SLOT_TAKEN.get()));
 }
@@ -153,6 +157,12 @@ pub(super) fn of(id: usize) -> u64 {
 /// device address, 0 for none.
 #[inline]
 pub(super) fn add(words: &mut SmallVec<[(u32, u64); 16]>, samplers: u64) -> u64 {
+    if samplers == 0 {
+        if enabled() {
+            NONE.add(1);
+        }
+        return 0;
+    }
     let device = device_of(samplers);
     if device == 0 {
         return 0;

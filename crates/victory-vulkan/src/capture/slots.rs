@@ -22,7 +22,7 @@ use crate::pipeline::{POINTER_CHECK_SLOT, PARAMETERS_SLICE_BYTES};
 /// The resource heap slot (`victory_shader::emit::RESOURCE_HEAP_SLOT`).
 pub const RESOURCE_HEAP_SLOT: u32 = 60;
 
-/// The sampler heap slot (`victory_shader::emit::SAMPLER_HEAP_SLOT`), 0 without `VICTORY_SAMPLER_HEAP=1`.
+/// The sampler heap slot (`victory_shader::emit::SAMPLER_HEAP_SLOT`), 0 with `VICTORY_SAMPLER_HEAP=0`.
 pub const SAMPLER_HEAP_SLOT: u32 = 55;
 
 /// The word at `slot` of every whole slice of `ring`, with how many slices hold it.

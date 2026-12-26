@@ -1239,6 +1239,7 @@ fn sharp_slot(handle: u64, desc: victory_shader::sampler_state::Desc) -> bool {
     // SAFETY: the handle is a sampler descriptor slot, 16 bytes.
     unsafe { (handle as *mut [u32; 4]).write_unaligned(words) };
     crate::pipeline::sampler_state::learn(words);
+    crate::pipeline::sampler_state::log_made(handle, words, &desc);
     true
 }
 

@@ -1,4 +1,4 @@
-//! The sampler heap's word (`VICTORY_SAMPLER_HEAP=1`, slot 55) of the captured parameter slices.
+//! The sampler heap's word (`VICTORY_SAMPLER_HEAP`, slot 55) of the captured parameter slices.
 //!
 //! It is a device address of the capturing process: of a mirror of ours or of an import, both captured as
 //! memory ranges. Relocation of the ring follows it only as it follows any word, and not at all with
@@ -23,10 +23,11 @@ pub(super) struct Samplers {
     pub lost: usize,
 }
 
-/// `None` when the capture (`env`) ran without the slot, which is then the title's own.
+/// `None` when the capture (`env`) ran without the slot, which is then the title's own. A capture names
+/// the switch since it is on by default; one that does not is older, from when unset meant off.
 /// `captured`: device `(base, length)` of the memory the capture holds.
 pub(super) fn of(env: &BTreeMap<String, String>, ring: &[u8], captured: &[(u64, u64)], moves: &Moves) -> Option<Samplers> {
-    if !victory_shader::emit::sampler_heap_in(|k| env.get(k).cloned()) {
+    if !env.contains_key("VICTORY_SAMPLER_HEAP") || !victory_shader::emit::sampler_heap_in(|k| env.get(k).cloned()) {
         return None;
     }
     let mut out = Samplers { words: Vec::new(), kept: 0, lost: 0 };
@@ -103,7 +104,8 @@ mod tests {
     fn a_capture_without_the_slot_is_left_alone() {
         let _serial = crate::test_serial::lock();
         let r = ring(&[0x77_0000]);
-        assert_eq!(of(&env(&[]), &r, &[], &Vec::new()), None);
+        assert_eq!(of(&env(&[]), &r, &[], &Vec::new()), None, "a capture from before the default");
+        assert_eq!(of(&env(&[("VICTORY_SAMPLER_HEAP", "0")]), &r, &[], &Vec::new()), None);
         let unguarded = env(&[("VICTORY_SAMPLER_HEAP", "1"), ("VICTORY_PTR_CHECK", "0")]);
         assert_eq!(of(&unguarded, &r, &[], &Vec::new()), None, "the switch has no effect without the guard");
     }

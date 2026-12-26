@@ -47,12 +47,12 @@ pub const VIEW_INTEGER: u32 = 2;
 /// resource descriptor heap, which the root signature gives no slot of its own.
 pub const RESOURCE_HEAP_SLOT: u32 = 60;
 
-/// The slot that carries the base of the sampler descriptor heap (`VICTORY_SAMPLER_HEAP=1`). The
+/// The slot that carries the base of the sampler descriptor heap (`VICTORY_SAMPLER_HEAP`). The
 /// layout calls it root slot 0, which is the title's first table.
 pub const SAMPLER_HEAP_SLOT: u32 = 55;
 
-/// `VICTORY_SAMPLER_HEAP=1` (off, keyed): a `SamplerHeap` root parameter is read from
-/// [`SAMPLER_HEAP_SLOT`], where the host publishes the heap `SetDescriptorHeaps` named. Off: the
+/// `VICTORY_SAMPLER_HEAP` (default on since 2026-12-26, keyed): a `SamplerHeap` root parameter is read from
+/// [`SAMPLER_HEAP_SLOT`], where the host publishes the heap `SetDescriptorHeaps` named. `=0`: the
 /// parameter's own slot, so samplers are read out of the descriptor table there. Shader and host
 /// must agree.
 ///
@@ -65,7 +65,7 @@ pub fn sampler_heap() -> bool {
 
 /// [`sampler_heap`] of the environment `var` answers for (a replay asks for the capture's).
 pub fn sampler_heap_in(var: impl Fn(&str) -> Option<String>) -> bool {
-    var("VICTORY_SAMPLER_HEAP").as_deref() == Some("1")
+    !var("VICTORY_SAMPLER_HEAP").is_some_and(|v| v.trim() == "0")
         && !var("VICTORY_PTR_CHECK").is_some_and(|v| v.is_empty() || v == "0")
         && var("VICTORY_PTR_FORM").as_deref() != Some("stub")
 }

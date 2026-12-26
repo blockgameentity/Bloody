@@ -237,7 +237,7 @@ const KEYED: &[&str] = &[
     "VICTORY_BCNT_SITE",
     // `1`: an `image_sample*` picks its Vulkan sampler from its S# (`sampler_pick`).
     "VICTORY_SAMPLER_STATE",
-    // `1`: sampler heap descriptors are read from the heap, not from root table 0 (`victory_shader::emit::sampler_heap`).
+    // `0`: sampler heap descriptors are read from root table 0, not from the heap (`victory_shader::emit::sampler_heap`).
     "VICTORY_SAMPLER_HEAP",
     // `1`: buffer loads range-checked against their descriptor (`emitter/load_bounds.rs`); default on since 2026-12-13 (=0 off; +1-3 % SPIR-V).
     "VICTORY_LOAD_BOUNDS",

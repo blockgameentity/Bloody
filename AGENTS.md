@@ -158,6 +158,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_PACK2_CHANNELS` (2026-12-22, CPU-proved only): the high halves of a packed 16-bit parameter row travel in their own
       `Location` 0..=6, which pixel *inputs* and vertex *outputs* now use (colour outputs keep theirs). 1,169 pixel programs (ped, vehicle,
       particle, glass families) read a wrong value before. `docs/status/pack2-row2-2026-12-22.md`.
+    - `VICTORY_SAMPLER_HEAP` (default on 2026-12-26; `=0` = old): samplers a program takes from the sampler heap are read from the heap, not from
+      root table 0 (870 of 3,092 modules; wrong ped cap, fence, wall and lens textures). `docs/status/sampler-heap-2026-12-26.md`.
     - `VICTORY_SAMPLE_C_PCF`: z-compare of `image_sample_c*` when `SAMPLER_STATE` is off; it used to return raw depth.
     - `VICTORY_GATHER_LEVEL`, `VICTORY_CS_SAMPLE_GRAD`, `VICTORY_A16_BIAS`, `VICTORY_CUBE_FACE_COORD`.
     - `VICTORY_QUAD_MASK_DYNAMIC` (2026-12-26, **off**, not run yet; not keyed): one quad-mask pixel twin a program, the mask in a push-constant word
