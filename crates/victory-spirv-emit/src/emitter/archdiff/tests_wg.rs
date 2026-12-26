@@ -4,6 +4,9 @@
 //! the whole program, then the first instruction after which any invocation's
 //! live registers differ (`ARCHDIFF_STRIDE`, default 8, refined to one).
 //! `ARCHDIFF_HOST` is the host wave (default 32), `ARCHDIFF_SEED` the seed.
+//! `ARCHDIFF_PROD=1` compares the actual pipeline module with the native
+//! reference, including memory writes and simulator diagnostics. There is
+//! no register map in this mode, so omit the register divergence scan.
 
 use std::collections::BTreeSet;
 
@@ -61,6 +64,9 @@ fn wg_explain() {
                 WgVerdict::Mismatch(m) => m.iter().for_each(|c| println!("  whole seed {s}: {} {}", c.0, c.1)),
                 other => println!("  whole seed {s}: {other:?}"),
             }
+        }
+        if std::env::var_os("ARCHDIFF_PROD").is_some() {
+            continue;
         }
         // `ARCHDIFF_CUT=<k>`: the verdict of the prefix ending after instruction k alone.
         if let Some(k) = std::env::var("ARCHDIFF_CUT").ok().and_then(|v| v.parse::<usize>().ok()) {

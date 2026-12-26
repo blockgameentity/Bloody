@@ -248,7 +248,15 @@ fn translate_memo(program: &NativeProgram, host: u32) -> Result<Translated, Stri
         return Ok(t);
     }
     let translated = victory_shader::emit::with_host_max_wave(host, || {
-        catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
+        catch_unwind(AssertUnwindSafe(|| {
+            // The register probe forces structured execution. In particular it
+            // cannot observe races in the barrier state machine used at runtime.
+            if std::env::var_os("ARCHDIFF_PROD").is_some() {
+                crate::driver::translate_program(program).map(|t| (t.spirv, Vec::new()))
+            } else {
+                crate::driver::translate_with_registers(program)
+            }
+        }))
     });
     let t = translated
         .map_err(|p| format!("translate: panic {}", panic_text(p)))?
