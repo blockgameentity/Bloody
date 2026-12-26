@@ -4,7 +4,7 @@
 //! No call reports such a write, so the shadow is all that finds it: it must never hold bytes newer
 //! than the image's, or "unchanged" is said of an old image for good. So the copy is made before the
 //! upload reads the memory ([`Upload`]) and, where it can be, is what is uploaded. Where the image's
-//! bytes are not known the shadow says so and the whole of mip 0 is written at the next check.
+//! bytes are not known the shadow says so and all of it is written at the next check.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -369,7 +369,9 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
     let result = write_rows(device, key, &desc, &snapshot, changed);
     finish(key, &shadow, matches!(result, Some(Ok(_))).then_some(snapshot));
     match result {
-        Some(Ok(rows)) => {
+        // Only padding changed.
+        Some(Ok(0)) => {}
+        Some(Ok(levels)) => {
             static SAID: AtomicU64 = AtomicU64::new(0);
             let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 4 || n.is_power_of_two() || std::env::var_os("VICTORY_GLYPH_TRACE").is_some() {
@@ -377,7 +379,7 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
                     n,
                     frame = crate::frame::current(),
                     key = format_args!("{key:#x}"),
-                    ?rows,
+                    levels,
                     "a mapped texture's written rows reached its image"
                 );
             }
@@ -400,7 +402,7 @@ fn due(key: usize, shadow: &Mutex<Shadow>) -> Option<(Vec<u8>, Option<(usize, us
     rewritten(shadow)
 }
 
-/// The memory now and the first and last byte the image lacks (`None`: all of mip 0), or `None` when
+/// The memory now and the first and last byte the image lacks (`None`: all), or `None` when
 /// there is nothing to write or it is too early to look. After `Some`, call [`finish`].
 #[allow(clippy::type_complexity)]
 fn rewritten(shadow: &Mutex<Shadow>) -> Option<(Vec<u8>, Option<(usize, usize)>)> {
@@ -459,20 +461,26 @@ fn finish(key: usize, shadow: &Arc<Mutex<Shadow>>, shown: Option<Vec<u8>>) {
     }
 }
 
-/// Writes the rows of `changed` (`None`: all) of `snapshot` into mip 0 of `key`'s image; the rows
-/// written, or `None` when the image cannot take them.
+/// Writes the rows of `changed` (`None`: all) of `snapshot` into the levels of `key`'s image they lie
+/// in; the number of levels, or `None` when the image cannot take them.
 fn write_rows(
     device: &victory_vulkan::device::Device,
     key: usize,
     desc: &ResourceDesc,
     snapshot: &[u8],
     changed: Option<(usize, usize)>,
-) -> Option<Result<(u32, u32), String>> {
+) -> Option<Result<usize, String>> {
     let image = TARGETS.with_ref(key, |t| Arc::clone(&t.image))?;
-    let w = rows::write(desc, &image.description(), snapshot, changed)?;
-    // SAFETY: `w.rows` holds the whole of mip 0, packed.
-    let sent = unsafe { victory_vulkan::upload::refresh_region(device, &image, w.rows.as_ptr(), w.rect) };
-    Some(sent.map(|()| (w.rect.1, w.rect.1 + w.rect.3)))
+    let writes = rows::writes(desc, &image.description(), snapshot, changed)?;
+    let sent = writes.iter().try_for_each(|w| {
+        if (w.mip, w.layer) == (0, 0) {
+            // SAFETY: `w.rows` holds the whole of mip 0, packed.
+            unsafe { victory_vulkan::upload::refresh_region(device, &image, w.rows.as_ptr(), w.rect) }
+        } else {
+            victory_vulkan::upload::refresh_level(device, &image, w.mip, w.layer, &w.rows)
+        }
+    });
+    Some(sent.map(|()| writes.len()))
 }
 
 /// Tests: what the next check of `key` would write (see [`rewritten`]); nothing is written.

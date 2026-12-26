@@ -20,6 +20,18 @@ fn case(format: u32, w: u32, h: u32, mips: u16, layers: u16) -> Case {
     Case { desc, d, memory }
 }
 
+/// The one level written.
+fn write<'a>(
+    desc: &ResourceDesc,
+    d: &Description,
+    memory: &'a [u8],
+    changed: Option<(usize, usize)>,
+) -> Option<Write<'a>> {
+    let mut all = writes(desc, d, memory, changed)?;
+    assert_eq!(all.len(), 1);
+    all.pop()
+}
+
 impl Case {
     /// Where element `(x, y)` of a level lies, by the layout library.
     fn at(&self, mip: u32, layer: u32, x: u32, y: u32) -> usize {
@@ -76,4 +88,24 @@ fn mip_0_behind_the_smaller_mips_is_found_there() {
         let one = write(&c.desc, &c.d, &c.memory, Some((at, at))).unwrap();
         assert_eq!((one.rect, &*one.rows), ((0, 7, w, 1), &mip0[..]));
     }
+}
+
+#[test]
+fn a_change_past_mip_0_writes_the_levels_it_reaches() {
+    let c = case(28, 70, 33, 4, 2);
+    let seen = |from: usize, to: usize| -> Vec<(u32, u32)> {
+        let all = writes(&c.desc, &c.d, &c.memory, Some((from, to))).expect("not given up");
+        for w in &all {
+            assert!(*w.rows == c.level(w.mip, w.layer)[..], "mip {} layer {}", w.mip, w.layer);
+        }
+        all.iter().map(|w| (w.mip, w.layer)).collect()
+    };
+    let mip2 = c.at(2, 0, 1, 1);
+    assert_eq!(seen(mip2, mip2), [(2, 0)]);
+    // Mip 0 of one layer and the smallest mip of the next.
+    assert_eq!(seen(c.at(0, 0, 0, 0), c.at(3, 1, 0, 0)), [(0, 0), (3, 1)]);
+    // The padding behind a row's texels, in the last row of mip 0.
+    let padding = c.at(0, 0, 69, 32) + 4;
+    assert_eq!(seen(padding, padding), []);
+    assert_eq!(writes(&c.desc, &c.d, &c.memory, None).unwrap().len(), 8, "all levels");
 }
