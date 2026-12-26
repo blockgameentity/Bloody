@@ -143,6 +143,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_PLACED_VOLATILE_ORDERED` (default on 2026-12-26, CPU-proved only, no warm; `=0` = old): a small placed texture is hashed before its
       upload, not after, so a CPU rewrite in between is no longer lost; an image reused from another address that shows old bytes is
       replaced in the same bind. Read `placed_volatile.{hashes,hash_bytes,rewritten,reused_old}`.
+      The same switch makes the record and hash behind `target::stale` before the upload, for textures of any size (`target/made_fill.rs`): a
+      reported write during an upload was lost. A reused image has no hash, so a mark on it always costs a remake (`dirty.unhashed`).
   - **Emitter (keyed, so a change needs a warm):**
     - `VICTORY_LANE_EXACT_LOOPS=narrow`. The default; `=0` = old split plan, `=1` = every region.
     - `VICTORY_ROTATED_LOOPS` (default on 2026-12-19; `=0` = node splitting): a rotated loop entered at two blocks by one

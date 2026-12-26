@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Rele
 
 use victory_vulkan::device::Device;
 
-use super::{DESCRIPTIONS, TARGETS, gpu_detile, phys_cache, prep, shared_bytes};
+use super::{DESCRIPTIONS, TARGETS, gpu_detile, made, phys_cache, prep, shared_bytes};
 use crate::resource::ResourceDesc;
 
 fn enabled_with(var: Option<&str>, async_compute: bool) -> bool {
@@ -177,13 +177,27 @@ pub(super) fn admit(s: Shape, base: u32, mip_shift: u32) -> Result<(), usize> {
 /// Runs `detile` (writes `key`'s image from its memory again; `false`: it wrote nothing). What the
 /// image was noted to show is forgotten first: only a small placed texture is noted again after,
 /// and an address handed a committed texture's image must not be told of the bytes before.
-fn rewrite(key: usize, detile: impl FnOnce() -> bool) -> bool {
+/// The record of the memory it is filled from is made before `detile` too (`made::filling`).
+pub(super) fn rewrite(
+    key: usize,
+    addr: u64,
+    span: u64,
+    desc: &ResourceDesc,
+    phys: Option<&phys_cache::PhysKey>,
+    is_placed: bool,
+    detile: impl FnOnce() -> bool,
+) -> bool {
     let shown = shared_bytes::take(key);
-    let wrote = detile();
-    if !wrote && let Some(hash) = shown {
-        shared_bytes::note(key, hash);
+    let fill = made::filling(key, addr, span, desc, phys, is_placed);
+    if !detile() {
+        if let Some(hash) = shown {
+            shared_bytes::note(key, hash);
+        }
+        return false;
     }
-    wrote
+    fill.done();
+    made::filled_with_phys(key, addr, span, desc, phys.cloned(), is_placed);
+    true
 }
 
 /// Writes the texture `key` (title memory at `addr`, described by `desc`) into
@@ -237,9 +251,6 @@ pub(crate) fn remake(
         Ok(pair) => pair,
         Err(why) => return refuse(why),
     };
-    if !rewrite(key, || gpu_detile::try_detile_gpu_in(device, &image, addr, desc, base, mip_shift, true)) {
-        return refuse(5);
-    }
     let needed = tracked.mip0_bytes;
     let span = super::span(desc, needed);
     let phys_key = if is_placed {
@@ -250,9 +261,15 @@ pub(crate) fn remake(
     } else {
         super::resolve_phys_key(key as crate::object::This, desc, needed).map(|(_, _, pk)| pk)
     };
-    super::uploaded_with_phys(key, addr, span, desc, phys_key.clone(), is_placed);
+    let wrote = rewrite(key, addr, span, desc, phys_key.as_ref(), is_placed, || {
+        gpu_detile::try_detile_gpu_in(device, &image, addr, desc, base, mip_shift, true)
+    });
+    if !wrote {
+        return refuse(5);
+    }
     if let Some(pk) = phys_key {
-        phys_cache::record(pk, &tracked, base, mip_shift, key, true, span);
+        phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
+        made::detach_if_rewritten(key, &pk, &tracked);
     }
     crate::counters::memory::texture_made(addr, span);
     let n = DONE.fetch_add(1, Relaxed) + 1;
@@ -347,18 +364,23 @@ mod tests {
 
     #[test]
     fn an_image_written_again_no_longer_claims_its_old_bytes() {
+        let _serial = crate::test_serial::lock();
         let key = 0x1240;
+        let desc = ResourceDesc::sampled(41, 64, 64);
+        // No readable memory there: the record gets no hash, which this test is not about.
+        let rewrite = |detile: &dyn Fn() -> bool| rewrite(key, 0x1000, 0x4000, &desc, None, false, detile);
         let image = shared_bytes::fake::Image::default();
         shared_bytes::fake::hold(key, &image);
         shared_bytes::note(key, 5);
-        assert!(!rewrite(key, || false));
+        assert!(!rewrite(&|| false));
         assert_eq!(shared_bytes::of(key), Some(5), "nothing was written");
-        assert!(rewrite(key, || {
+        assert!(rewrite(&|| {
             assert_eq!(shared_bytes::of(key), None, "forgotten before the texels change");
             true
         }));
         assert_eq!(shared_bytes::of(key), None);
         shared_bytes::fake::release(key);
+        made::retire(key);
     }
 
     #[test]

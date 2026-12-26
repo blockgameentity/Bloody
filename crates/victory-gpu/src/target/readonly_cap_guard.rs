@@ -33,7 +33,7 @@ pub(super) enum SweepDecision {
 }
 
 /// Tracks recently evicted read-only placed textures vs textures subsequently
-/// recreated by `made::uploaded_with_phys` so active bindless textures never
+/// recreated by `made::note_shown` so active bindless textures never
 /// cycle in an evict-reopen thrash loop.
 #[derive(Default)]
 pub(super) struct ThrashGuard {
@@ -73,7 +73,7 @@ impl ThrashGuard {
         }
     }
 
-    /// Records that `key` was recreated via `made::uploaded_with_phys`.
+    /// Records that `key` was recreated via `made::note_shown`.
     /// Returns `true` if `key` had been evicted by `readonly_cap` within `REOPEN_WINDOW_FRAMES`.
     pub(super) fn note_reopened(&mut self, key: usize, frame: u64) -> bool {
         let Some(evicted_frame) = self.evicted_at.remove(&key) else {

@@ -57,6 +57,12 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
     Some(linear)
 }
 
+#[path = "made_fill.rs"]
+mod fill;
+#[cfg(test)]
+pub(super) use fill::uploaded_with_phys;
+pub(super) use fill::{detach_if_rewritten, filled_with_phys, filling, reused_with_phys};
+
 /// 4 MiB address buckets for O(1) overlap queries in [`memory_changed`].
 const BUCKET_SHIFT: u32 = 22;
 const KEY_SHARDS: usize = 64;
@@ -84,6 +90,8 @@ struct MadeRecord {
     writable: bool,
     /// xxh3 of `start..end` when the image was made (`content_hash`).
     hash: Option<u64>,
+    /// The upload that is filling the image now (`fill`), `0` = none.
+    filling: u64,
 }
 
 #[repr(align(64))]
@@ -176,6 +184,19 @@ fn insert_made(
     writable: bool,
     hash: Option<u64>,
 ) {
+    insert_made_with(key, start, end, phys, is_placed, writable, |_| (hash, 0));
+}
+
+/// [`insert_made`] with the hash and the running upload chosen from the record that was there.
+fn insert_made_with(
+    key: usize,
+    start: u64,
+    end: u64,
+    phys: Option<PhysKey>,
+    is_placed: bool,
+    writable: bool,
+    state: impl FnOnce(Option<&MadeRecord>) -> (Option<u64>, u64),
+) {
     // Update the lock-free bounding box before publishing into `BY_KEY`/`BUCKETS`
     // so concurrent `memory_changed` queries never skip a newly inserted span.
     if start < MADE_MIN.load(Ordering::Acquire) {
@@ -188,6 +209,7 @@ fn insert_made(
         let shard = &BY_KEY[key_shard_idx(key)];
         let mut guard = shard.map.write();
         let map = guard.get_or_insert_with(FxHashMap::default);
+        let (hash, filling) = state(map.get(&key));
         let prev = map.insert(
             key,
             MadeRecord {
@@ -197,6 +219,7 @@ fn insert_made(
                 is_placed,
                 writable,
                 hash,
+                filling,
             },
         );
         if prev.is_none() {
@@ -322,32 +345,23 @@ pub(super) fn uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
     uploaded_with_phys(key, start, len, desc, None, true);
 }
 
-/// Notes that the image for `key` was filled from `start..start + len`,
-/// optionally backed by `phys` in `phys_cache`.
-pub(super) fn uploaded_with_phys(
-    key: usize,
-    start: u64,
-    len: u64,
-    desc: &ResourceDesc,
-    phys: Option<PhysKey>,
-    is_placed: bool,
-) {
+/// The books of an image that shows memory `start..start + len`, but for its record
+/// ([`insert_made`]): `false` when the GPU writes it and it gets none.
+fn note_shown(key: usize, start: u64, len: u64, desc: &ResourceDesc, is_placed: bool) -> bool {
     UPLOADED.insert(key);
     super::dirty::note_made(key);
     // A texture the GPU writes is the GPU's: its memory is not what it
     // shows, and making it again from there would undo what was drawn (an
     // R8 target remade from memory every frame turned the picture black).
     if desc.gpu_writable() {
-        return;
+        return false;
     }
     if is_placed {
         super::readonly_cap::note_reopened(key, crate::frame::current());
     }
     crate::phys::census_use::note(start, len, crate::phys::census_use::TEXTURE);
     super::mapped::keep_shadow(key, start, len);
-    let end = start.saturating_add(len);
-    let hash = super::content_hash::of(start, end);
-    insert_made(key, start, end, phys, is_placed, false, hash);
+    true
 }
 
 /// Tracks a `gpu_writable` title-address resource (`0x2000...` RT/UAV/DSV) in
@@ -385,6 +399,7 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
     }
     let frame = crate::frame::current();
     let mut writable_remapped = Vec::new();
+    let mut detach = Vec::new();
     let mut dirty_keys = Vec::new();
     for (key, phys, writable, s, e) in hit {
         if writable {
@@ -396,8 +411,8 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
             }
             continue;
         }
-        if let Some(ref pk) = phys {
-            phys_cache::detach_va(pk, key, content_changed);
+        if let Some(pk) = phys {
+            detach.push((pk, key));
         }
         super::content_hash::cause(content_changed, start, end, s, e);
         dirty_keys.push(key);
@@ -407,6 +422,11 @@ pub(crate) fn memory_changed_kind(start: u64, end: u64, content_changed: bool) -
     } else {
         super::dirty::mark_at(dirty_keys, frame, super::dirty::now_ms())
     };
+    // After the marks: a maker records its image, then looks for a mark (`fill::detach_if_rewritten`),
+    // so either it sees the mark or this sees its entry.
+    for (pk, key) in detach {
+        phys_cache::detach_va(&pk, key, content_changed);
+    }
     if !writable_remapped.is_empty() {
         writable_remapped.sort_unstable();
         writable_remapped.dedup();
@@ -438,6 +458,10 @@ pub(crate) fn prefetch_dirty(key: usize) {
 /// Whether the image for `key` has to be made again: its memory changed
 /// ([`memory_changed`]). Taken: answering yes clears the mark.
 pub(crate) fn stale(key: usize) -> bool {
+    // A mark set during the upload is judged once the upload is over.
+    if super::dirty::is_dirty(key) && fill::running(key) {
+        return false;
+    }
     super::dirty::take_at(key, super::dirty::now_ms()) && !same_content(key)
 }
 

@@ -10,8 +10,8 @@
 //! the abandoned sweep) first hashes the span again ([`unchanged`]): equal = the mark is dropped and
 //! the image stays (`dirty.same_content`, `dirty.abandoned_same`).
 //!
-//! The hash is taken after the upload, so it has the same window as the mark itself (a write
-//! between the upload's read and the record is missed by both). Spans over [`MAX_SPAN`] and
+//! The hash is taken and recorded before the upload reads the span (`made_fill.rs`), so a write during
+//! the upload keeps its mark. Spans over [`MAX_SPAN`] and
 //! memory that is not readable are not hashed (the mark then costs a remake as before).
 //! `VICTORY_CONTENT_GATE=0` = old (no hash, no gate).
 //!
@@ -280,7 +280,7 @@ fn hash_bytes(start: u64, end: u64) -> Option<u64> {
     Some(hash_slice(bytes))
 }
 
-/// The hash of the span an image was just made from (`None`: gate off, too big, not readable).
+/// The hash of the span an image is about to be made from (`None`: gate off, too big, not readable).
 pub(super) fn of(start: u64, end: u64) -> Option<u64> {
     if !enabled() {
         return None;

@@ -24,7 +24,7 @@ use victory_vulkan::device::Device;
 use victory_vulkan::image::ImageView;
 use victory_vulkan::view_shape::ViewShape;
 
-use super::made::uploaded_with_phys;
+use super::made::{detach_if_rewritten, filled_with_phys, filling, reused_with_phys};
 use super::phys_cache::{self, PhysDescKey, PhysKey};
 use super::plane::{Plane, plane_views};
 use super::{DESCRIPTIONS, TARGETS, Target};
@@ -379,7 +379,7 @@ pub(crate) fn sampled_placed_view(
                 "srv_placed",
             );
             phys_cache::note_hit(true, &tracked, pk);
-            uploaded_with_phys(key, addr, span, desc, Some(pk.clone()), true);
+            reused_with_phys(key, addr, span, desc, Some(pk.clone()), true, || phys_cache::names(pk, &tracked));
             return Some((raw, true));
         }
     }
@@ -399,6 +399,8 @@ pub(crate) fn sampled_placed_view(
             (t, d, None)
         }
     };
+    // Before anything reads the memory; dropped on the ways out until `done`.
+    let fill = filling(key, addr, span, desc, phys_key.as_ref(), true);
     let batching = super::gpu_detile::in_batch();
     let image_raw = tracked.image.raw();
     if batching {
@@ -457,6 +459,7 @@ pub(crate) fn sampled_placed_view(
         }
         let _ = victory_vulkan::upload::transition_to_general(device, &tracked.image);
     }
+    fill.done();
     let _post = PLACED_POST.time();
     if let Some(owner) = crate::hazard::written_alias(addr, desc)
         && owner != key
@@ -522,6 +525,7 @@ pub(crate) fn sampled_placed_view(
     );
     if let Some(ref pk) = phys_key {
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
+        detach_if_rewritten(key, pk, &tracked);
     }
     crate::counters::memory::texture_made(addr, span);
     super::tex_modes::made(desc);
@@ -533,7 +537,7 @@ pub(crate) fn sampled_placed_view(
         mips: img_desc.mips as u16,
         layers: img_desc.layers as u16,
     });
-    uploaded_with_phys(key, addr, span, desc, phys_key, true);
+    filled_with_phys(key, addr, span, desc, phys_key, true);
     Some((raw, sro))
 }
 

@@ -105,7 +105,7 @@ static SKIP_TINY: AtomicU64 = AtomicU64::new(0);
 
 static THRASH_GUARD: Mutex<Option<ThrashGuard>> = Mutex::new(None);
 
-/// Lock-free fast-path hook called by `made::uploaded_with_phys` when a
+/// Lock-free fast-path hook called by `made::note_shown` when a
 /// read-only placed texture is created/rebuilt.
 #[inline]
 pub(super) fn note_reopened(key: usize, frame: u64) {

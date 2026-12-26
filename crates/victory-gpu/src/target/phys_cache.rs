@@ -262,9 +262,13 @@ impl<T> PhysCache<T> {
         }
     }
 
+    fn names(&self, key: &PhysKey, item: &Arc<T>) -> bool {
+        self.entries.get(key).is_some_and(|e| std::ptr::eq(e.item.as_ptr(), Arc::as_ptr(item)))
+    }
+
     /// Removes `key`'s entry if it still names `item`, not an image another address made since.
     fn drop_image(&mut self, key: &PhysKey, item: &Arc<T>) {
-        if self.entries.get(key).is_some_and(|e| std::ptr::eq(e.item.as_ptr(), Arc::as_ptr(item))) {
+        if self.names(key, item) {
             let _ = self.remove_entry(key);
         }
     }
@@ -533,6 +537,11 @@ pub(crate) fn detach_va(key: &PhysKey, va_key: usize, content_changed: bool) {
     }
 }
 
+/// Whether `key` still finds `tracked`.
+pub(super) fn names(key: &PhysKey, tracked: &Arc<TrackedImage>) -> bool {
+    HAS_ENTRIES.load(Relaxed) && PHYS_IMAGES.read().as_ref().is_some_and(|c| c.names(key, tracked))
+}
+
 /// `tracked` shows old bytes: `key` no longer finds it.
 pub(super) fn drop_image(key: &PhysKey, tracked: &Arc<TrackedImage>) {
     if !HAS_ENTRIES.load(Relaxed) {
@@ -635,6 +644,7 @@ mod tests {
         assert!(cache.probe(&k, 0, None).unwrap().is_none());
         cache.record(k.clone(), &new, 0, 0, 2, true, 65536);
         cache.drop_image(&k, &old);
+        assert!(cache.names(&k, &new) && !cache.names(&k, &old));
         assert_eq!(*cache.probe(&k, 0, None).unwrap().unwrap().0, 2);
     }
 

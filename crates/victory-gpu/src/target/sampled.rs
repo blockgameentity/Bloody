@@ -8,8 +8,8 @@ use victory_vulkan::device::Device;
 use victory_vulkan::view_shape::ViewShape;
 
 use super::{
-    Plane, TARGETS, UPLOADED, detile, gpu_detile, image_or_reuse, linear_mip0, phys_cache,
-    placed::{cached_view_from, view_from}, prep, span, uploaded_with_phys,
+    Plane, TARGETS, UPLOADED, detile, gpu_detile, image_or_reuse, linear_mip0, made, phys_cache,
+    placed::{cached_view_from, view_from}, prep, span,
 };
 use crate::object::This;
 
@@ -141,14 +141,11 @@ pub(super) fn make(
     if reused {
         if !desc.gpu_writable() {
             let span_bytes = span(&desc, needed);
-            uploaded_with_phys(
-                key,
-                ptr as u64,
-                span_bytes,
-                &desc,
-                phys_info.map(|(_, _, pk)| pk),
-                false,
-            );
+            let phys = phys_info.map(|(_, _, pk)| pk);
+            // No key: the image was this resource's already, not one the cache handed out.
+            made::reused_with_phys(key, ptr as u64, span_bytes, &desc, phys.clone(), false, || {
+                phys.as_ref().is_none_or(|pk| phys_cache::names(pk, &tracked))
+            });
         }
         return Some((raw, sro));
     }
@@ -159,6 +156,8 @@ pub(super) fn make(
     // a zeroed image, so its view still exists for the draws that sample it.
     let span_bytes = span(&desc, needed);
     let mut source = super::texture_source::Source::new(ptr as u64, span_bytes);
+    // Before anything reads the memory; dropped on the ways out until `done`.
+    let fill = made::filling(key, ptr as u64, span_bytes, &desc, phys_info.as_ref().map(|(_, _, pk)| pk), false);
     let gpu_detiled = source.can_try_gpu(needed)
         && gpu_detile::try_detile_gpu(device, &img, ptr as u64, &desc, 0, 0);
     if !gpu_detiled {
@@ -207,10 +206,11 @@ pub(super) fn make(
     } else if desc.gpu_writable() {
         let _ = victory_vulkan::upload::transition_to_general(device, &img);
     }
+    fill.done();
     crate::counters::memory::texture_made(ptr as u64, span_bytes);
     super::tex_modes::made(&desc);
     if !desc.gpu_writable() {
-        uploaded_with_phys(
+        made::filled_with_phys(
             key,
             ptr as u64,
             span_bytes,
@@ -219,7 +219,8 @@ pub(super) fn make(
             false,
         );
         if let Some((_, cached_span, pk)) = phys_info {
-            phys_cache::record(pk, &tracked, 0, 0, key, true, cached_span);
+            phys_cache::record(pk.clone(), &tracked, 0, 0, key, true, cached_span);
+            made::detach_if_rewritten(key, &pk, &tracked);
         }
     }
     Some((raw, !img.is_general()))

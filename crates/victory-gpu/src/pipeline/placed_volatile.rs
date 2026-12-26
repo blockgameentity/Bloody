@@ -30,6 +30,7 @@
 //!   hash it was filled with (`target::shared_bytes`), not taken to show the memory of now. One of
 //!   old bytes is given up and the image made in the same bind (`textures::view_of_memory_now`).
 //!
+//! The same switch orders the hash and the record behind `target::stale` (`target/made_fill.rs`).
 //! The upload is hashed once either way, before it instead of after. `placed_volatile.*` counts.
 //!
 //! A rewrite that puts the old bytes back before the next check cannot be seen by a hash.
@@ -211,7 +212,7 @@ impl Book {
 #[cfg(test)]
 thread_local! {
     /// Tests: `Some(on)` overrides the switch on this thread.
-    pub(super) static TEST_ORDERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_ORDERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Tests: runs once in [`compare`], between its hash and its verdict.
     pub(super) static TEST_HASHED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -220,8 +221,8 @@ fn ordered_from(var: Option<&str>) -> bool {
     var != Some("0")
 }
 
-/// `VICTORY_PLACED_VOLATILE_ORDERED` (module docs).
-fn ordered() -> bool {
+/// `VICTORY_PLACED_VOLATILE_ORDERED` (module docs; `target::made::fill` follows it too).
+pub(crate) fn ordered() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_ORDERED.with(std::cell::Cell::get) {
         return on;
