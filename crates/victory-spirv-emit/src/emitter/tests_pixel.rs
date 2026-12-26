@@ -61,9 +61,24 @@ fn run_pixel(
         .collect()
 }
 
-/// `SPI_PS_INPUT_ADDR` bits 8..=11 seed `gl_FragCoord.xyzw` into `v0..=v3`.
+/// `SPI_PS_INPUT_ADDR` bits 8..=11 seed the position into `v0..=v3`; w is the clip w (8.0) of a `gl_FragCoord.w` of 0.125.
+#[test]
+fn pixel_shader_position_w_is_clip_w() {
+    unsafe { std::env::set_var("VICTORY_POS_W", "1") };
+    let [x, y, z, _] = POSITION;
+    assert_eq!(position_registers(), [x, y, z, 8.0].map(f32::to_bits));
+}
+
+/// Without the switch the four are `gl_FragCoord` as it is.
 #[test]
 fn pixel_shader_loads_frag_coord_xyzw() {
+    unsafe { std::env::set_var("VICTORY_POS_W", "0") };
+    assert_eq!(position_registers(), POSITION.map(f32::to_bits));
+}
+
+const POSITION: [f32; 4] = [123.5, 456.5, 0.25, 0.125];
+
+fn position_registers() -> Vec<u32> {
     let mut words = Vec::new();
     words.extend(vop1(0x001, 4, V0)); // v_mov_b32 v4, v0 (x)
     words.extend(vop1(0x001, 5, V1)); // v_mov_b32 v5, v1 (y)
@@ -71,15 +86,7 @@ fn pixel_shader_loads_frag_coord_xyzw() {
     words.extend(vop1(0x001, 7, V3)); // v_mov_b32 v7, v3 (w)
     words.push(S_ENDPGM);
     let input_addr = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11);
-    let fc = [123.5f32, 456.5, 0.25, 0.125];
-    let got = run_pixel(
-        &words,
-        input_addr,
-        fc,
-        true,
-        &[Reg::V(4), Reg::V(5), Reg::V(6), Reg::V(7)],
-    );
-    assert_eq!(got, fc.map(f32::to_bits));
+    run_pixel(&words, input_addr, POSITION, true, &[Reg::V(4), Reg::V(5), Reg::V(6), Reg::V(7)])
 }
 
 /// `SPI_PS_INPUT_ADDR` bit 12 (`FrontFace`) seeds `1` for front-facing and `0`

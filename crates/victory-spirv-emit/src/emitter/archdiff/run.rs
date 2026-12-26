@@ -26,8 +26,8 @@ pub enum Verdict {
 /// Position exports with a non-zero channel that were looked for in the translated outputs.
 pub static EXPORTS_CHECKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// The pixel a pixel shader runs at (`gl_FragCoord`, and the position VGPRs on the native side).
-pub(super) const PIXEL: [f32; 4] = [100.5, 200.5, 0.5, 1.0];
+/// The pixel a pixel shader runs at: `gl_FragCoord`, w = 1 / 16. The console's position VGPRs hold clip w itself (16).
+pub(super) const PIXEL: [f32; 4] = [100.5, 200.5, 0.5, 0.0625];
 
 /// What every image load and sample answers on both sides: `ARCHDIFF_TEXEL=r,g,b,a` (default zero).
 pub(super) fn texel() -> [f32; 4] {
@@ -235,7 +235,7 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
             // Mesh: v5 = WorkgroupId.x * threads; s3 = threads | wave index << 24.
             Input::MeshGroup if mesh => group[0].wrapping_mul(t[0]),
             Input::MergedWaveInfo if mesh => t[0].clamp(1, 255) | ((lane as u32 >> 6) & 0xf) << 24,
-            Input::Position(c) => PIXEL[*c as usize % 4].to_bits(),
+            Input::Position(c) => [PIXEL[0], PIXEL[1], PIXEL[2], 1.0 / PIXEL[3]][*c as usize % 4].to_bits(),
             Input::Barycentric { index, .. } => [0.25f32, 0.5, 1.0][*index as usize % 3].to_bits(),
             Input::FrontFace => 1,
             Input::Ancillary => 0,

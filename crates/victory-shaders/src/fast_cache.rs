@@ -104,6 +104,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_SAMPLER_HEAP",
     // `1`: an alpha-killed pixel runs on while its quad has a live one; `all`: to the export (`emitter/quad_kill.rs`).
     "VICTORY_QUAD_KILL",
+    // `1`: a pixel program's position w is clip w, not its reciprocal (`emitter/pixel_inputs.rs`).
+    "VICTORY_POS_W",
     // `0`: `image_gather4*` is the old sample (`gather`); a guarded compare / carry-out keeps stale mask bits (`guard`).
     // `0`: `v_med3_f32` with a NaN operand is the plain median, not `v_min3_f32` (`trans.rs`).
     // `0`: `v_interp_p2_f16` writes a full f32 instead of a half in op_sel[3]'s half (`interp.rs`).

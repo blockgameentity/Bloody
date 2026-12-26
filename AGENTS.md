@@ -216,6 +216,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_TAA_WIDTH` (2026-12-26, on only with a `VICTORY_OUTPUT` that is not 16:9; `=0` = the title's 2560) and `VICTORY_PYRAMID_4X3`
       (the same rule; the 4x3 depth pyramid reads all 12 texels, so nothing seen through a gap is culled): CPU-proved only. `VICTORY_OUTPUT` is in the key as the width written, so an
       ultrawide run warms a folder of its own and a normal run's does not move. `docs/ultrawide.md`.
+    - `VICTORY_POS_W=1` (2026-12-26, **off**, CPU-proved only, needs a warm): the position w of a pixel program (`POS_W_FLOAT`) is clip w, the linear
+      view distance, as on the console; we passed `gl_FragCoord.w`, its reciprocal. 4,553 of 12,101 pixel programs read it (G-buffer view rays,
+      distance fades, glass depth for the depth of field). `POS_W_CENSUS=list ARCHDIFF_STAGE=ps ... pos_w_census` lists them. `emitter/pixel_inputs.rs`.
     - `VICTORY_QUAD_SWIZZLE=1` (2026-12-26, **off**, CPU-proved only, needs a warm): the title's hand-made `ddx`/`ddy` (`ds_swizzle_b32` quad broadcasts) in
       pixel programs are one quad operation where the quad is together, and share one ballot a block elsewhere. Terrain -12 %, foliage -7 %, ped -1 %
       SPIR-V instructions; more with `VICTORY_QUAD_KILL=1`. `emitter/quad_swizzle.rs`.

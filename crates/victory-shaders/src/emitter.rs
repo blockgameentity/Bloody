@@ -251,6 +251,8 @@ const KEYED: &[&str] = &[
     "VICTORY_WAVE_BRANCHES",
     // `1`: an alpha-killed pixel runs on while its quad has a live one; `all`: to the export (`emitter/quad_kill.rs`).
     "VICTORY_QUAD_KILL",
+    // `1`: a pixel program's position w is clip w, not its reciprocal (`emitter/pixel_inputs.rs`).
+    "VICTORY_POS_W",
     // `1`: the exact plan keeps the mask skips of regions with no exchange (`emitter/exact_regions.rs`).
     "VICTORY_EXACT_REGIONS",
     // `0`: every exact exchange keeps its trailing barrier (`emitter/lane_exact.rs`, two banks).

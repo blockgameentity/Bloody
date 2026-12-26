@@ -167,6 +167,7 @@ mod tests_writelane;
 mod auto_views;
 mod tests_auto_views;
 mod tests_switch_census;
+mod tests_pos_w;
 mod tests_console_census;
 mod tests_sampler_heap;
 mod tests_untagged_probe;

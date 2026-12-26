@@ -14,6 +14,12 @@ use victory_spirv::module::Id;
 
 use super::Emitter;
 
+/// `VICTORY_POS_W=1` (keyed; off = old): `POS_W_FLOAT` is clip-space w, as on the console. `gl_FragCoord.w` is its reciprocal, so
+/// a program that takes it as the view distance (the glass prepass, whose depth the depth of field reads) got 1/w.
+fn clip_w() -> bool {
+    std::env::var("VICTORY_POS_W").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+}
+
 impl<'a> Emitter<'a> {
     /// Stores each hardware pixel input the program reads from its built-in.
     pub(crate) fn load_fragment_inputs(&mut self, b: &mut Builder) {
@@ -38,7 +44,11 @@ impl<'a> Emitter<'a> {
                     let Some(fc) = load_frag_coord(self, b, &mut frag_coord) else {
                         continue;
                     };
-                    let comp = b.composite_extract(self.types.f32_, fc, u32::from(c.min(3)));
+                    let mut comp = b.composite_extract(self.types.f32_, fc, u32::from(c.min(3)));
+                    if c >= 3 && clip_w() {
+                        let one = b.constant_f32(1.0);
+                        comp = b.fdiv(self.types.f32_, one, comp);
+                    }
                     let bits = b.bitcast(self.types.i32_, comp);
                     self.store_i32(b, reg, bits);
                 }
