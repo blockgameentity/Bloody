@@ -107,7 +107,7 @@ fn finish(
     super::late_gvn::apply(&mut spirv);
     super::movrel_range::apply(&mut spirv);
     super::known_range::apply(&mut spirv);
-    super::bounds_unswitch::apply(&mut spirv);
+    super::bounds_unswitch::apply(stage, &mut spirv);
     super::cfg_simplify::apply(&mut spirv);
     super::zero_redirect::apply(&mut spirv);
     super::resolve_batch::apply(stage, program, roles, interlock, &mut spirv);

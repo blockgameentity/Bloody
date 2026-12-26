@@ -320,7 +320,7 @@ fn outer_copies_a_loop_with_the_loops_in_it() {
     // SAFETY: as in `on`.
     unsafe { std::env::set_var("VICTORY_BOUNDS_UNSWITCH", "outer") };
     let mut new = old.clone();
-    apply(&mut new);
+    apply(crate::module::Stage::Compute, &mut new);
     assert_eq!(validate(&new), None);
     assert_eq!(count(&new, Op::LoopMerge), 4, "two loops twice, none a third time");
     for size in [0, 147, 148, 163, 164, 171, 172, u32::MAX] {
@@ -369,7 +369,7 @@ fn the_same_words_and_loads_for_every_size() {
     let old = module(3, false, &[]);
     assert_eq!(validate(&old), None);
     let mut new = old.clone();
-    apply(&mut new);
+    apply(crate::module::Stage::Compute, &mut new);
     assert_eq!(validate(&new), None);
     assert_eq!(count(&new, Op::LoopMerge), 2);
     for size in [0, 147, 148, 149, 163, 164, 165, 171, 172, 173, u32::MAX] {
@@ -405,13 +405,27 @@ fn one_compare_a_size_stands_before_the_loop() {
 }
 
 #[test]
-fn off_unless_asked_for() {
-    // SAFETY: as in `on`.
-    unsafe { std::env::remove_var("VICTORY_BOUNDS_UNSWITCH") };
+fn unset_is_outer_for_compute_and_off_for_the_rest() {
+    use crate::module::Stage;
     let old = module(3, false, &[]);
-    let mut new = old.clone();
-    apply(&mut new);
-    assert_eq!(new, old);
+    let with = |value: Option<&str>, stage| {
+        // SAFETY: as in `on`.
+        unsafe {
+            match value {
+                Some(v) => std::env::set_var("VICTORY_BOUNDS_UNSWITCH", v),
+                None => std::env::remove_var("VICTORY_BOUNDS_UNSWITCH"),
+            }
+        }
+        let mut new = old.clone();
+        apply(stage, &mut new);
+        new
+    };
+    assert_ne!(with(None, Stage::Compute), old);
+    assert_eq!(with(None, Stage::Compute), with(Some("outer"), Stage::Compute));
+    for stage in [Stage::Pixel, Stage::Mesh, Stage::Vertex] {
+        assert_eq!(with(None, stage), old);
+    }
+    assert_eq!(with(Some("0"), Stage::Compute), old);
 }
 
 #[test]

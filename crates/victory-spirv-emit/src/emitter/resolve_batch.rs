@@ -1,4 +1,4 @@
-//! `VICTORY_RESOLVE_BATCH` (keyed; default `=all`, every stage; `=0` off, `=1` mesh programs only, `=all:<n>` n dwords a group): the view
+//! `VICTORY_RESOLVE_BATCH` (keyed; unset: every stage but pixel; `=all` every stage, `=0` off, `=1` mesh programs only, `=all:<n>` n dwords a group): the view
 //! records a program needs are fetched together.
 //!
 //! `resolve_table_bounds_root(slot, offset)` reads a view's record from the title's table and then the guard's word for the
@@ -13,7 +13,7 @@
 //!
 //! The checks are the helpers' own, each made before the address it admits is used; a load they refuse reads the zeros. A
 //! moved call can run where none ran before: it reads a table its own check admits. Under `=1` a module that writes title memory
-//! or images, or holds atomics, is left alone; under `=all` a call passes a write only where [`super::resolve_batch_order`] says so.
+//! or images, or holds atomics, is left alone; unset and under `=all` a call passes a write only where [`super::resolve_batch_order`] says so.
 
 use std::collections::{HashMap, HashSet};
 
@@ -47,26 +47,36 @@ const ATOMICS: std::ops::RangeInclusive<u32> = 227..=242;
 /// 147 rounds; 87, 82 and 75 with 40, 72 and 1000 dwords; b89c24c5: 73 dwords live at once; 81, 95 and 125).
 const DEFAULT_DWORDS: usize = 40;
 
-/// Whether every stage is taken (unset: yes), and the dwords a group may hold: `=1` the default, a larger number itself; `None` when off.
+/// The stages taken.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stages {
+    Mesh,
+    /// The default: pixel programs lost 0.03 ms a frame [0.01, 0.05] by it (w363).
+    NoPixel,
+    Every,
+}
+
+/// The stages, and the dwords a group may hold: `=1` the default, a larger number itself; `None` when off.
 /// On since w354 (2026-12-26): half the binds of 283 compute programs with it took 0.21 ms a frame less in all [-0.27, -0.16].
-fn setting() -> Option<(bool, usize)> {
-    let Ok(v) = std::env::var("VICTORY_RESOLVE_BATCH") else { return Some((true, DEFAULT_DWORDS)) };
-    let (every, dwords) = match v.trim().strip_prefix("all") {
-        Some("") => (true, 1),
-        Some(n) => (true, n.strip_prefix(':')?.parse().ok()?),
-        None => (false, v.trim().parse().ok()?),
+fn setting() -> Option<(Stages, usize)> {
+    let Ok(v) = std::env::var("VICTORY_RESOLVE_BATCH") else { return Some((Stages::NoPixel, DEFAULT_DWORDS)) };
+    let (stages, dwords) = match v.trim().strip_prefix("all") {
+        Some("") => (Stages::Every, 1),
+        Some(n) => (Stages::Every, n.strip_prefix(':')?.parse().ok()?),
+        None => (Stages::Mesh, v.trim().parse().ok()?),
     };
     match dwords {
         0 => None,
-        1 => Some((every, DEFAULT_DWORDS)),
-        n => Some((every, n)),
+        1 => Some((stages, DEFAULT_DWORDS)),
+        n => Some((stages, n)),
     }
 }
 
 /// Before `read_load_cse`. `interlock`: the module is a primitive-ordered one, whose order is not in it yet.
 pub(crate) fn apply(stage: Stage, program: &Program, roles: &Roles, interlock: bool, spirv: &mut Vec<u8>) {
-    let Some((every, dwords)) = setting().filter(|_| super::zero_redirect::enabled()) else { return };
+    let Some((stages, dwords)) = setting().filter(|_| super::zero_redirect::enabled()) else { return };
     let fresh = super::read_load_cse::wants_fresh(program);
+    let every = stages == Stages::Every || (stages == Stages::NoPixel && stage != Stage::Pixel);
     let out = if every && !interlock {
         let order = Order { native: Native::of(program), records: roles.speculable.iter().copied().collect(), fresh };
         batch(spirv, dwords, Some(&order))

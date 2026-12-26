@@ -443,7 +443,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **A counter many workgroups add to must be in video memory (2026-12-25, gate G27, `VICTORY_SHARED_COUNTERS`, default on, runtime): 28 ns an add in system memory, one after the other.**
   91 kernels of a frame did that. New prices, the first valid paired A/B inside one load (`--ab-variants`, with `VICTORY_WARM_RUNS`) and its verdicts (legacy multiply, cheap bounds: not worth more work):
   `docs/status/shared-counters-2026-12-25.md`.
-- **`VICTORY_RESOLVE_BATCH` (keyed; default `=all` since 2026-12-26: 283 compute kernels -0.21 ms a frame in sum, w354, two mesh depth pipelines -1 to -5 %, w359; pixel programs not measured; `=0` off, `=1` = mesh programs only, `=<n>` = dwords a group, default 40):** the view records a mesh program needs
+- **`VICTORY_RESOLVE_BATCH` (keyed; default since 2026-12-26: every stage but pixel; 283 compute kernels -0.21 ms a frame in sum, w354, two mesh depth pipelines -1 to -5 %, w359; pixel programs +0.03 ms a frame, w363, so left out; `=all` = every stage, `=0` off, `=1` = mesh programs only, `=<n>` = dwords a group, default 40):** the view records a mesh program needs
   are fetched side by side, as on the console, not one after another behind branches. Skinned depth draws are that chain: 15520833 147 -> 87 serial load rounds on its longest path, 8b5761c2 40 -> 19.
   `=all` (or `all:<n>`) does the same for compute and pixel programs: 40 small compute kernels 1,208 -> 723 serial rounds in all, 20 pixel programs 2,679 -> 1,725 (static count). What may pass a write
   is decided in `resolve_batch_order.rs`: root slots and guard words always, a view record only where the console never loads that table offset after a write, barrier or cache invalidation of its own, data never.
@@ -453,7 +453,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Indexed register moves (2026-12-26, `VICTORY_MOVREL_NARROW=1`, off, keyed; never run on a device).** `v_movrels/v_movreld` chose among every register up to the program's last, in a loop over the lanes' indices.
   With the switch each lane uses its own index at once (`movrel_own.rs`) and only registers the index can name stay (`movrel_range.rs`). `61cbb9df` CS_PrescalarizeLightLoop: 12 of 33 registers, 142 -> 100 selects, both lane loops gone; needs a warm.
   Of 23 archive programs with such a move 11 change (7 compute, 4 `MS_VS_OctaSLOD*` mesh; 0 of 3 pixel).
-- **`VICTORY_BOUNDS_UNSWITCH=outer` (2026-12-26, off, keyed; CPU-proved only, never run on a device; needs a warm):** a loop that tests the sizes of views it does not change is
+- **`VICTORY_BOUNDS_UNSWITCH` (keyed; default since 2026-12-26: `outer` in compute programs; `=0` off; w363: five fog and sky kernels 1.43 -> 1.36 ms a frame in sum):** a loop that tests the sizes of views it does not change is
   emitted twice, loops inside it included, and one test before it picks the copy without those tests (`=1`: innermost loops only, measured before as no gain). In the march loop of `30c0886e` 181 -> 1
   address selects a trip; the console makes no such test in code. 22 of 1,327 compute programs under 12,000 bytes change, and `30c0886e`, `390928c0`, `627e7923`, `e93df671`. SPIR-V of a changed program grows by
   up to 85 %. Judge it by `--ab-variants`: the longest path of `scripts/sass` runs through the slow copy.

@@ -1,4 +1,4 @@
-//! `VICTORY_BOUNDS_UNSWITCH` (`=1` or `=outer`, default off; keyed): an innermost loop that tests the sizes of views it does not change is
+//! `VICTORY_BOUNDS_UNSWITCH` (`=1` or `=outer`; unset: `outer` for compute programs, `=0` off; keyed): an innermost loop that tests the sizes of views it does not change is
 //! emitted twice, and one test before it picks the copy without those tests.
 //!
 //! A guarded load asks `end <= size` with a constant `end`. For a view bound outside the loop the answer never changes,
@@ -38,6 +38,8 @@ use super::guard_spv::{
     OP_ULT, build_cfg, def_id, encode, find_functions, lca, ops_of, rewrite_values, scan_meta, to_bytes, to_words,
 };
 
+use crate::module::Stage;
+
 const OP_UGT: u32 = Op::UGreaterThan as u32;
 const OP_PHI: u32 = Op::Phi as u32;
 const OP_NOT: u32 = Op::LogicalNot as u32;
@@ -69,8 +71,12 @@ pub(super) enum Mode {
     Outer,
 }
 
-fn mode() -> Option<Mode> {
-    match std::env::var("VICTORY_BOUNDS_UNSWITCH").ok()?.trim() {
+/// Unset: compute programs only, the ones priced (w363: five fog and sky kernels, 1.43 -> 1.36 ms a frame in sum).
+fn mode(stage: Stage) -> Option<Mode> {
+    let Ok(v) = std::env::var("VICTORY_BOUNDS_UNSWITCH") else {
+        return (stage == Stage::Compute).then_some(Mode::Outer);
+    };
+    match v.trim() {
         "1" => Some(Mode::Inner),
         "outer" => Some(Mode::Outer),
         _ => None,
@@ -78,8 +84,8 @@ fn mode() -> Option<Mode> {
 }
 
 /// Copies the loops, then folds what the constant conditions of the fast copies decide.
-pub(crate) fn apply(spirv: &mut Vec<u8>) {
-    let Some(mode) = mode() else { return };
+pub(crate) fn apply(stage: Stage, spirv: &mut Vec<u8>) {
+    let Some(mode) = mode(stage) else { return };
     let (out, loops) = run(spirv, mode);
     if loops == 0 {
         return;
