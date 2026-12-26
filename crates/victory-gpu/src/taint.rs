@@ -50,6 +50,7 @@ pub(crate) mod dead;
 mod notes;
 mod quick;
 mod walk;
+pub(crate) use walk::VIEW_TAG;
 mod walk_memo;
 mod extra_memo;
 #[cfg(test)]
@@ -471,6 +472,12 @@ fn extra_compute_uavs_each(list: usize) -> Vec<(u64, u64)> {
         }
     }
     out
+}
+
+/// The table walk of a dispatch hook on `list`, and nothing else of the hook.
+#[cfg(test)]
+pub(crate) fn test_walk(list: usize) {
+    walk::Cache::new(list).both();
 }
 
 /// A dispatch of `list` was recorded. Dropped (pipeline not ready): what it

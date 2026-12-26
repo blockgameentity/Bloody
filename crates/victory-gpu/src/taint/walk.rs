@@ -11,7 +11,7 @@ use super::{RAW_SPAN, Roots, buffer_of};
 use crate::descriptor::batch::{CHUNK, Slim, enabled};
 use crate::descriptor::batch_memo::resolve_records_each;
 
-pub(super) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// What `buffer_of` says of the resources a slim view names (kept by the view memo).
 pub(super) fn bufs_of(s: &Slim) -> crate::descriptor::batch_memo::Bufs {
@@ -597,6 +597,7 @@ impl Cache {
         if !self.params_loaded {
             crate::list::roots::parameters_into(self.list as crate::object::This, true, &mut self.params);
             self.params_loaded = true;
+            crate::reuse_census::walk(self.list, &self.params);
         }
     }
 

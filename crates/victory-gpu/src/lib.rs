@@ -96,6 +96,7 @@ mod args_log;
 mod taint;
 mod compute_phase;
 mod compute_hooks;
+mod reuse_census;
 /// In-run paired A/B (`victory-soak --ab-variants` / `--ab-switches`).
 mod ab;
 mod placement;

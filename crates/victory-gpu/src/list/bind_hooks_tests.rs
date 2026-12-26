@@ -265,3 +265,43 @@ fn each_recording_hook_and_each_part_writes_its_own_family() {
     // SAFETY: made by `Box::into_raw` above and used by this thread only.
     drop(unsafe { Box::from_raw(list) });
 }
+
+/// The census through the hooks themselves: `Cache` asks once a dispatch, the list's binds and reset reach it.
+#[test]
+fn the_hooks_reach_the_reuse_census() {
+    use crate::reuse_census::tests as census;
+    let _serial = crate::test_serial::lock();
+    let _ = victory_shaders::names::install(None, std::path::Path::new("/nonexistent/shaders.rpf"));
+    let _ready = crate::pipeline::vulkan::TestReady::new();
+    let compute = crate::pipeline::tests_compute_pipeline(&[0xc7; 64]);
+    let graphics = crate::pipeline::tests_graphics_pipeline(&["vertex", "pixel"], 0xc8);
+    let list = Box::into_raw(crate::list::boxed(0, std::ptr::null(), false));
+    let this: This = list.cast_const().cast();
+    let (_mem, base) = census::table(20, &[crate::resource::test_buffer(0x1000) as usize]);
+    crate::list::roots::set_for(this, true, 0, base, true);
+    census::force(1);
+    census::arm_both();
+    let walks = census::gained(|| (0..2).for_each(|_| crate::taint::test_walk(this as usize)));
+    let binds = |between: &dyn Fn()| {
+        census::arm_both();
+        census::gained(|| {
+            crate::list::set_pipeline(this, compute);
+            between();
+            crate::list::set_pipeline(this, compute);
+        })
+    };
+    let again = binds(&|| {});
+    let graphics_between = binds(&|| crate::list::set_pipeline(this, graphics));
+    let reset_between = binds(&|| {
+        let _ = crate::list::reset(this, this, std::ptr::null());
+    });
+    census::force(0);
+    crate::list::roots::clear_list(this);
+    crate::pipeline::draw_state::reset(this);
+    // SAFETY: made by `Box::into_raw` above and used by this thread only.
+    drop(unsafe { Box::from_raw(list) });
+    assert_eq!(walks, [1, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(again, [0, 0, 0, 0, 1, 1, 0]);
+    assert_eq!(graphics_between, [0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(reset_between, [0, 0, 0, 0, 1, 0, 0]);
+}

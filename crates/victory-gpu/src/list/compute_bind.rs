@@ -42,6 +42,7 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
         victory_vulkan::repeat_probe::allow(*pipeline);
     }
     let list = this as usize;
+    crate::reuse_census::compute_bind(list, std::ptr::from_ref(f) as usize, bound);
     crate::target::note_compute_bound(&f.hash);
     crate::taint::set_pipeline_facts(list, &f.hash, || f.accumulates(), bound);
     crate::bvh_audit::note_compute_bind(list, &f.hash);

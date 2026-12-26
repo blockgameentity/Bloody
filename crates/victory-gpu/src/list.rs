@@ -408,6 +408,7 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
     crate::fence_serial::forget(this);
     crate::skin_order::forget(this);
     crate::ab::list_reset(this as usize);
+    crate::reuse_census::reset(this as usize);
     crate::phys::vram_tiles_wait::forget_list(this as usize);
     if list_ref.has_diag_event.swap(false, std::sync::atomic::Ordering::AcqRel) {
         value_wait_diag::forget(this);
@@ -876,10 +877,14 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
     {
         match facts {
             crate::pipeline::bind_facts::Facts::Compute(c) => compute_bind::bind(this, pipeline, c),
-            crate::pipeline::bind_facts::Facts::Graphics(g) => graphics_bind(this, pipeline, g),
+            crate::pipeline::bind_facts::Facts::Graphics(g) => {
+                crate::reuse_census::other_bind(this as usize);
+                graphics_bind(this, pipeline, g);
+            }
         }
         return;
     }
+    crate::reuse_census::other_bind(this as usize);
     // Counted before it is dropped: with no host there is no `vk::Pipeline`
     // to bind, but whether the *title* asked is what a report has to be able
     // to tell apart from a title that never binds anything.

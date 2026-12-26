@@ -884,7 +884,7 @@ pub(crate) fn forget(resource: usize) {
 /// (a fold only makes it look again).
 static FREES: [std::sync::atomic::AtomicU32; 1 << 18] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 18];
 
-fn note_freed(i: u32) {
+pub(crate) fn note_freed(i: u32) {
     FREES[i as usize & ((1 << 18) - 1)].fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
