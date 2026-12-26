@@ -303,3 +303,48 @@ fn both_halves_go_on_with_one_word_and_the_sums_are_the_wave_s() {
         assert!(is > was, "{name}: {was} barriers -> {is}: every exchange stays, and the word's own");
     }
 }
+
+/// Multi-wave (128 threads = 2 console waves) version of [`count_behind_a_light_word`]: mirrors
+/// `CS_ShadowRenderTiled*Alpha*/*CB`, where a descriptor-table `s_load_dwordx4` feeds an `s_buffer_load_dword`
+/// flag guarding a cross-half `s_bcnt1_i32_b64` and `v_readlane_b32` with a store later in the shader.
+/// Without `walk_reads` in `agree_waves`, `Reloads` tainted the descriptor load and dropped the CB flag from
+/// `at`, losing the cross-half ballot exchange (half-wave ballots).
+#[test]
+fn multi_wave_agrees_on_descriptor_and_cb_load() {
+    struct Mem128(Mem);
+    impl Hooks for Mem128 {
+        fn storage(&mut self, _: u32, _: u32) -> Option<Vec<u64>> {
+            Some(vec![TABLE; 128])
+        }
+        fn load(&mut self, address: u64, bytes: u32) -> u64 {
+            self.0.load(address, bytes)
+        }
+        fn store(&mut self, address: u64, bytes: u32, value: u64) {
+            self.0.store(address, bytes, value);
+        }
+        fn lane(&self) -> u32 {
+            0
+        }
+    }
+    let mut p = count_behind_a_light_word();
+    let victory_shader::native::StageIo::Cs(ref mut cs) = p.io else { unreachable!() };
+    cs.threads = [128, 1, 1];
+
+    victory_shader::emit::set_host_max_wave(32);
+    let was = count(&with_ptr_check(false, || module(&p, false)), Op::ControlBarrier);
+    let spirv = with_ptr_check(false, || module(&p, true));
+    let is = count(&spirv, Op::ControlBarrier);
+    assert!(is >= was, "two-wave descriptor+CB chain: {was} barriers -> {is}");
+
+    let inv: Vec<_> = (0..128).map(|i| group::builtins(i, [128, 1, 1], [0; 3], 32)).collect();
+    let mut mem = Mem128(Mem::new(1));
+    let run = group::run_group(&spirv, &inv, 32, 32, &mut mem);
+    let apart: Vec<_> = missed(&run.notes).into_iter().cloned().collect();
+    assert!(apart.is_empty(), "two-wave missed barriers: {apart:?}");
+    for i in 0..128u64 {
+        // Wave 0 (lanes 0..63): 44 lanes past 19 + lane 40's v1 (41) = 85.
+        // Wave 1 (lanes 64..127): 64 lanes past 19 + lane 104's v1 (105) = 169.
+        let want = if i < 64 { 44 + 41 } else { 64 + 105 };
+        assert_eq!(mem.load(VIEW + 0x100 + 4 * i, 4) as u32, want, "lane {i}");
+    }
+}

@@ -76,7 +76,7 @@ impl<'a> Search<'a> {
 
     /// The branches that decide whether a block of `asks` runs, and the loads of `may` (at blocks of `sites`) their
     /// words come from. A block with such a load asks too: it gets an exchange.
-    fn behind(&self, asks: &[bool], sites: &[bool]) -> (Vec<bool>, Agreed) {
+    fn behind(&self, asks: &[bool], sites: &[bool], walk_reads: bool) -> (Vec<bool>, Agreed) {
         let mut asks: Vec<bool> = asks.iter().zip(sites).map(|(a, s)| *a && *s).collect();
         let mut work: Vec<usize> = (0..asks.len()).filter(|&b| asks[b]).collect();
         let (mut decides, mut at) = (vec![false; asks.len()], Agreed::new());
@@ -107,6 +107,9 @@ impl<'a> Search<'a> {
                                 at.entry((j, k)).or_insert_with(|| words_of(inst));
                                 if !std::mem::replace(&mut asks[j], true) {
                                     work.push(j);
+                                }
+                                if walk_reads {
+                                    values.extend(sources(&self.p.blocks[j].insts, k));
                                 }
                             } else {
                                 values.extend(sources(&self.p.blocks[j].insts, k));
@@ -163,7 +166,7 @@ pub(super) fn agree(
 ) -> Agreement {
     let mut uniform = sites(divergent);
     let search = Search::new(p, st, flow);
-    let (decides, mut at) = search.behind(&asking(p, st), &uniform);
+    let (decides, mut at) = search.behind(&asking(p, st), &uniform, false);
     let mut split = vec![false; p.blocks.len()];
     loop {
         let agreed = |b: usize, k: usize| uniform[b] && at.contains_key(&(b, k));
@@ -228,7 +231,7 @@ pub(super) fn agree_waves(
     sites: impl Fn(&[bool]) -> Vec<bool>,
 ) -> Agreement {
     let search = Search::new(p, st, flow);
-    let (_, mut at) = search.behind(&asking(p, st), &sites(divergent));
+    let (_, mut at) = search.behind(&asking(p, st), &sites(divergent), true);
     // Taken as agreed on first; each round drops what then turns out not to be met by all.
     let (group, uniform) = loop {
         let known = Exchanged { agreed: Some(&at), ..Exchanged::default() };
