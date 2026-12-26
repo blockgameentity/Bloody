@@ -11,87 +11,87 @@ use super::*;
 #[path = "tests_read_load_cse_fresh.rs"]
 mod fresh;
 
-const VOID: u32 = 1;
-const FN_TYPE: u32 = 2;
-const BOOL: u32 = 3;
-const U32: u32 = 4;
-const U64: u32 = 5;
+pub(in crate::emitter) const VOID: u32 = 1;
+pub(in crate::emitter) const FN_TYPE: u32 = 2;
+pub(in crate::emitter) const BOOL: u32 = 3;
+pub(in crate::emitter) const U32: u32 = 4;
+pub(in crate::emitter) const U64: u32 = 5;
 /// Pointers to a `u32` and to a `u64` of title memory.
-const PTR: u32 = 6;
-const PTR64: u32 = 7;
-const PRIVATE: u32 = 8;
-const MAIN: u32 = 9;
-const V3: u32 = 10;
-const INPUT: u32 = 11;
-const LOCAL: u32 = 12;
-const F32: u32 = 13;
-const GLSL: u32 = 14;
+pub(in crate::emitter) const PTR: u32 = 6;
+pub(in crate::emitter) const PTR64: u32 = 7;
+pub(in crate::emitter) const PRIVATE: u32 = 8;
+pub(in crate::emitter) const MAIN: u32 = 9;
+pub(in crate::emitter) const V3: u32 = 10;
+pub(in crate::emitter) const INPUT: u32 = 11;
+pub(in crate::emitter) const LOCAL: u32 = 12;
+pub(in crate::emitter) const F32: u32 = 13;
+pub(in crate::emitter) const GLSL: u32 = 14;
 /// `u32` constants.
-const ZERO: u32 = 15;
-const ONE: u32 = 16;
-const TWO: u32 = 17;
-const THREE: u32 = 18;
+pub(in crate::emitter) const ZERO: u32 = 15;
+pub(in crate::emitter) const ONE: u32 = 16;
+pub(in crate::emitter) const TWO: u32 = 17;
+pub(in crate::emitter) const THREE: u32 = 18;
 /// `AcquireRelease | WorkgroupMemory`.
-const SEMANTICS: u32 = 19;
+pub(in crate::emitter) const SEMANTICS: u32 = 19;
 /// `u64` constants: an address, four, and the page of zeros.
-const A: u32 = 20;
-const FOUR: u32 = 21;
-const PAGE: u32 = 22;
+pub(in crate::emitter) const A: u32 = 20;
+pub(in crate::emitter) const FOUR: u32 = 21;
+pub(in crate::emitter) const PAGE: u32 = 22;
 /// Four private results.
-const OUT: u32 = 23;
-const OUTS: u32 = 4;
-const ENTRY: u32 = 30;
+pub(in crate::emitter) const OUT: u32 = 23;
+pub(in crate::emitter) const OUTS: u32 = 4;
+pub(in crate::emitter) const ENTRY: u32 = 30;
 /// `x == 0` and `x < 3` of the invocation's place.
-const IS_ZERO: u32 = 33;
-const IS_LOW: u32 = 34;
+pub(in crate::emitter) const IS_ZERO: u32 = 33;
+pub(in crate::emitter) const IS_LOW: u32 = 34;
 /// The first id of a test's own.
-const FREE: u32 = 40;
-const BOUND: u32 = 40_000;
+pub(in crate::emitter) const FREE: u32 = 40;
+pub(in crate::emitter) const BOUND: u32 = 40_000;
 
-const AT: u64 = 0x1000;
-const ZEROS: u64 = 0x9000;
+pub(in crate::emitter) const AT: u64 = 0x1000;
+pub(in crate::emitter) const ZEROS: u64 = 0x9000;
 
-fn op(op: Op, o: &[u32]) -> Vec<u32> {
+pub(in crate::emitter) fn op(op: Op, o: &[u32]) -> Vec<u32> {
     encode(op as u32, o)
 }
-fn ptr(id: u32, address: u32) -> Vec<u32> {
+pub(in crate::emitter) fn ptr(id: u32, address: u32) -> Vec<u32> {
     op(Op::ConvertUToPtr, &[PTR, id, address])
 }
-fn load(id: u32, pointer: u32) -> Vec<u32> {
+pub(in crate::emitter) fn load(id: u32, pointer: u32) -> Vec<u32> {
     op(Op::Load, &[U32, id, pointer, 2, 4])
 }
 /// A load through a pointer of its own: `id` and `id + 1`.
-fn read(id: u32, address: u32) -> Vec<u32> {
+pub(in crate::emitter) fn read(id: u32, address: u32) -> Vec<u32> {
     [ptr(id + 1, address), load(id, id + 1)].concat()
 }
-fn keep(out: u32, value: u32) -> Vec<u32> {
+pub(in crate::emitter) fn keep(out: u32, value: u32) -> Vec<u32> {
     op(Op::Store, &[OUT + out, value])
 }
-fn label(id: u32) -> Vec<u32> {
+pub(in crate::emitter) fn label(id: u32) -> Vec<u32> {
     op(Op::Label, &[id])
 }
-fn branch(to: u32) -> Vec<u32> {
+pub(in crate::emitter) fn branch(to: u32) -> Vec<u32> {
     op(Op::Branch, &[to])
 }
 /// `if (cond) goto yes else goto no`, both ending at `merge`.
-fn split(cond: u32, yes: u32, no: u32, merge: u32) -> Vec<u32> {
+pub(in crate::emitter) fn split(cond: u32, yes: u32, no: u32, merge: u32) -> Vec<u32> {
     [op(Op::SelectionMerge, &[merge, 0]), op(Op::BranchConditional, &[cond, yes, no])].concat()
 }
 
 /// What a module has besides `main`'s body.
 #[derive(Default)]
-struct Extra {
+pub(in crate::emitter) struct Extra {
     /// Execution modes and decorations, then globals, as instructions.
-    notes: Vec<Vec<u32>>,
-    globals: Vec<Vec<u32>>,
+    pub(in crate::emitter) notes: Vec<Vec<u32>>,
+    pub(in crate::emitter) globals: Vec<Vec<u32>>,
     /// Module-scope variables to name in the entry point's interface.
-    interface: Vec<u32>,
+    pub(in crate::emitter) interface: Vec<u32>,
     /// Functions after `main`.
-    functions: Vec<Vec<u32>>,
+    pub(in crate::emitter) functions: Vec<Vec<u32>>,
 }
 
 /// `body` runs after the entry block's first instructions and ends without its return.
-fn module_with(extra: &Extra, body: &[Vec<u32>]) -> Vec<u8> {
+pub(in crate::emitter) fn module_with(extra: &Extra, body: &[Vec<u32>]) -> Vec<u8> {
     let mut w = vec![victory_spirv::MAGIC, 0x0001_0600, 0, BOUND, 0];
     let mut add = |code: Op, o: &[u32]| w.extend(encode(code as u32, o));
     // Shader, Int64, PhysicalStorageBufferAddresses.
@@ -143,14 +143,14 @@ fn module_with(extra: &Extra, body: &[Vec<u32>]) -> Vec<u8> {
     to_bytes(&w)
 }
 
-fn module(body: &[Vec<u32>]) -> Vec<u8> {
+pub(in crate::emitter) fn module(body: &[Vec<u32>]) -> Vec<u8> {
     module_with(&Extra::default(), body)
 }
 
 /// Read-only memory: a word that names its address, and zeros in the page of zeros. `AT + 0x100` holds the address `AT`.
 #[derive(Default)]
-struct Memory {
-    loads: Vec<u64>,
+pub(in crate::emitter) struct Memory {
+    pub(in crate::emitter) loads: Vec<u64>,
 }
 
 impl Hooks for Memory {
@@ -174,7 +174,7 @@ impl Hooks for Memory {
 }
 
 /// The results of the invocation at `x`, and the addresses it read.
-fn results(m: &[u8], x: u32) -> (Vec<Option<u32>>, Vec<u64>) {
+pub(in crate::emitter) fn results(m: &[u8], x: u32) -> (Vec<Option<u32>>, Vec<u64>) {
     let mut memory = Memory::default();
     let place = Val::Comp(vec![Val::Int(x), Val::Int(0), Val::Int(0)]);
     let end = sim::run_hooked(m, &[(27, place)], &mut memory);
@@ -182,7 +182,7 @@ fn results(m: &[u8], x: u32) -> (Vec<Option<u32>>, Vec<u64>) {
 }
 
 /// Both modules are valid and compute the same, and the second reads only what the first does, no more often.
-fn agree(before: &[u8], after: &[u8]) {
+pub(in crate::emitter) fn agree(before: &[u8], after: &[u8]) {
     assert_eq!(validate(before), None);
     assert_eq!(validate(after), None);
     for x in [0, 1, 5] {

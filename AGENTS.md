@@ -177,6 +177,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_READFIRST_WIDE` (default on 2026-12-26, CPU-proved only; `=0` = old, `=chains` = no buffer loads): a `v_readfirstlane` of a word that is
       the same in every lane (loop counters, words made by other lane reads, loads at one address) makes no workgroup barrier. 117 archive programs
       change, 69 leave the exact plan; `9e89c994` (fog volumes) 28 barriers -> 0.
+    - `VICTORY_SAMPLER_PICK_REUSE=1` (2026-12-26, **off**, CPU-proved only, needs a warm): one sampler hash for all samples through the same
+      sampler. 272 cached modules: 8,541 -> 1,678 hashes, SPIR-V -7.5 %; `emitter/pick_reuse.rs`.
     - `VICTORY_SAMPLE_C_PCF`: z-compare of `image_sample_c*` when `SAMPLER_STATE` is off; it used to return raw depth.
     - `VICTORY_GATHER_LEVEL`, `VICTORY_CS_SAMPLE_GRAD`, `VICTORY_A16_BIAS`, `VICTORY_CUBE_FACE_COORD`.
     - `VICTORY_QUAD_MASK_DYNAMIC` (2026-12-26, **off**, not run yet; not keyed): one quad-mask pixel twin a program, the mask in a push-constant word

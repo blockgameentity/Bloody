@@ -209,6 +209,7 @@ mod image_lod;
 mod sampled_array;
 mod image_load;
 mod image_sample;
+mod pick_reuse;
 mod sampler_pick;
 mod image_store;
 mod interp;

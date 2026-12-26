@@ -114,7 +114,7 @@ fn is_pure_glsl(ext_op: u32) -> bool {
 }
 
 #[inline]
-fn is_cse_eligible(op: u32, operands: &[u32], glsl_id: u32) -> bool {
+pub(super) fn is_cse_eligible(op: u32, operands: &[u32], glsl_id: u32) -> bool {
     if op == OP_EXT_INST {
         return glsl_id != 0
             && operands.len() >= 2
@@ -193,7 +193,7 @@ fn is_cse_eligible(op: u32, operands: &[u32], glsl_id: u32) -> bool {
 }
 
 #[inline]
-fn is_commutative_exact(op: u32) -> bool {
+pub(super) fn is_commutative_exact(op: u32) -> bool {
     matches!(
         op,
         OP_IADD
@@ -211,7 +211,7 @@ fn is_commutative_exact(op: u32) -> bool {
 }
 
 #[inline]
-fn is_literal_tail(op: u32, pos: usize) -> bool {
+pub(super) fn is_literal_tail(op: u32, pos: usize) -> bool {
     matches!(
         (op, pos),
         (OP_EXT_INST, 1)

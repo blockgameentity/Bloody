@@ -268,7 +268,9 @@ pub(super) struct FnCfg {
     /// `(label_id, start_inst_idx, end_inst_idx_exclusive)`.
     pub(super) blocks: Vec<(u32, usize, usize)>,
     pub(super) reachable: Vec<bool>,
-    idom: Vec<usize>,
+    pub(super) idom: Vec<usize>,
+    /// Successors of each block.
+    pub(super) succs: Vec<Vec<usize>>,
     depth: Vec<usize>,
     pub(super) children: Vec<Vec<usize>>,
 }
@@ -346,7 +348,7 @@ pub(super) fn build_cfg(w: &[u32], insts: &[Inst], start: usize, end: usize) -> 
             stack.push(c);
         }
     }
-    Some(FnCfg { blocks, reachable, idom, depth, children })
+    Some(FnCfg { blocks, reachable, idom, succs, depth, children })
 }
 
 pub(super) fn lca(cfg: &FnCfg, mut a: usize, mut b: usize) -> usize {

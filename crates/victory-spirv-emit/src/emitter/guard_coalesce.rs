@@ -499,6 +499,11 @@ pub(super) fn fold_empty_diamonds(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Drops dead pure value instructions (excluding loads/calls/side effects) in one O(N) pass.
 pub(super) fn pure_dce(bytes: &[u8]) -> Option<Vec<u8>> {
+    pure_dce_with(bytes, |_, _| false)
+}
+
+/// [`pure_dce`], which also drops the unused results of instructions `more` names by opcode and operands.
+pub(super) fn pure_dce_with(bytes: &[u8], more: impl Fn(u32, &[u32]) -> bool) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
     let bound = (w[3] as usize).max(1) + 1;
     let mut def_at = vec![usize::MAX; bound];
@@ -525,7 +530,7 @@ pub(super) fn pure_dce(bytes: &[u8]) -> Option<Vec<u8>> {
         }
     }
     let is_dead_cand = |i: Inst| -> bool {
-        if pure_dce_op(i.op) {
+        if pure_dce_op(i.op) || more(i.op, ops_of(&w, i)) {
             return true;
         }
         if i.op == OP_EXT_INST && glsl_id != 0 {

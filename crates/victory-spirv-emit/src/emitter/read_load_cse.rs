@@ -264,4 +264,4 @@ fn merge(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
 
 #[cfg(test)]
 #[path = "tests_read_load_cse.rs"]
-mod tests;
+pub(super) mod tests;
