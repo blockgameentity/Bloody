@@ -133,6 +133,8 @@ impl Fill {
         if self.storage && self.on {
             count(C::Storage);
         }
+        // The counts before the generation: a retire in between shows in the generation (`table_shared::bump_key`).
+        let epochs = self.keys.map(|k| if k != 0 { crate::list::table_shared::key_epoch(k) } else { 0 });
         if !self.on || crate::list::table_shared::keys_generation() != self.keys_gen {
             return;
         }
@@ -143,7 +145,6 @@ impl Fill {
                 // (A texture view's size is 0: its own address must be covered.)
                 && crate::resource::covered_device_address(self.target, u64::from(self.size.max(1))) == Some(self.dev)
         });
-        let epochs = self.keys.map(|k| if k != 0 { crate::list::table_shared::key_epoch(k) } else { 0 });
         let memo = Memo {
             words: [self.words[1], self.words[2]],
             target: self.target,

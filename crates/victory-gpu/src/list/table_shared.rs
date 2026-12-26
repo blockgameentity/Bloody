@@ -77,8 +77,10 @@ pub(super) fn bucket(key: usize) -> usize {
     (((key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 48) as usize & (KEY_BUCKETS - 1)
 }
 
-/// The image of texture `key` was retired: tables stamped with it go stale.
+/// The image of texture `key` was retired: tables stamped with it go stale. The generation steps before the count as well:
+/// who reads the new count sees a new generation after it (`Fill::keep` would keep the old slot beside the new count).
 pub(crate) fn bump_key(key: usize) {
+    KEYS_GEN.fetch_add(1, Ordering::AcqRel);
     KEY_EPOCH[bucket(key)].fetch_add(1, Ordering::AcqRel);
     KEYS_GEN.fetch_add(1, Ordering::AcqRel);
 }
