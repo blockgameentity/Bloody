@@ -5,13 +5,77 @@
 //! registered under the base's handle. Binds, books, statistics and default indirect dispatches keep using
 //! the base; a direct dispatch records the sibling. A refused or failed sibling leaves the base as
 //! it was.
+//!
+//! With `VICTORY_WG_FOLD_LAZY=1` (default off), the sibling is registered as pending and queued
+//! onto the compute workers on the first direct dispatch that could use it (`x >= k`).
 
 use ash::vk;
 use victory_vulkan::device::Device;
 use victory_vulkan::pipeline::{Layout, Pipeline};
 
+fn build_sibling(
+    device: &Device,
+    layout: &Layout,
+    cache: vk::PipelineCache,
+    hash: &str,
+    folded: &victory_vulkan::wg_fold::Folded,
+    indirect: bool,
+) -> Option<Pipeline> {
+    let module = match device.shader_module(&folded.spirv) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(hash, %e, "wg fold: the folded module is not a module, left unfolded");
+            return None;
+        }
+    };
+    let began = std::time::Instant::now();
+    match Pipeline::compute(device, layout, &module, cache) {
+        Ok(sibling) => {
+            // `VICTORY_SHADER_STATS=1 VICTORY_GPL=0`: the sibling's registers beside the base's (`compute:<hash>`), to see
+            // whether the wider group fits the same occupancy.
+            victory_vulkan::shader_stats::log(
+                device,
+                sibling.handle(),
+                &format!("wgfold-k{}-{}:{hash}", folded.k, if indirect { "indirect" } else { "direct" }),
+            );
+            tracing::info!(
+                hash,
+                k = folded.k,
+                indirect,
+                local = ?folded.local,
+                ms = began.elapsed().as_secs_f64() * 1e3,
+                "wg fold: a folded compute pipeline is made"
+            );
+            Some(sibling)
+        }
+        Err(e) => {
+            tracing::warn!(hash, %e, "wg fold: the folded pipeline was refused, left unfolded");
+            None
+        }
+    }
+}
+
+fn sibling_lane(spirv_bytes: usize) -> super::async_make::Lane {
+    use super::async_make::Lane;
+    if spirv_bytes > super::compute::GIANT_SPIRV {
+        Lane::GiantCompute
+    } else if spirv_bytes > super::compute::BIG_SPIRV {
+        Lane::BigCompute
+    } else {
+        Lane::Compute
+    }
+}
+
 /// Makes and registers `base`'s sibling when `VICTORY_WG_FOLD` asks and `spirv` folds.
-pub(super) fn attach(device: &Device, layout: &Layout, cache: vk::PipelineCache, hash: &str, spirv: &[u8], base: &Pipeline) {
+/// Under `VICTORY_WG_FOLD_LAZY=1`, defers compilation until the first direct dispatch with `x >= k`.
+pub(super) fn attach(
+    device: &Device,
+    layout: &'static Layout,
+    cache: vk::PipelineCache,
+    hash: &str,
+    spirv: &[u8],
+    base: &Pipeline,
+) {
     let Some(threads) = victory_vulkan::wg_fold::target() else { return };
     if !layout.supports_wg_fold_push() {
         tracing::debug!(hash, "wg fold: layout lacks dispatch-X push range, left unfolded");
@@ -32,29 +96,32 @@ pub(super) fn attach(device: &Device, layout: &Layout, cache: vk::PipelineCache,
             return;
         }
     };
-    let module = match device.shader_module(&folded.spirv) {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::warn!(hash, %e, "wg fold: the folded module is not a module, left unfolded");
-            return;
-        }
-    };
-    let began = std::time::Instant::now();
-    match Pipeline::compute(device, layout, &module, cache) {
-        Ok(sibling) => {
-            // `VICTORY_SHADER_STATS=1 VICTORY_GPL=0`: the sibling's registers beside the base's (`compute:<hash>`), to see
-            // whether the wider group fits the same occupancy.
-            victory_vulkan::shader_stats::log(device, sibling.handle(), &format!("wgfold-k{}-{}:{hash}", folded.k, if indirect { "indirect" } else { "direct" }));
-            tracing::info!(
-                hash,
-                k = folded.k,
-                indirect,
-                local = ?folded.local,
-                ms = began.elapsed().as_secs_f64() * 1e3,
-                "wg fold: a folded compute pipeline is made"
-            );
+    if !victory_vulkan::wg_fold::lazy_enabled() {
+        if let Some(sibling) = build_sibling(device, layout, cache, hash, &folded, indirect) {
             victory_vulkan::wg_fold::register(base.handle(), sibling, folded.k, indirect);
         }
-        Err(e) => tracing::warn!(hash, %e, "wg fold: the folded pipeline was refused, left unfolded"),
+        return;
     }
+    let base_handle = base.handle();
+    let k = folded.k;
+    let hash = hash.to_owned();
+    victory_vulkan::wg_fold::register_pending(base_handle, k, indirect, move |generation| {
+        let spirv_bytes = folded.spirv.len();
+        let lane = sibling_lane(spirv_bytes);
+        super::async_make::submit_prioritized(
+            lane,
+            spirv_bytes,
+            Box::new(move || {
+                let Some(queue) = crate::record::shared() else {
+                    return;
+                };
+                let device = queue.device();
+                let _big_guard = (spirv_bytes > super::compute::SERIALIZED_SPIRV)
+                    .then(|| super::giant_permit::acquire_for(spirv_bytes));
+                if let Some(sibling) = build_sibling(device, layout, cache, &hash, &folded, indirect) {
+                    victory_vulkan::wg_fold::finish_pending(base_handle, generation, sibling);
+                }
+            }),
+        );
+    });
 }

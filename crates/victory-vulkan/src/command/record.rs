@@ -873,9 +873,8 @@ impl CommandBuffer<'_> {
             );
             self.fold.set(
                 (pipeline != vk::Pipeline::null() && layout != vk::PipelineLayout::null())
-                    .then(|| crate::wg_fold::lookup(pipeline))
-                    .flatten()
-                    .map(|binding| crate::wg_fold::Bound::at_bind(binding, pipeline, layout, lazy)),
+                    .then(|| crate::wg_fold::lookup_bound(pipeline, layout, lazy))
+                    .flatten(),
             );
             if self.fold.get().is_some_and(|b| b.deferred) {
                 return;

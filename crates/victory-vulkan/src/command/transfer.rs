@@ -340,6 +340,20 @@ impl CommandBuffer<'_> {
         if let Some(bound) = self.fold.get()
             && x >= bound.binding.k
         {
+            if bound.binding.folded == vk::Pipeline::null() {
+                crate::wg_fold::queue_pending(bound.base);
+                self.use_folded(false);
+                self.fold.set(None);
+                // SAFETY: recording is open with the base compute pipeline bound and no pass open.
+                unsafe { self.device().cmd_dispatch(self.raw(), x, y, z) };
+                return;
+            }
+            if !bound.direct_used {
+                crate::wg_fold::note_direct_used(bound.base);
+                let mut updated = bound;
+                updated.direct_used = true;
+                self.fold.set(Some(updated));
+            }
             self.bind_folded(bound.layout, x);
             // SAFETY: the folded pipeline is bound outside a pass.
             unsafe {

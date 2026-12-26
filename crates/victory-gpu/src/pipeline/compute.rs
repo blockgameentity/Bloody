@@ -187,12 +187,12 @@ pub(crate) fn is_compute_container(container: &[u8]) -> bool {
 const BIG_COMPUTE_CONTAINER: usize = 16 * 1024;
 /// Translated SPIR-V above this moves off `Lane::Compute` to `Lane::BigCompute`
 /// so multi-second 96–512 KiB compiles never block fast 30–100 ms passes.
-const BIG_SPIRV: usize = 96 * 1024;
+pub(super) const BIG_SPIRV: usize = 96 * 1024;
 /// Translated SPIR-V above this moves to `Lane::GiantCompute` (2 workers),
 /// matching `Lane::BigCompute`'s 96..512 KiB tier and `BIG_GRAPHICS_LOCK_SPIRV`,
 /// so 224–512 KiB shaders drain across `BigCompute`'s workers instead of
 /// queuing hundreds deep behind >512 KiB shaders on `GiantCompute`.
-const GIANT_SPIRV: usize = 512 * 1024;
+pub(super) const GIANT_SPIRV: usize = 512 * 1024;
 /// Only compiles above this hold `big_compile_lock()`: with 2 `GiantCompute`
 /// workers, a 512 KiB–1 MiB shader (e.g. `CS_GenerateMaterialMasks`) compiles
 /// beside a 1 MiB+ one instead of waiting behind it, while two multi-MiB IR

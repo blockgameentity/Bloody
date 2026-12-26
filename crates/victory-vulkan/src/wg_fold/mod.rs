@@ -45,12 +45,17 @@
 //!   24.5 ms/frame of the top 40.)
 //! - `VICTORY_WG_FOLD_MAX_KIB=<n>`: the module size cap (default 512 KiB).
 
+#[cfg(test)]
+mod lazy_tests;
 mod registry;
 mod rewrite;
 #[cfg(test)]
 mod tests;
 
-pub use registry::{Binding, Bound, forget, lookup, register};
+pub use registry::{
+    Binding, Bound, finish_pending, forget, lookup, lookup_bound, note_direct_used, queue_pending,
+    register, register_pending,
+};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -95,6 +100,18 @@ pub fn max_spirv_bytes() -> usize {
 pub fn lazy_bind_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_FOLD_LAZY_BIND").is_ok_and(|v| v.trim() == "1"))
+}
+
+pub(crate) fn lazy_from(var: Option<&str>) -> bool {
+    var.is_some_and(|v| v.trim() == "1")
+}
+
+/// `VICTORY_WG_FOLD_LAZY=1` (default off): queue the folded sibling on the first direct dispatch
+/// that could use it instead of building it with the base pipeline. Until it is ready, the base
+/// pipeline is bound and dispatched without waiting.
+pub fn lazy_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| lazy_from(std::env::var("VICTORY_WG_FOLD_LAZY").ok().as_deref()))
 }
 
 /// Whether `VICTORY_WG_FOLD_SUBGROUP=1` asks for the subgroup-aware fold (default off).
@@ -167,7 +184,6 @@ pub fn folded(spirv: &[u8]) -> Option<Folded> {
 pub(crate) static FOLDED_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INDIRECT_FOLDED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static INDIRECT_UNFOLDED: AtomicU64 = AtomicU64::new(0);
-pub(crate) static PIPELINES: AtomicU64 = AtomicU64::new(0);
 
 /// The `LocalSize` of the module's entry point (the survey's column).
 pub fn local_size(spirv: &[u8]) -> Option<[u32; 3]> {
@@ -176,10 +192,13 @@ pub fn local_size(spirv: &[u8]) -> Option<[u32; 3]> {
 
 /// `wg_fold_*` for the stats file.
 pub fn fields() -> Vec<(&'static str, u64)> {
+    let (made, used) = registry::counts();
     vec![
-        ("wg_fold_pipelines", PIPELINES.load(Ordering::Relaxed)),
+        ("wg_fold_pipelines", made),
         ("wg_fold_dispatches", FOLDED_DISPATCHES.load(Ordering::Relaxed)),
         ("wg_fold_indirect_folded", INDIRECT_FOLDED.load(Ordering::Relaxed)),
         ("wg_fold_indirect_unfolded", INDIRECT_UNFOLDED.load(Ordering::Relaxed)),
+        ("wg_fold_used", used),
+        ("wg_fold_never_used", made.saturating_sub(used)),
     ]
 }

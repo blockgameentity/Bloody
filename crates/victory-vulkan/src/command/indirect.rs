@@ -302,7 +302,9 @@ impl CommandBuffer<'_> {
         }
         if let Some(bound) = self.fold.get() {
             use crate::wg_fold::{INDIRECT_FOLDED, INDIRECT_UNFOLDED};
-            if bound.binding.indirect {
+            if bound.binding.folded == vk::Pipeline::null() {
+                self.use_folded(false);
+            } else if bound.binding.indirect {
                 self.bind_folded(bound.layout, 0);
                 INDIRECT_FOLDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
