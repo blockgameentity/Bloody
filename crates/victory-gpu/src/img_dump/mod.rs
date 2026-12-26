@@ -35,6 +35,10 @@
 //! directory as the consumers' images. Round and views share a frame: the frame dump also writes `[VIEWS]` and the
 //! buffers for the round's frame (`VICTORY_DUMP_SYNC=0` = the periodic cadence only).
 //!
+//! `VICTORY_DUMP_IMAGES_OPEN=<hash>` (off when unset): a round opens only at the work of a program whose label holds
+//! the hash, which must itself be named in `VICTORY_DUMP_IMAGES` or `VICTORY_DUMP_AFTER`. Name the first producer of a
+//! chain: a round that opens at the consumer has missed that frame's producers and spends the consumer's spec on it.
+//!
 //! Memory (`stage`, `write`, [`crate::dump_mem`]): the copies wait in a device-memory buffer (`VICTORY_DUMP_VRAM=0`: host
 //! memory, exact size) and are read back one image at a time through one reused host window, on the
 //! `img-dump-write` thread; the host bytes held at once stay under `VICTORY_DUMP_MEM_MIB` (256), and a round
@@ -128,6 +132,8 @@ struct Config {
     after: Vec<String>,
     /// `VICTORY_DUMP_AFTER_MAX` (4): runs of one producer snapshotted per round.
     after_max: u64,
+    /// `VICTORY_DUMP_IMAGES_OPEN=<hash>`: only this program's work opens a round (empty = any matching work).
+    open: String,
 }
 
 fn config() -> &'static Option<Config> {
@@ -139,6 +145,7 @@ fn config() -> &'static Option<Config> {
         let num = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
         (!specs.is_empty() || !after.is_empty()).then(|| Config {
             after,
+            open: std::env::var("VICTORY_DUMP_IMAGES_OPEN").unwrap_or_default().trim().to_ascii_lowercase(),
             after_max: num("VICTORY_DUMP_AFTER_MAX", 4).max(1),
             specs,
             repeat: num("VICTORY_DUMP_IMAGES_REPEAT", 1).max(1),
@@ -255,8 +262,8 @@ fn base_dir() -> PathBuf {
     std::env::var_os("VICTORY_SCREENSHOT_DIR").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
-/// The directory for the round that work at `frame` belongs to, opening one when it is time.
-fn round_dir(st: &mut State, cfg: &Config, frame: u64) -> Option<()> {
+/// The directory for the round that the work `label` at `frame` belongs to, opening one when it is time.
+fn round_dir(st: &mut State, cfg: &Config, frame: u64, label: &str) -> Option<()> {
     if st.round.as_ref().is_some_and(|r| frame >= r.frame + cfg.window) {
         let r = st.round.take()?;
         match r.due {
@@ -271,6 +278,9 @@ fn round_dir(st: &mut State, cfg: &Config, frame: u64) -> Option<()> {
     }
     if st.round.is_some() {
         return Some(());
+    }
+    if !label.contains(cfg.open.as_str()) {
+        return None;
     }
     let timed = crate::settled::timed();
     let (due, dir) = if !timed.is_empty() {
@@ -403,6 +413,35 @@ mod tests {
         assert!(r.claim(&[1], 2));
         assert!(!r.available(1, 2));
         assert!(Round::default().claim(&[0], 1));
+    }
+
+    #[test]
+    fn only_the_named_program_opens_a_round_and_the_others_join_it() {
+        let _serial = crate::test_serial::lock();
+        let cfg = |open: &str| Config {
+            specs: parse("ce74af93:0xf20"),
+            max_images: 160,
+            repeat: 1,
+            cell: 0,
+            rounds: 2,
+            window: 3,
+            after: vec!["0c9f3d9e".into()],
+            after_max: 4,
+            open: open.into(),
+        };
+        let (first, last) = ("0c9f3d9ebbfdbfb6(CS_Masks)", "606e9bee(VS)+ce74af936e809178(PS_Hair)");
+        let mut st = State::default();
+        let named = cfg("0c9f3d9e");
+        // The consumer of a frame whose producer ran before the dump time must not open the round.
+        assert!(round_dir(&mut st, &named, 10, last).is_none() && st.round.is_none());
+        assert!(round_dir(&mut st, &named, 11, first).is_some());
+        assert!(round_dir(&mut st, &named, 11, last).is_some());
+        assert_eq!(st.round.as_ref().map(|r| r.frame), Some(11));
+        // The round closes on time whoever asks, and the consumer cannot open the next one either.
+        assert!(round_dir(&mut st, &named, 14, last).is_none() && st.round.is_none());
+        assert_eq!(st.plain_rounds, 1);
+        // Unset: any matching work opens it, as before.
+        assert!(round_dir(&mut State::default(), &cfg(""), 10, last).is_some());
     }
 
     #[test]

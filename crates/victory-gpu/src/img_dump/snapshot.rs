@@ -148,7 +148,7 @@ pub(super) fn after_work(cfg: &Config, this: This, compute: bool, push: fn(This,
     let frame = crate::frame::current();
     let (dir, opened, hit, after_n) = {
         let mut st = STATE.lock();
-        if super::round_dir(&mut st, cfg, frame).is_none() {
+        if super::round_dir(&mut st, cfg, frame, &label).is_none() {
             census(2, "no round open (dump time not reached or round closed)");
             return;
         }
