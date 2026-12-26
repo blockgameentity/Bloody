@@ -26,6 +26,12 @@ pub use submit::{async_on, async_present_on};
 #[cfg(test)]
 pub(super) use submit::Mode;
 
+mod stats;
+pub use stats::counts;
+use stats::STATS;
+#[cfg(test)]
+use stats::AtomicStats;
+
 /// How often held fences are read while a queue is held.
 const POLL: Duration = Duration::from_millis(1);
 
@@ -83,78 +89,6 @@ static POLL_AGE_US: AtomicU64 = AtomicU64::new(0);
 /// Time a present spent waiting for its queue's backlog (`present`).
 static PRESENT_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static PRESENT_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
-
-struct AtomicStats {
-    signals: AtomicU64,
-    waits: AtomicU64,
-    wait_before_signal: AtomicU64,
-    holds: AtomicU64,
-    held_items: AtomicU64,
-    resolved_by_signal: AtomicU64,
-    resolved_by_cpu: AtomicU64,
-    resolved_by_force: AtomicU64,
-    unheld_waits: AtomicU64,
-    cross_waits: AtomicU64,
-    waits_elided: AtomicU64,
-    value_waits: AtomicU64,
-    dropped_items: AtomicU64,
-}
-
-impl AtomicStats {
-    const fn new() -> Self {
-        Self {
-            signals: AtomicU64::new(0),
-            waits: AtomicU64::new(0),
-            wait_before_signal: AtomicU64::new(0),
-            holds: AtomicU64::new(0),
-            held_items: AtomicU64::new(0),
-            resolved_by_signal: AtomicU64::new(0),
-            resolved_by_cpu: AtomicU64::new(0),
-            resolved_by_force: AtomicU64::new(0),
-            unheld_waits: AtomicU64::new(0),
-            cross_waits: AtomicU64::new(0),
-            waits_elided: AtomicU64::new(0),
-            value_waits: AtomicU64::new(0),
-            dropped_items: AtomicU64::new(0),
-        }
-    }
-
-    fn store(&self, s: Stats) {
-        self.signals.store(s.signals, Relaxed);
-        self.waits.store(s.waits, Relaxed);
-        self.wait_before_signal.store(s.wait_before_signal, Relaxed);
-        self.holds.store(s.holds, Relaxed);
-        self.held_items.store(s.held_items, Relaxed);
-        self.resolved_by_signal.store(s.resolved_by_signal, Relaxed);
-        self.resolved_by_cpu.store(s.resolved_by_cpu, Relaxed);
-        self.resolved_by_force.store(s.resolved_by_force, Relaxed);
-        self.unheld_waits.store(s.unheld_waits, Relaxed);
-        self.cross_waits.store(s.cross_waits, Relaxed);
-        self.waits_elided.store(s.waits_elided, Relaxed);
-        self.value_waits.store(s.value_waits, Relaxed);
-        self.dropped_items.store(s.dropped_items, Relaxed);
-    }
-
-    fn load(&self) -> Stats {
-        Stats {
-            signals: self.signals.load(Relaxed),
-            waits: self.waits.load(Relaxed),
-            wait_before_signal: self.wait_before_signal.load(Relaxed),
-            holds: self.holds.load(Relaxed),
-            held_items: self.held_items.load(Relaxed),
-            resolved_by_signal: self.resolved_by_signal.load(Relaxed),
-            resolved_by_cpu: self.resolved_by_cpu.load(Relaxed),
-            resolved_by_force: self.resolved_by_force.load(Relaxed),
-            unheld_waits: self.unheld_waits.load(Relaxed),
-            cross_waits: self.cross_waits.load(Relaxed),
-            waits_elided: self.waits_elided.load(Relaxed),
-            value_waits: self.value_waits.load(Relaxed),
-            dropped_items: self.dropped_items.load(Relaxed),
-        }
-    }
-}
-
-static STATS: AtomicStats = AtomicStats::new();
 
 /// `VICTORY_XQUEUE_FAST_WAKE` (default ON, `=0` reverts): skip spurious `Condvar::notify_one()`
 /// syscalls when no waiter is parked on `wake`/`poll_wake`, and wake the release worker whenever
@@ -540,7 +474,6 @@ impl<P: Send + 'static> Live<P> {
             release::WORKER_BUSY.store(false, Relaxed);
         }
     }
-
 }
 
 use release::{picked_up, released_now};
@@ -569,53 +502,6 @@ pub fn holding() -> u64 {
     HOLDING.load(Relaxed)
 }
 
-/// The counters (`xqueue.*` in `counters-*.json`).
-pub fn counts() -> Vec<(&'static str, u64)> {
-    let s = STATS.load();
-    vec![
-        ("signals", s.signals),
-        ("waits", s.waits),
-        ("wait_before_signal", s.wait_before_signal),
-        ("holds", s.holds),
-        ("held_items", s.held_items),
-        ("copy_submits_coalesced", COALESCED.load(Relaxed)),
-        ("submits_merged", MERGED.load(Relaxed)),
-        ("submit_lists_merged", MERGED_LISTS.load(Relaxed)),
-        ("resolved_by_signal", s.resolved_by_signal),
-        ("resolved_by_cpu", s.resolved_by_cpu),
-        ("resolved_by_force", s.resolved_by_force),
-        ("unheld_waits", s.unheld_waits),
-        ("cross_waits", s.cross_waits),
-        ("waits_elided", s.waits_elided),
-        ("value_waits", s.value_waits),
-        ("dropped_items", s.dropped_items),
-        ("holding_now", HOLDING.load(Relaxed)),
-        ("max_hold_us", MAX_HOLD_US.load(Relaxed)),
-        ("present_waits", PRESENT_WAITS.load(Relaxed)),
-        ("present_timeouts", PRESENT_TIMEOUTS.load(Relaxed)),
-        ("async_submits", ASYNC_SUBMITS.load(Relaxed)),
-        ("async_admit_blocks", ASYNC_BLOCKS.load(Relaxed)),
-        ("async_admit_block_us", ASYNC_BLOCK_US.load(Relaxed)),
-        ("async_admit_timeouts", ASYNC_TIMEOUTS.load(Relaxed)),
-        ("async_max_unissued", ASYNC_MAX_UNISSUED.load(Relaxed)),
-        ("async_max_unissued_slices", ASYNC_MAX_WEIGHT.load(Relaxed)),
-        ("async_runs", ASYNC_RUNS.load(Relaxed)),
-        ("label_points", LABEL_POINTS.load(Relaxed)),
-        ("label_released", LABEL_RELEASED.load(Relaxed)),
-        ("label_joined", LABEL_JOINED.load(Relaxed)),
-        ("poll_resolved", POLL_RESOLVED.load(Relaxed)),
-        ("poll_resolved_age_us", POLL_AGE_US.load(Relaxed)),
-        ("present_wait_us", PRESENT_WAIT_US.load(Relaxed)),
-        ("present_wait_max_us", PRESENT_WAIT_MAX_US.load(Relaxed)),
-    ]
-    .into_iter()
-    .chain(present::counts())
-    .chain(labels::counts())
-    .chain(release::counts())
-    .chain(hold_clock::counts())
-    .collect()
-}
-
 /// Whether label points are on (`VICTORY_LABEL_JOIN`, default on; see `model::labels`): a title value wait
 /// follows the point of the write that meets it, not everything the other lane issued.
 pub fn label_points_on() -> bool {
@@ -628,77 +514,4 @@ pub(crate) fn note_label_joined() {
 }
 
 #[cfg(test)]
-mod atomic_stats_tests {
-    use super::*;
-
-    #[test]
-    fn atomic_stats_roundtrip_all_fields() {
-        let s = Stats {
-            signals: 1,
-            waits: 2,
-            wait_before_signal: 3,
-            holds: 4,
-            held_items: 5,
-            resolved_by_signal: 6,
-            resolved_by_cpu: 7,
-            resolved_by_force: 8,
-            unheld_waits: 9,
-            cross_waits: 10,
-            waits_elided: 11,
-            value_waits: 12,
-            dropped_items: 13,
-        };
-        let a = AtomicStats::new();
-        a.store(s);
-        assert_eq!(a.load(), s);
-    }
-
-    #[test]
-    fn atomic_label_stats_roundtrip_all_fields() {
-        let s = super::super::model::LabelStats {
-            gpu_waits: 1,
-            holds_wide: 2,
-            holds_fence: 3,
-            holds_off: 4,
-            holds_no_writer: 5,
-            holds_value_pending: 6,
-            resolved_at_wait: 7,
-            evicted: 8,
-        };
-        let a = labels::AtomicLabelStats::new();
-        a.store(s);
-        let got = a.load();
-        assert_eq!(got.gpu_waits, 1);
-        assert_eq!(got.holds_wide, 2);
-        assert_eq!(got.holds_fence, 3);
-        assert_eq!(got.holds_off, 4);
-        assert_eq!(got.holds_no_writer, 5);
-        assert_eq!(got.holds_value_pending, 6);
-        assert_eq!(got.resolved_at_wait, 7);
-        assert_eq!(got.evicted, 8);
-    }
-
-    #[test]
-    fn model_hold_and_ready_helpers_match_holds_vec() {
-        let mut m: Model<u8> = Model::new();
-        assert!(!m.has_holds());
-        assert_eq!(m.hold_count(), 0);
-        assert!(!m.is_held(1));
-        assert!(!m.has_ready());
-
-        assert!(m.wait(1, 100, 5, 0, true));
-        assert!(m.has_holds());
-        assert_eq!(m.hold_count(), 1);
-        assert!(m.is_held(1));
-        assert!(!m.is_held(2));
-        assert_eq!(m.holds().len(), 1);
-
-        assert!(matches!(m.submit(1, QueueLane::Graphics, false, 7), Admit::Held));
-        assert!(!m.has_ready());
-        assert_eq!(m.cpu_reached(100, 5), 1);
-        assert!(!m.has_holds());
-        assert_eq!(m.hold_count(), 0);
-        assert!(!m.is_held(1));
-        assert!(m.has_ready());
-    }
-}
+mod atomic_stats_tests;
