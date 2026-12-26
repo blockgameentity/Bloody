@@ -138,6 +138,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
 - **New defaults this session.** Every one has `=0` to restore the old behaviour, and every translator one is keyed:
   - **Runtime:**
     - `VICTORY_VRAM_POOL` is **off** (`=1` = old). See the first bullet below.
+    - `VICTORY_IMAGE_SLABS=1` (2026-12-26, **off**, CPU-proved only, no warm): images under 60 KiB share 64 KiB classes (`blocks/slab.rs`); about
+      2 GiB of VRAM was rounding. Read `image_block_{needed,rounding}_bytes` (counted with the switch off too: the most it can give).
     - `VICTORY_STAMP_FILL` on, with `VICTORY_STAMP_FILL_WINDOW_MIB=1` and `_MAX_MIB` bounding the live bytes.
     - `VICTORY_BG_PRECOMPILE_POLICY=book` (`=auto` = old archive-wide speculation during a load).
     - `VICTORY_PLACED_VOLATILE_ORDERED` (default on 2026-12-26, CPU-proved only, no warm; `=0` = old): a small placed texture is hashed before its

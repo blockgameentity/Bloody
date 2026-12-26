@@ -10,7 +10,7 @@
 
 use std::sync::OnceLock;
 
-use super::{BLOCK, Block, DEDICATED_ABOVE, Key};
+use super::{BLOCK, Block, DEDICATED_ABOVE, Key, Request, slab};
 
 const MIB: u64 = 1 << 20;
 
@@ -40,19 +40,41 @@ pub(crate) struct Policy {
     pub small: u64,
     pub after: u64,
     pub order: Order,
+    /// Small images share 64 KiB classes ([`slab`]).
+    pub slabs: bool,
 }
 
 impl Policy {
     /// One block size, tightest hole first: what every run did until 2026-12-26.
     #[cfg(test)]
-    pub const OLD: Policy = Policy { small: BLOCK, after: 0, order: Order::Tightest };
-    pub const DEFAULT: Policy = Policy { small: 64 * MIB, after: 4096 * MIB, order: Order::Tightest };
+    pub const OLD: Policy = Policy { small: BLOCK, after: 0, order: Order::Tightest, slabs: false };
+    pub const DEFAULT: Policy = Policy { small: 64 * MIB, after: 4096 * MIB, order: Order::Tightest, slabs: false };
 
     /// Bytes of the next block of a memory type whose blocks reserve `reserved` bytes, for an image
     /// of `want`.
     pub fn block_size(&self, reserved: u64, want: u64) -> u64 {
         let size = if reserved >= self.after { self.small } else { BLOCK };
         size.max(want)
+    }
+
+    /// The slot `request` takes in a slab, `None` when it gets a range of the block.
+    pub fn slot(&self, request: &Request) -> Option<u64> {
+        if self.slabs { slab::slot_size(request) } else { None }
+    }
+
+    /// What is asked of a block for `request`: a slab, or the image itself.
+    pub fn ask(&self, request: &Request) -> Request {
+        self.slot(request).map_or(*request, |_| slab::request(request))
+    }
+
+    /// `VICTORY_IMAGE_SLABS=1` turns [`Policy::slabs`] on. The images then need about half the bytes and would
+    /// never leave the large first blocks, so small ones start at 1 GiB unless `_SMALL_AFTER_MIB` says otherwise.
+    pub fn with_slabs(self, value: Option<&str>) -> Policy {
+        if value.is_none_or(|v| v.trim() != "1") {
+            return self;
+        }
+        let after = if self.after == Policy::DEFAULT.after { 1024 * MIB } else { self.after };
+        Policy { slabs: true, after, ..self }
     }
 
     /// `VICTORY_IMAGE_BLOCK_SMALL_MIB` (`0` = one size, 256 MiB), `_SMALL_AFTER_MIB`, `_ORDER`.
@@ -86,7 +108,8 @@ pub(crate) fn current() -> Policy {
             var("VICTORY_IMAGE_BLOCK_SMALL_MIB").as_deref(),
             var("VICTORY_IMAGE_BLOCK_SMALL_AFTER_MIB").as_deref(),
             var("VICTORY_IMAGE_BLOCK_ORDER").as_deref(),
-        );
+        )
+        .with_slabs(var("VICTORY_IMAGE_SLABS").as_deref());
         tracing::info!(?policy, "image blocks (VICTORY_IMAGE_BLOCK_SMALL_MIB=0: every block is 256 MiB)");
         policy
     })

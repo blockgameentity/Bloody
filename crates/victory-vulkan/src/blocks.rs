@@ -25,7 +25,12 @@ use parking_lot::Mutex;
 pub(crate) mod policy;
 #[cfg(test)]
 mod replay_tests;
+mod memory_types;
+mod slab;
+#[cfg(test)]
+mod slab_tests;
 
+pub use memory_types::{heap_bytes, homes_images, is_large_bar, is_uma};
 use policy::Policy;
 use crate::vram_ledger::Ledger as _;
 
@@ -51,90 +56,6 @@ impl Kind {
     pub fn conflicting(self, other: Kind) -> bool {
         self != other
     }
-}
-
-/// The bytes of the heap memory type `index` lives in, or zero for a type the
-/// adapter does not report.
-pub fn heap_bytes(properties: &vk::PhysicalDeviceMemoryProperties, index: u32) -> u64 {
-    if index >= properties.memory_type_count {
-        return 0;
-    }
-    let Some(ty) = properties.memory_types.get(index as usize) else {
-        return 0;
-    };
-    properties
-        .memory_heaps
-        .get(ty.heap_index as usize)
-        .map_or(0, |heap| heap.size)
-}
-
-/// Whether memory type `index` is a large BAR: device-local and CPU-visible,
-/// inside a heap at least 90% of the largest device-local heap (`PLAN.md`
-/// §2.1 rule 1).
-pub fn is_large_bar(properties: &vk::PhysicalDeviceMemoryProperties, index: u32) -> bool {
-    let Some(ty) = properties.memory_types.get(index as usize) else {
-        return false;
-    };
-    let both = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
-    if !ty.property_flags.contains(both) {
-        return false;
-    }
-    let largest = properties
-        .memory_types
-        .iter()
-        .filter(|ty| {
-            ty.property_flags
-                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-        })
-        .map(|ty| {
-            properties
-                .memory_heaps
-                .get(ty.heap_index as usize)
-                .map_or(0, |heap| heap.size)
-        })
-        .max()
-        .unwrap_or(0);
-    heap_bytes(properties, index) * 10 >= largest * 9
-}
-
-/// Whether the adapter has unified memory (an APU such as the Steam Deck's
-/// Van Gogh under RADV): a `DEVICE_LOCAL | HOST_VISIBLE` type exists and every
-/// device-local type shares its heap with such a type (RADV lists a plain
-/// `DEVICE_LOCAL` type on the same heap as the visible one when there is no
-/// dedicated VRAM). Then "VRAM placement" copies RAM to RAM and should stay
-/// off, and title memory should be imported or aliased rather than copied.
-/// Detection only (`docs/design/steamdeck.md`); nothing consumes it yet.
-pub fn is_uma(properties: &vk::PhysicalDeviceMemoryProperties) -> bool {
-    let types = &properties.memory_types[..properties.memory_type_count as usize];
-    let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-    let hv = vk::MemoryPropertyFlags::HOST_VISIBLE;
-    let visible_heaps: Vec<u32> = types
-        .iter()
-        .filter(|t| t.property_flags.contains(dl | hv))
-        .map(|t| t.heap_index)
-        .collect();
-    !visible_heaps.is_empty()
-        && types
-            .iter()
-            .filter(|t| t.property_flags.contains(dl))
-            .all(|t| visible_heaps.contains(&t.heap_index))
-}
-
-/// Whether a texture may be homed in memory type `index`.
-///
-/// A `DEVICE_LOCAL | HOST_VISIBLE` type that is *not* a large BAR is the
-/// 256 MiB window of an old card (a GTX 1060's BAR1), which `PLAN.md` §2.1
-/// rule 1 says is never where a title's memory goes. Every other type is
-/// judged by the driver's own requirement bits, which is all a fallback card
-/// can be judged by.
-pub fn homes_images(properties: &vk::PhysicalDeviceMemoryProperties, index: u32) -> bool {
-    let Some(ty) = properties.memory_types.get(index as usize) else {
-        return false;
-    };
-    let host_visible = ty
-        .property_flags
-        .contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
-    !host_visible || is_large_bar(properties, index)
 }
 
 /// One image's requirements, as the allocator needs them.
@@ -176,6 +97,8 @@ pub struct Placed {
     pub memory: vk::DeviceMemory,
     pub offset: u64,
     pub size: u64,
+    /// Bytes the image asked for; `size` is what the rounding made of it.
+    pub need: u64,
 }
 
 /// One block: a reservation of one memory type, and what is placed in it.
@@ -302,6 +225,9 @@ fn create_gate_for(memory_type: u32) -> &'static Mutex<()> {
 #[derive(Default)]
 struct Pool {
     blocks: BTreeMap<Key, Block>,
+    slabs: slab::Slabs,
+    /// Bytes the live images asked for.
+    needed: u64,
     next_id: u64,
     /// Blocks given back: `next_id - freed` are held.
     freed: u64,
@@ -332,18 +258,79 @@ impl Pool {
         key
     }
 
+    /// A place for `request` in what the pool holds already.
+    fn find(&mut self, memory_type: u32, request: &Request, policy: &Policy) -> Option<Placed> {
+        let slot = policy.slot(request);
+        let ask = policy.ask(request);
+        let placed = match slot.and_then(|slot| self.slabs.take(memory_type, slot, request.size)) {
+            Some(placed) => placed,
+            None => {
+                let range = try_place_existing(self, memory_type, size_class(ask.size, CLASS), &ask, policy.order)?;
+                self.hand_out(range, slot, request)?
+            }
+        };
+        self.needed += placed.need;
+        Some(placed)
+    }
+
+    /// Adds `block`, in which `request` fits, and places it there.
+    fn grow(&mut self, memory_type: u32, block: Block, request: &Request, policy: &Policy) -> Option<Placed> {
+        let ask = policy.ask(request);
+        let key = self.insert(memory_type, block);
+        let range = place_in(self, key, size_class(ask.size, CLASS), &ask)?;
+        let placed = self.hand_out(range, policy.slot(request), request)?;
+        self.needed += placed.need;
+        Some(placed)
+    }
+
+    /// Takes back a block just added in which nothing could be placed.
+    fn forget_empty(&mut self, memory: vk::DeviceMemory) {
+        self.blocks.retain(|_, block| block.memory != memory);
+    }
+
+    /// The image's part of a range a block gave: all of it, or the first slot of a new slab.
+    fn hand_out(&mut self, range: Placed, slot: Option<u64>, request: &Request) -> Option<Placed> {
+        let Some(slot) = slot else { return Some(range) };
+        self.slabs.open(range, slot);
+        self.slabs.take(range.key.memory_type, slot, request.size)
+    }
+
     /// Gives a range back, answering its block when that was the last range in it, or `Err` when the
     /// range is not live.
     fn give_back(&mut self, placed: &Placed) -> Result<Option<Block>, ()> {
-        let block = self.blocks.get_mut(&placed.key).ok_or(())?;
-        if block.memory != placed.memory || !block.free(placed.offset, placed.size) {
+        let range = match self.slabs.give_back(placed)? {
+            slab::Back::Kept => {
+                self.needed -= placed.need;
+                return Ok(None);
+            }
+            slab::Back::Emptied(range) => range,
+            slab::Back::NotASlot => *placed,
+        };
+        let block = self.blocks.get_mut(&range.key).ok_or(())?;
+        if block.memory != range.memory || !block.free(range.offset, range.size) {
             return Err(());
         }
+        self.needed -= placed.need;
         if !block.is_empty() {
             return Ok(None);
         }
         self.freed += 1;
-        Ok(self.blocks.remove(&placed.key))
+        Ok(self.blocks.remove(&range.key))
+    }
+
+    fn stats(&self) -> Stats {
+        let placed: u64 = self.blocks.values().map(|block| block.allocation.used()).sum();
+        Stats {
+            blocks: self.blocks.len(),
+            bytes: self.bytes(),
+            used: placed - self.slabs.free_bytes(),
+            needed: self.needed,
+            slabs: self.slabs.count(),
+            slab_images: self.slabs.live(),
+            small: self.blocks.values().filter(|block| block.size < BLOCK).count(),
+            made: self.next_id,
+            freed: self.freed,
+        }
     }
 }
 
@@ -354,6 +341,11 @@ pub struct Stats {
     pub blocks: usize,
     pub bytes: u64,
     pub used: u64,
+    /// Bytes the live images asked the driver for: `used` less this is what rounding to a class costs.
+    pub needed: u64,
+    /// Slabs ([`slab`]) and the images in them.
+    pub slabs: usize,
+    pub slab_images: u64,
     /// Blocks smaller than [`BLOCK`] among `blocks` ([`policy`]).
     pub small: usize,
     /// Blocks made and given back since the start.
@@ -363,19 +355,7 @@ pub struct Stats {
 
 /// What the allocator holds right now.
 pub fn stats() -> Stats {
-    let pool = POOL_WAIT.lock(&POOL);
-    Stats {
-        blocks: pool.blocks.len(),
-        bytes: pool.bytes(),
-        used: pool
-            .blocks
-            .values()
-            .map(|block| block.allocation.used())
-            .sum(),
-        small: pool.blocks.values().filter(|block| block.size < BLOCK).count(),
-        made: pool.next_id,
-        freed: pool.freed,
-    }
+    POOL_WAIT.lock(&POOL).stats()
 }
 
 /// The blocks of `memory_type` with a hole big enough for `want` bytes, in the order `order` tries
@@ -431,6 +411,7 @@ fn place_in(pool: &mut Pool, key: Key, want: u64, request: &Request) -> Option<P
         memory: block.memory,
         offset,
         size: want,
+        need: request.size,
     })
 }
 
@@ -442,18 +423,18 @@ fn place_in(pool: &mut Pool, key: Key, want: u64, request: &Request) -> Option<P
 /// blocked by `bufferImageGranularity` is passed over for the next — one
 /// stubborn page does not fail the allocation while another block has room.
 pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Result<Placed, String> {
-    let want = size_class(request.size, CLASS);
     let policy: Policy = policy::current();
+    let want = size_class(policy.ask(request).size, CLASS);
     {
         let mut pool = POOL_WAIT.lock(&POOL);
-        if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request, policy.order) {
+        if let Some(placed) = pool.find(memory_type, request, &policy) {
             return Ok(placed);
         }
     }
     let creating = GATE_WAIT.lock(create_gate_for(memory_type));
     let size = {
         let mut pool = POOL_WAIT.lock(&POOL);
-        if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request, policy.order) {
+        if let Some(placed) = pool.find(memory_type, request, &policy) {
             return Ok(placed);
         }
         policy.block_size(pool.reserved(memory_type), want)
@@ -467,8 +448,11 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
         let _t = BLOCK_ALLOC.time();
         create(device, memory_type, size)?
     };
-    let mut block = Block::new(memory, size);
-    let Some(offset) = block.place(request) else {
+    let mut pool = POOL_WAIT.lock(&POOL);
+    let grown = pool.grow(memory_type, Block::new(memory, size), request, &policy);
+    let Some(placed) = grown else {
+        pool.forget_empty(memory);
+        drop(pool);
         // Release the per-type gate before freeing the rejected driver allocation.
         drop(creating);
         // A block that cannot hold its own first request would be a leak.
@@ -479,8 +463,6 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
             request.alignment
         ));
     };
-    let mut pool = POOL_WAIT.lock(&POOL);
-    let key = pool.insert(memory_type, block);
     tracing::debug!(
         memory_type,
         size,
@@ -488,12 +470,7 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
         blocks = pool.blocks.len(),
         "image block created (VICTORY_IMAGE_BLOCKS=0 allocates per image)"
     );
-    Ok(Placed {
-        key,
-        memory,
-        offset,
-        size: want,
-    })
+    Ok(placed)
 }
 
 /// Gives a placement back, and a block with no live range left with it: a
@@ -543,48 +520,5 @@ fn create(device: &ash::Device, memory_type: u32, size: u64) -> Result<vk::Devic
 }
 
 #[cfg(test)]
-mod gate_tests {
-    use super::*;
-    use ash::vk::Handle as _;
-
-    #[test]
-    fn create_gates_are_independent_per_memory_type() {
-        let g0 = create_gate_for(0);
-        let g1 = create_gate_for(1);
-        assert!(!std::ptr::eq(g0, g1));
-        assert!(std::ptr::eq(g0, create_gate_for(0)));
-        assert!(std::ptr::eq(
-            create_gate_for(vk::MAX_MEMORY_TYPES as u32 + 4),
-            create_gate_for(vk::MAX_MEMORY_TYPES as u32 - 1)
-        ));
-    }
-
-    #[test]
-    fn try_place_existing_picks_tightest_fit_and_skips_other_types() {
-        let mut pool = Pool::default();
-        let k_big = Key { memory_type: 1, id: 0 };
-        let k_tight = Key { memory_type: 1, id: 1 };
-        let k_other = Key { memory_type: 2, id: 2 };
-        let mut big = Block::new(vk::DeviceMemory::from_raw(1), 8 * CLASS);
-        let mut tight = Block::new(vk::DeviceMemory::from_raw(2), 4 * CLASS);
-        let other = Block::new(vk::DeviceMemory::from_raw(3), 2 * CLASS);
-        let req = Request {
-            size: CLASS,
-            alignment: 1,
-            granularity: 1,
-            kind: Kind::Optimal,
-            dedicated_allocation: false,
-            prefers_dedicated: false,
-        };
-        assert!(big.place(&req).is_some());
-        assert!(tight.place(&req).is_some());
-        pool.blocks.insert(k_big, big);
-        pool.blocks.insert(k_tight, tight);
-        pool.blocks.insert(k_other, other);
-
-        let placed = try_place_existing(&mut pool, 1, CLASS, &req, policy::Order::Tightest).expect("placed");
-        assert_eq!(placed.key, k_tight);
-        let placed = try_place_existing(&mut pool, 1, CLASS, &req, policy::Order::Oldest).expect("placed");
-        assert_eq!(placed.key, k_big, "the block made first");
-    }
-}
+#[path = "blocks/gate_tests.rs"]
+mod gate_tests;

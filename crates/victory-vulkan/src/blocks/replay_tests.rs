@@ -49,13 +49,13 @@ enum Op {
 
 /// The run: the load, then streaming with four sweeps. Independent of the policy, so every policy sees
 /// the same images in the same order.
-fn sequence(seed: u64) -> (Vec<Op>, usize) {
+fn sequence(seed: u64, size: fn(&mut Rng) -> u64) -> (Vec<Op>, usize) {
     let mut rng = Rng(seed);
     let mut ops = Vec::new();
     let mut live: BTreeMap<u64, u64> = BTreeMap::new();
     let mut id = 0;
     let mut make = |rng: &mut Rng, live: &mut BTreeMap<u64, u64>, ops: &mut Vec<Op>| {
-        let size = rng.size();
+        let size = size(rng);
         live.insert(id, size);
         ops.push(Op::Make(id, size));
         id += 1;
@@ -98,9 +98,10 @@ struct Cost {
     dead_max: u64,
     dead_end: u64,
     used_end: u64,
+    needed_end: u64,
 }
 
-fn replay(ops: &[Op], loaded: usize, policy: Policy) -> Cost {
+fn replay(ops: &[Op], loaded: usize, policy: Policy, alignment: u64) -> Cost {
     let mut pool = Pool::default();
     let mut at: BTreeMap<u64, Placed> = BTreeMap::new();
     let (mut reserved, mut used) = (0u64, 0u64);
@@ -110,21 +111,19 @@ fn replay(ops: &[Op], loaded: usize, policy: Policy) -> Cost {
             Op::Make(id, size) => {
                 let request = Request {
                     size,
-                    alignment: CLASS,
+                    alignment,
                     granularity: 1024,
                     kind: Kind::Optimal,
                     prefers_dedicated: false,
                     dedicated_allocation: false,
                 };
-                let want = size_class(size, CLASS);
-                let found = try_place_existing(&mut pool, 0, want, &request, policy.order);
-                let placed = found.unwrap_or_else(|| {
-                    let size = policy.block_size(pool.reserved(0), want);
-                    let key = pool.insert(0, Block::new(vk::DeviceMemory::null(), size));
+                let placed = pool.find(0, &request, &policy).unwrap_or_else(|| {
+                    let size = policy.block_size(pool.reserved(0), size_class(policy.ask(&request).size, CLASS));
                     reserved += size;
-                    place_in(&mut pool, key, want, &request).expect("a new block holds its first image")
+                    let block = Block::new(vk::DeviceMemory::null(), size);
+                    pool.grow(0, block, &request, &policy).expect("a new block holds its first image")
                 });
-                used += want;
+                used += placed.size;
                 at.insert(id, placed);
             }
             Op::Free(id) => {
@@ -151,20 +150,21 @@ fn replay(ops: &[Op], loaded: usize, policy: Policy) -> Cost {
         dead_max,
         dead_end: reserved - used,
         used_end: used,
+        needed_end: pool.stats().needed,
     }
 }
 
 fn with(small: u64, after: u64, order: Order) -> Policy {
-    Policy { small: small * MIB, after: after * MIB, order }
+    Policy { small: small * MIB, after: after * MIB, order, slabs: false }
 }
 
 /// `--no-capture` prints the table the default was chosen from.
 #[test]
 fn the_default_holds_less_dead_space_for_at_most_twice_the_allocations() {
     for seed in [0x9e37_79b9_7f4a_7c15u64, 0x2545_f491_4f6c_dd1d] {
-        let (ops, loaded) = sequence(seed);
+        let (ops, loaded) = sequence(seed, Rng::size);
         let run = |name: &str, policy: Policy| {
-            let c = replay(&ops, loaded, policy);
+            let c = replay(&ops, loaded, policy, CLASS);
             println!(
                 "{name:<24} made {:3} most {:3} | dead MiB mean {:4} max {:4} end {:4} | used {} MiB",
                 c.made, c.most_blocks, c.dead_mean / MIB, c.dead_max / MIB, c.dead_end / MIB, c.used_end / MIB
@@ -197,4 +197,47 @@ fn the_switches_are_read_and_a_small_block_still_holds_the_largest_shared_image(
     assert_eq!(p.block_size(1024 * MIB - 1, CLASS), BLOCK);
     assert_eq!(p.block_size(1024 * MIB, CLASS), 128 * MIB);
     assert_eq!(p.block_size(1024 * MIB, BLOCK), BLOCK, "a request larger than the block");
+}
+
+/// Sizes of the textures w320..w352 made: 3,205 lines of their logs (every 1000th image), each with its
+/// whole mip chain in 64 B x 8 row tiles. The driver's own figure is not in any log.
+fn logged_size(rng: &mut Rng) -> u64 {
+    const KIB_AND_COUNT: [(u64, u64); 15] = [
+        (4, 524), (8, 863), (12, 77), (16, 758), (20, 18), (24, 347), (36, 7), (48, 240), (68, 5),
+        (88, 108), (132, 5), (176, 120), (344, 42), (688, 70), (1368, 14),
+    ];
+    let mut at = rng.below(KIB_AND_COUNT.iter().map(|(_, n)| n).sum());
+    for (kib, n) in KIB_AND_COUNT {
+        if at < n {
+            return kib * KIB - 512;
+        }
+        at -= n;
+    }
+    unreachable!()
+}
+
+/// `--no-capture` prints what the slabs are worth on those sizes.
+#[test]
+fn slabs_hold_the_logged_textures_with_a_tenth_of_rounding() {
+    for seed in [0x9e37_79b9_7f4a_7c15u64, 0x2545_f491_4f6c_dd1d] {
+        let (ops, loaded) = sequence(seed, logged_size);
+        let run = |name: &str, policy: Policy, alignment: u64| {
+            let c = replay(&ops, loaded, policy, alignment);
+            println!(
+                "{name:<22} blocks {:3} | reserved MiB {:4} | in use {:4} | asked for {:4} | dead mean {:3} max {:3}",
+                c.made, (c.used_end + c.dead_end) / MIB, c.used_end / MIB, c.needed_end / MIB, c.dead_mean / MIB, c.dead_max / MIB
+            );
+            c
+        };
+        let slabs = Policy::DEFAULT.with_slabs(Some("1"));
+        let old = run("off", Policy::DEFAULT, 1024);
+        let new = run("slabs", slabs, 1024);
+        assert_eq!(new.needed_end, old.needed_end, "the same images");
+        assert!(10 * new.used_end <= 11 * new.needed_end, "rounding: {new:?}");
+        assert!(new.used_end + new.dead_end + (1536 << 20) < old.used_end + old.dead_end, "{new:?} against {old:?}");
+        assert!(new.made <= 48, "no more allocations than a run makes today: {new:?}");
+        // A driver that wants 64 KiB alignment for everything: nothing gained, nothing lost.
+        let (off, on) = (run("off, 64 KiB aligned", Policy::DEFAULT, CLASS), run("slabs, 64 KiB aligned", Policy { slabs: true, ..Policy::DEFAULT }, CLASS));
+        assert_eq!((on.made, on.used_end, on.dead_end), (off.made, off.used_end, off.dead_end));
+    }
 }

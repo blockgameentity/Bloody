@@ -236,7 +236,7 @@ pub fn admits_for_frame(frame: u64, bytes: u64) -> bool {
 
 /// The shared image blocks (`crate::blocks`) beside the driver's usage figure: what they reserve,
 /// what images hold of it, and the difference, which no per-image ledger sees.
-fn block_fields(stats: crate::blocks::Stats) -> [(&'static str, u64); 7] {
+fn block_fields(stats: crate::blocks::Stats) -> [(&'static str, u64); 11] {
     [
         ("image_block_count", stats.blocks as u64),
         ("image_block_bytes", stats.bytes),
@@ -245,6 +245,10 @@ fn block_fields(stats: crate::blocks::Stats) -> [(&'static str, u64); 7] {
         ("image_block_small_count", stats.small as u64),
         ("image_block_made", stats.made),
         ("image_block_freed", stats.freed),
+        ("image_block_needed_bytes", stats.needed),
+        ("image_block_rounding_bytes", stats.used.saturating_sub(stats.needed)),
+        ("image_block_slabs", stats.slabs as u64),
+        ("image_block_slab_images", stats.slab_images),
     ]
 }
 
