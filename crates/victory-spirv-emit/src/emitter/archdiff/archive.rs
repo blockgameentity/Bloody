@@ -41,30 +41,41 @@ pub fn compute(data: &[u8], filter: &str, limit: usize) -> Vec<Entry> {
     // `ARCHDIFF_HASH=<hex>[,<hex>...]`: only containers whose content hash starts so.
     let hashes: Option<Vec<String>> =
         std::env::var("ARCHDIFF_HASH").ok().map(|v| v.split(',').map(str::to_owned).collect());
-    let mut out = Vec::new();
-    for record in sgd5::records(data) {
-        let Some(name) = record.name else { continue };
-        if !name.contains(filter) {
-            continue;
-        }
-        let Some(bytes) = record.unpack() else { continue };
+    // `ARCHDIFF_SHARD=i/n`: every n-th record, from the i-th.
+    let (first, step) = std::env::var("ARCHDIFF_SHARD")
+        .ok()
+        .and_then(|v| v.split_once('/').and_then(|(i, n)| Some((i.parse().ok()?, n.parse().ok()?))))
+        .unwrap_or((0usize, 1usize));
+    let entry = |record: sgd5::Record<'_>| {
+        let name = record.name.filter(|n| n.contains(filter))?;
+        let bytes = record.unpack()?;
         let hash = hash16(&bytes);
         if hashes.as_ref().is_some_and(|h| !h.iter().any(|x| hash.starts_with(x.as_str()))) {
+            return None;
+        }
+        let container = Container::parse(&bytes).ok()?;
+        let programs = native_programs(container.part(FourCC::DXIL)?.data).ok()?;
+        let program = programs.into_iter().find(|p| p.stage == stage)?;
+        let program = if std::env::var_os("ARCHDIFF_PS_AS_CS").is_some() { ps_as_cs(program) } else { program };
+        Some(Entry { name: name.to_owned(), hash, program })
+    };
+    let records = sgd5::records(data).skip(first).step_by(step.max(1));
+    if limit == usize::MAX {
+        use rayon::prelude::*;
+        let records: Vec<_> = records.collect();
+        let mut out: Vec<Entry> = records.into_par_iter().filter_map(entry).collect();
+        out.drain(..skip.min(out.len()));
+        return out;
+    }
+    let mut out = Vec::new();
+    for e in records.filter_map(entry) {
+        if skip > 0 {
+            skip -= 1;
             continue;
         }
-        let Ok(container) = Container::parse(&bytes) else { continue };
-        let Some(dxil) = container.part(FourCC::DXIL) else { continue };
-        let Ok(programs) = native_programs(dxil.data) else { continue };
-        if let Some(program) = programs.into_iter().find(|p| p.stage == stage) {
-            if skip > 0 {
-                skip -= 1;
-                continue;
-            }
-            let program = if std::env::var_os("ARCHDIFF_PS_AS_CS").is_some() { ps_as_cs(program) } else { program };
-            out.push(Entry { name: name.to_owned(), hash, program });
-            if out.len() >= limit {
-                break;
-            }
+        out.push(e);
+        if out.len() >= limit {
+            break;
         }
     }
     out

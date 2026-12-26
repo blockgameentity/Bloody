@@ -169,7 +169,7 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       `ds_or` raced between the halves); in other blocks still only with `VICTORY_LDS_NO_SKIP=1`. And `VICTORY_MASK_LANE_BITS` (default on) handles EXEC halves written from
       registers and 64-bit constants whose dwords differ.
     - `VICTORY_LANE_FF1_REUSE`, `VICTORY_LANE_UNIFORM`, `VICTORY_INLOOP_RESOLVE_LCA` = `auto` (2026-12-26, off, no A/B yet): on only in programs where one
-      exchanged wave mask answers three or more later ones (`3971f541`). `docs/status/lane-auto-2026-12-26.md`.
+      exchanged wave mask answers three or more later ones: 8 of 1,021 compute programs, 39 barriers fewer. `docs/status/lane-auto-2026-12-26.md`.
     - `VICTORY_LANE_EXACT_WAVES`: the exact plan for k x 64-thread groups (tiled shadow writers).
     - `VICTORY_LDS_BARRIER_UNIFORM`.
     - `VICTORY_INTERP_F16`: `v_interp_p2_f16` writes an f16 into op_sel[3]'s half.
@@ -436,7 +436,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   Needs a warm; read the `mesh` column of `scripts/repeat-probe`. archdiff with the flat guard: `VICTORY_GUARD_FLAT=1 VICTORY_GUARD_TABLE_REGS=1`, `ARCHDIFF_FLAT_HOLES=<n>` refuses pages,
   `ARCHDIFF_SWITCH_ON=<value>` is the A/B of a switch that is off by default.
 - **Indexed register moves (2026-12-26, `VICTORY_MOVREL_NARROW=1`, off, keyed; never run on a device).** `v_movrels/v_movreld` chose among every register up to the program's last, in a loop over the lanes' indices.
-  With the switch each lane uses its own index at once (`movrel_own.rs`) and only registers the index can name stay (`movrel_range.rs`). For `61cbb9df` CS_PrescalarizeLightLoop: 12 of 33 by hand proof.
+  With the switch each lane uses its own index at once (`movrel_own.rs`) and only registers the index can name stay (`movrel_range.rs`). `61cbb9df` CS_PrescalarizeLightLoop: 12 of 33 registers, 142 -> 100 selects, both lane loops gone; needs a warm.
+- **What a keyed switch changes in the archive (2026-12-26):** `CENSUS_OFF='VAR=0' CENSUS_ON='VAR=1' cargo nextest run -p victory-spirv-emit --lib switch_census --no-capture` lists every program it changes with
+  its counts, `spirv-val`, old against new on seeded workgroups and against the console. `CENSUS_CODE=0..12000` leaves the giants out; more switches at the top of `archdiff/tests_switch_census.rs`.
 - **Refused loads read a zero page, and compares with a known answer are gone (2026-12-25, `VICTORY_ZERO_REDIRECT`, `VICTORY_KNOWN_RANGE`, default on, keyed;
   `VICTORY_SPILL_LANES` and `VICTORY_IMAGE_QUERY_NESTED` are on now too).** ~7 % less machine code in the heavy kernels; frame time not proved (one load, void). Which other
   switches were priced and left off: `docs/status/zero-redirect-known-range-2026-12-25.md`.
