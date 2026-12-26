@@ -1,0 +1,416 @@
+use super::{This, record};
+use victory_vulkan::stream::Command;
+
+/// `Draw(vertices, instances, first, first_instance)`.
+pub(super) fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    crate::screen::note_draw();
+    // A zero-area pass looks like a draw whose shader writes nothing.
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::warn!(
+                vertices,
+                instances,
+                first,
+                area = ?crate::target::last_pass_area(),
+                "a draw is recorded"
+            );
+        }
+    }
+    if crate::taint::skip_draw(this as usize) {
+        return;
+    }
+    super::state::flush_roots(this, false);
+    crate::devmem::on_draw(this as usize);
+    crate::placement::on_draw(this as usize);
+    if crate::phys::vram_shadow::audit::consumers_active() {
+        crate::phys::vram_shadow::audit::on_draw(this as usize, "draw");
+    }
+    record(
+        this,
+        Command::Draw {
+            vertex_count: vertices,
+            instance_count: instances,
+            first_vertex: first,
+            first_instance,
+        },
+    );
+    crate::settled_movie::after_quad(this, vertices, instances);
+    crate::skin_alloc::on_draw(this);
+    crate::img_dump::after_work(this, false, record);
+}
+
+/// `DrawIndexed(indices, instances, first, base, first_instance)`.
+pub(super) fn draw_indexed(
+    this: This,
+    indices: u32,
+    instances: u32,
+    first: u32,
+    base: i32,
+    first_instance: u32,
+) {
+    crate::screen::note_draw();
+    if crate::taint::skip_draw(this as usize) {
+        return;
+    }
+    super::state::flush_roots(this, false);
+    crate::devmem::on_draw(this as usize);
+    crate::placement::on_draw(this as usize);
+    if crate::phys::vram_shadow::audit::consumers_active() {
+        crate::phys::vram_shadow::audit::on_draw(this as usize, "draw_indexed");
+    }
+    record(
+        this,
+        Command::DrawIndexed {
+            index_count: indices,
+            instance_count: instances,
+            first_index: first,
+            vertex_offset: base,
+            first_instance,
+        },
+    );
+    crate::settled_movie::after_quad(this, indices, instances);
+    crate::skin_alloc::on_draw(this);
+    crate::img_dump::after_work(this, false, record);
+}
+
+/// `Dispatch(x, y, z)`.
+pub(super) fn dispatch(this: This, x: u32, y: u32, z: u32) {
+    if crate::compute_hooks::dead(this as usize) {
+        return;
+    }
+    // audit, devmem, taint, then the census (it reuses the taint walk, `VICTORY_CENSUS_HANDOFF`), skin alloc: `compute_hooks`.
+    crate::compute_hooks::run(this as usize, true);
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_HOOKS);
+    let sets = super::state::flush_roots_cmd(this, true);
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_ROOTS);
+    let hint = crate::dispatch_hint::hint(this as usize, None);
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_DISPATCH_HINT);
+    if let Some(mut list) = super::vulkan(this) {
+        let stream = list.stream_mut();
+        if let Some(sets) = sets {
+            stream.push(sets);
+        }
+        if let Some(hint) = hint {
+            stream.push(hint);
+        }
+        stream.push(Command::Dispatch { x, y, z });
+    }
+    crate::img_dump::after_work(this, true, record);
+}
+
+/// `DispatchMesh(x, y, z)` / `DispatchMeshX(x, 1, 1)`.
+pub(super) fn draw_mesh_tasks(this: This, x: u32, y: u32, z: u32) {
+    if crate::taint::skip_draw(this as usize) {
+        return;
+    }
+    super::state::flush_roots(this, false);
+    if crate::phys::vram_shadow::audit::consumers_active() {
+        crate::phys::vram_shadow::audit::on_draw(this as usize, "draw_mesh");
+    }
+    if crate::mesh_fallback::enabled() && crate::mesh_fallback::record(this, crate::mesh_fallback::Work::Direct { x, y, z }) {
+        return;
+    }
+    record(this, Command::DrawMeshTasks { x, y, z });
+    crate::skin_alloc::on_draw(this);
+    crate::img_dump::after_work(this, false, record);
+}
+
+/// Pushes a multi-dispatch indirect run under a single `list.vulkan` lock acquisition.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_dispatch_indirect_run(
+    this: This,
+    sets: Option<Command>,
+    buf: u64,
+    base_offset: u64,
+    address: u64,
+    stride: u32,
+    max: u32,
+) {
+    use victory_vulkan::stream::handles::buffer;
+    let off_of = |i: u32| u64::from(i) * u64::from(stride);
+    // Before the lock: a hint walks the root tables, under locks of its own.
+    let hints: smallvec::SmallVec<[Option<Command>; 4]> =
+        (0..max).map(|i| crate::dispatch_hint::hint(this as usize, Some(address + off_of(i)))).collect();
+    if let Some(mut list) = super::vulkan(this) {
+        let stream = list.stream_mut();
+        if let Some(sets) = sets {
+            stream.push(sets);
+        }
+        for (i, hint) in (0..max).zip(hints) {
+            let off = off_of(i);
+            if let Some(hint) = hint {
+                stream.push(hint);
+            }
+            stream.push(Command::DispatchIndirect {
+                buffer: buffer(buf),
+                offset: base_offset + off,
+            });
+        }
+    }
+}
+
+/// `ExecuteIndirect` on Vulkan for single-argument `Draw` (0), `DrawIndexed`
+/// (1), `Dispatch` (2 / 105), and `DispatchMesh` (10) signatures.
+pub(super) fn execute_indirect(
+    this: This,
+    kind: u32,
+    stride: u32,
+    max: u32,
+    address: u64,
+    counter: Option<u64>,
+) -> bool {
+    use victory_vulkan::stream::handles::buffer;
+    let counted = counter.is_some();
+    let (min_bytes, ok) = match kind {
+        0 => (16u64, max == 1 || stride == 16),
+        1 => (20u64, max == 1 || stride == 20),
+        2 | 105 => (12u64, !counted && (max == 1 || (stride >= 12 && stride % 4 == 0))),
+        10 => (12u64, max == 1 || stride == 12),
+        _ => return false,
+    };
+    if !ok {
+        return false;
+    }
+    if max == 0 {
+        return true;
+    }
+    let needed = if max == 1 {
+        min_bytes
+    } else {
+        u64::from(max - 1)
+            .saturating_mul(u64::from(stride))
+            .saturating_add(min_bytes)
+    };
+    // Must run even when `!vram_tiles::owns`: `keep_whole` calls `vram_shadow::check_view` first.
+    crate::phys::vram_tiles::keep_whole(address, needed);
+    if crate::phys::vram_shadow::audit::consumers_active() {
+        crate::phys::vram_shadow::audit::on_indirect(this as usize, kind, address, needed, counter);
+    }
+    super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
+    let Some(args) = crate::resource::device_span_for(address, needed) else {
+        return false;
+    };
+    if args.1 % 4 != 0 || args.2 < needed {
+        return false;
+    }
+    let count_span = match counter {
+        Some(addr) => {
+            let Some(span) = crate::resource::device_span_for(addr, 4) else {
+                return false;
+            };
+            if span.1 % 4 != 0 || span.2 < 4 {
+                return false;
+            }
+            Some(span)
+        }
+        None => None,
+    };
+    super::ei_phase::mark(super::ei_phase::Phase::Spans);
+    victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_SPANS);
+    match kind {
+        0 => {
+            let sets = super::state::flush_roots_cmd(this, false);
+            super::ei_phase::mark(super::ei_phase::Phase::Flush);
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
+            let cmd = match count_span {
+                Some(c) => Command::DrawIndirectCount {
+                    buffer: buffer(args.0),
+                    offset: args.1,
+                    count_buffer: buffer(c.0),
+                    count_offset: c.1,
+                    max_count: max,
+                },
+                None => Command::DrawIndirect {
+                    buffer: buffer(args.0),
+                    offset: args.1,
+                    count: max,
+                },
+            };
+            if let Some(mut list) = super::vulkan(this) {
+                let stream = list.stream_mut();
+                if let Some(sets) = sets {
+                    stream.push(sets);
+                }
+                stream.push(cmd);
+            }
+            true
+        }
+        1 => {
+            let sets = super::state::flush_roots_cmd(this, false);
+            super::ei_phase::mark(super::ei_phase::Phase::Flush);
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
+            let cmd = match count_span {
+                Some(c) => Command::DrawIndexedIndirectCount {
+                    buffer: buffer(args.0),
+                    offset: args.1,
+                    count_buffer: buffer(c.0),
+                    count_offset: c.1,
+                    max_count: max,
+                },
+                None => Command::DrawIndexedIndirect {
+                    buffer: buffer(args.0),
+                    offset: args.1,
+                    count: max,
+                },
+            };
+            if let Some(mut list) = super::vulkan(this) {
+                let stream = list.stream_mut();
+                if let Some(sets) = sets {
+                    stream.push(sets);
+                }
+                stream.push(cmd);
+            }
+            true
+        }
+        2 | 105 => {
+            let sets = super::state::flush_roots_cmd(this, true);
+            super::ei_phase::mark(super::ei_phase::Phase::Flush);
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
+            if max == 1 {
+                let hint = crate::dispatch_hint::hint(this as usize, Some(address));
+                if let Some(mut list) = super::vulkan(this) {
+                    let stream = list.stream_mut();
+                    if let Some(sets) = sets {
+                        stream.push(sets);
+                    }
+                    if let Some(hint) = hint {
+                        stream.push(hint);
+                    }
+                    stream.push(Command::DispatchIndirect {
+                        buffer: buffer(args.0),
+                        offset: args.1,
+                    });
+                }
+            } else {
+                push_dispatch_indirect_run(this, sets, args.0, args.1, address, stride, max);
+            }
+            true
+        }
+        10 => {
+            let sets = super::state::flush_roots_cmd(this, false);
+            super::ei_phase::mark(super::ei_phase::Phase::Flush);
+            victory_core::critpath::record_part(victory_core::critpath::event::FAM_INDIRECT_FLUSH);
+            if crate::mesh_fallback::enabled() {
+                if let Some(sets) = sets {
+                    record(this, sets);
+                }
+                // One scratch region per draw: each command of the run is its own dispatch and draw.
+                // A GPU-side count is only taken for one command: past the count the arguments are
+                // whatever the producer left.
+                if (count_span.is_some() && max > 1) || max > 64 {
+                    tracing::warn!(max, counted = count_span.is_some(), "an indirect mesh draw run is too long for the compute fallback: dropped");
+                    return true;
+                }
+                for i in 0..max {
+                    let offset = args.1 + u64::from(i) * u64::from(stride);
+                    crate::mesh_fallback::record(this, crate::mesh_fallback::Work::Indirect { buffer: args.0, offset });
+                }
+                return true;
+            }
+            let cmd = match count_span {
+                Some(c) => Command::DrawMeshTasksIndirectCount {
+                    buffer: buffer(args.0),
+                    offset: args.1,
+                    count_buffer: buffer(c.0),
+                    count_offset: c.1,
+                    max_count: max,
+                },
+                None => Command::DrawMeshTasksIndirect {
+                    buffer: buffer(args.0),
+                    offset: args.1,
+                    count: max,
+                },
+            };
+            if let Some(mut list) = super::vulkan(this) {
+                let stream = list.stream_mut();
+                if let Some(sets) = sets {
+                    stream.push(sets);
+                }
+                stream.push(cmd);
+            }
+            true
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// `CopyBufferRegion`: complete at the console's level once both sides
+/// are host memory, which is exactly what the console's unified memory
+/// makes them — so the stream names the two host addresses as the
+/// buffers they are.
+pub(super) fn copy_buffer(
+    this: This,
+    dst: u64,
+    dst_offset: u64,
+    src: u64,
+    src_offset: u64,
+    size: u64,
+) {
+    use victory_vulkan::stream::handles::buffer;
+    // The stream names Vulkan buffers, and `src`/`dst` are the title's
+    // host addresses: handed over as handles, the driver read them as
+    // buffer objects and the copy engine faulted on a made-up device
+    // address (Xid 31, CE0, FAULT_PDE) with no device loss reported, so
+    // the queue's timeline never moved again. Each side is resolved to the
+    // buffer it lies in, the way a vertex bind is, and a copy that one
+    // side cannot hold is left out rather than sent.
+    if size == 0 {
+        return;
+    }
+    if let Some(at) = src.checked_add(src_offset) {
+        crate::phys::vram_tiles::keep_whole(at, size);
+    }
+    if let Some(at) = dst.checked_add(dst_offset) {
+        crate::phys::vram_tiles_wait::record_list(this as usize, &[(at, size)]);
+        crate::phys::vram_tiles::written::note_range(at, size);
+        crate::phys::vram_tiles::rare::note(&[(at, size)]);
+    }
+    let (Some(from), Some(to)) = (
+        src.checked_add(src_offset).and_then(|at| crate::resource::device_span_for(at, size)),
+        dst.checked_add(dst_offset).and_then(|at| crate::resource::device_span_for(at, size)),
+    ) else {
+        refused_copy("a side is in no mirrored heap or importable range", src, dst, size);
+        return;
+    };
+    if from.2 < size || to.2 < size {
+        refused_copy("a side's buffer ends before the copy does", src, dst, size);
+        return;
+    }
+    if from.0 == to.0
+        && from.1 < to.1.saturating_add(size)
+        && to.1 < from.1.saturating_add(size)
+    {
+        refused_copy("overlapping copy within one buffer", src, dst, size);
+        return;
+    }
+    record(
+        this,
+        Command::CopyBuffer {
+            src: buffer(from.0),
+            src_offset: from.1,
+            dst: buffer(to.0),
+            dst_offset: to.1,
+            size,
+        },
+    );
+}
+
+/// Says (the first 8, then at powers of two) that a `CopyBufferRegion`
+/// was not sent to the GPU, and why.
+fn refused_copy(why: &'static str, src: u64, dst: u64, size: u64) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            refused = n,
+            src = format_args!("{src:#x}"),
+            dst = format_args!("{dst:#x}"),
+            size,
+            why,
+            "a buffer copy left out of the stream"
+        );
+    }
+}
