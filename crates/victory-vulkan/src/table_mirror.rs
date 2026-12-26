@@ -1,4 +1,4 @@
-//! `VICTORY_TABLE_MIRROR=1` or `=issue` (off by default; [`Mode`]): the stamped root tables of a draw or dispatch,
+//! `VICTORY_TABLE_MIRROR=1`, `=issue` or `=issue-all` (off by default; [`Mode`]): the stamped root tables of a draw or dispatch,
 //! copied into device-local memory beside the root-parameter slice that names them.
 //!
 //! # Why
@@ -61,13 +61,23 @@ pub enum Mode {
     /// `VICTORY_TABLE_MIRROR=issue`: once, just before the submission that carries the slice is recorded, compute
     /// slices only, the small constant buffers its records name with it (`victory-gpu` `list/table_mirror_issue.rs`).
     Issue,
+    /// `VICTORY_TABLE_MIRROR=issue-all`: [`Mode::Issue`] for graphics slices too. The areas are the same: no more memory.
+    IssueAll,
 }
 
-/// `capture`: a frame capture is on. It finds the tables by the addresses in the slices, which `Issue` has moved by then.
+impl Mode {
+    /// Whether the copy is made when the submission is recorded.
+    pub fn at_issue(self) -> bool {
+        self != Mode::Publish
+    }
+}
+
+/// `capture`: a frame capture is on. It finds the tables by the addresses in the slices, which the issue modes have moved by then.
 fn mode_of(v: Option<&str>, capture: bool) -> Option<Mode> {
     match v.map(str::trim) {
         Some("1") => Some(Mode::Publish),
         Some("issue") if !capture => Some(Mode::Issue),
+        Some("issue-all") if !capture => Some(Mode::IssueAll),
         _ => None,
     }
 }
@@ -89,7 +99,7 @@ pub fn requested() -> bool {
 /// Bytes of one slice's area (`VICTORY_TABLE_MIRROR_AREA`, a multiple of [`ALIGN`], 256..=16384).
 pub fn area_bytes_from_env() -> u32 {
     let asked = std::env::var("VICTORY_TABLE_MIRROR_AREA").ok().and_then(|v| v.trim().parse::<u32>().ok());
-    clamp_area(asked.unwrap_or(if mode() == Some(Mode::Issue) { ISSUE_AREA_BYTES } else { DEFAULT_AREA_BYTES }))
+    clamp_area(asked.unwrap_or(if mode().is_some_and(Mode::at_issue) { ISSUE_AREA_BYTES } else { DEFAULT_AREA_BYTES }))
 }
 
 /// `bytes` rounded up to [`ALIGN`] and held to 256..=16384.
@@ -349,7 +359,10 @@ mod tests {
         assert_eq!(mode_of(Some("0"), false), None);
         assert_eq!(mode_of(Some("1"), true), Some(Mode::Publish));
         assert_eq!(mode_of(Some(" issue "), false), Some(Mode::Issue));
+        assert_eq!(mode_of(Some("issue-all"), false), Some(Mode::IssueAll));
+        assert!(Mode::Issue.at_issue() && Mode::IssueAll.at_issue() && !Mode::Publish.at_issue());
         assert_eq!(mode_of(Some("issue"), true), None, "off in a frame capture");
+        assert_eq!(mode_of(Some("issue-all"), true), None);
     }
 
     #[test]

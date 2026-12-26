@@ -445,7 +445,7 @@ pub(super) fn heap_bounds_relaxed() -> (u64, u64) {
 
 /// Whether `[start, start + len_bytes)` overlaps the published heap range.
 #[inline]
-pub(super) fn overlaps_heap(start: u64, len_bytes: u64) -> bool {
+pub(crate) fn overlaps_heap(start: u64, len_bytes: u64) -> bool {
     let lo = RANGE.0.load(Ordering::Relaxed);
     let hi = RANGE.1.load(Ordering::Relaxed);
     start < hi && start.saturating_add(len_bytes) > lo

@@ -89,6 +89,7 @@ pub(super) fn record(
     let dst_va = at.checked_add(dst.footprint.offset).ok_or("the destination offset overflowed")?;
     crate::phys::vram_tiles_wait::note_view(dst_va, needed);
     crate::phys::vram_tiles::written::note_range(dst_va, needed);
+    crate::gpu_writes::note(dst_va, needed);
     let place = crate::resource::device_span(dst_va)
         .ok_or("the destination is in no mirrored heap or importable range")?;
     if place.2 < needed {

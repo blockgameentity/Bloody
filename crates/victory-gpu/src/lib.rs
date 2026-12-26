@@ -88,6 +88,7 @@ pub(crate) mod dxr_zero;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+mod gpu_writes;
 mod hazard;
 pub(crate) mod frame_dump;
 pub(crate) mod shader_traits;

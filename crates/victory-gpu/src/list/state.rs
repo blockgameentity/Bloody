@@ -352,12 +352,16 @@ pub(super) fn root(this: This, compute: bool, slot: u32, address: u64, is_table:
     }
     crate::probe!("root");
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_OTHER_ROOT_ARGUMENT);
-    if uav && address >= 0x10000 && (crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on()) {
+    if uav
+        && address >= 0x10000
+        && (crate::phys::vram_tiles::written::tracking() || crate::phys::vram_tiles_wait::ledger_on() || crate::gpu_writes::on())
+    {
         // (`maps` directly: the `readable` stage timer costs more than the answer.)
         let len = crate::maps::readable_end(address)
             .map_or(4096, |e| e.saturating_sub(address).min(16 << 20).max(1));
         crate::phys::vram_tiles_wait::record_list(this as usize, &[(address, len)]);
         crate::phys::vram_tiles::written::note_range(address, len);
+        crate::gpu_writes::note(address, len);
     }
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_ROOT_UAV);
     super::root_kinds::note(compute, slot, uav);

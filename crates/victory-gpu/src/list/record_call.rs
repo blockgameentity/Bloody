@@ -365,6 +365,7 @@ pub(super) fn copy_buffer(
     if let Some(at) = dst.checked_add(dst_offset) {
         crate::phys::vram_tiles_wait::record_list(this as usize, &[(at, size)]);
         crate::phys::vram_tiles::written::note_range(at, size);
+        crate::gpu_writes::note(at, size);
         crate::phys::vram_tiles::rare::note(&[(at, size)]);
     }
     let (Some(from), Some(to)) = (

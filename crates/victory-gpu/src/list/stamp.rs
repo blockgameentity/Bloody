@@ -264,6 +264,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
                 crate::phys::vram_tiles_wait::note_view(buf, u64::from(byte_size).max(1));
                 crate::phys::vram_tiles::written::note_range(buf, u64::from(byte_size).max(1));
+                crate::gpu_writes::note(buf, u64::from(byte_size).max(1));
             }
             let addr = if matches!(view, View::Placed(_, res, _) if res[0] != 1) { crate::phys::vram_tiles::without_promotion(|| crate::resource::stamp_device_address(buf, u64::from(byte_size))) } else { crate::resource::stamp_device_address(buf, u64::from(byte_size)) };
             if addr == buf && live_vulkan() { 0 } else { addr }

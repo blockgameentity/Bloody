@@ -71,6 +71,9 @@ pub(crate) extern "win64" fn create_uav(
             }
         }
     }
+    if !counter.is_null() && let Some((at, len)) = crate::resource::buffer_bytes(counter) {
+        crate::gpu_writes::note(at as u64, len);
+    }
     record(handle, view);
 }
 
