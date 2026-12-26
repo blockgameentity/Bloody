@@ -1,44 +1,46 @@
-//! A render target or UAV texture the title has `Map`ped, copied back into its own memory after
-//! the GPU wrote it.
+//! A texture the GPU writes and the title's CPU reads through `Map`, served from a readback buffer.
 //!
 //! On the console the card and the CPU share a texture's memory: the title read-locks its GPU-written
-//! exposure value targets, trail map byte grids, and 1k block a frame later with no fence (vodka
-//! serves the same read locks of this build with readback buffers, `larp-gpu/src/copyback.rs`). Here
-//! the card writes a Vulkan image and `Map` answers with title memory, which holds whatever it held
-//! before.
+//! exposure targets, trail map byte grids and 1k block a frame later with no fence. Here the card
+//! writes a Vulkan image and title memory holds whatever it held before.
 //!
-//! `VICTORY_MAP_READBACK=1` (runtime, default off): a submission that writes such a texture (render
-//! pass color attachment, clear, copy destination, or compute dispatch while the texture is bound as
-//! a UAV) ends with `CopyImageToBuffer` into that memory, ordered before the title's fence like any
-//! other write, and drops the glyph-refresh shadow so the copied bytes are not uploaded back.
+//! `VICTORY_MAP_READBACK` (runtime, default on; `=0` = title memory, writes only counted). The rule is
+//! vodka's (`larp-gpu/src/copyback.rs`, GPL-3.0):
+//! - The first read lock ([`lock`]) of such a texture makes one host-cached buffer, mapped for life.
+//! - Every submission that writes the texture (render pass, clear, copy, or compute dispatch while it
+//!   is bound as a UAV) ends with a copy into that buffer; one written before the buffer existed is
+//!   copied behind the next submission.
+//! - A read lock is answered with the buffer. It never waits: the copies land in place in queue
+//!   order, so the buffer holds the newest finished one (zeros before the first, as fresh memory).
+//! - A lock that may write, a lock at an offset, and anything that is no lock keep title memory. After
+//!   a write lock reads do too, until the card writes the texture again.
 //!
-//! Covered layouts:
-//! - 1x1 2D uncompressed textures (one texel is at offset 0 regardless of console tiling).
-//! - Small linear/pitched 1D or 2D uncompressed textures (<= `MAX_LINEAR_BYTES`, single mip/layer/
-//!   sample) using the console's exact mip-0 pitch and offset from `resource::texture_layout`.
+//! Title memory is never written, so a VRAM tile is not touched and no page fault waits for the card.
 //!
-//! Off, the submissions that would copy are only counted (`map_readback.written*`), which shows
-//! whether the title writes mapped textures by each path.
+//! Covered: 1x1 2D uncompressed textures, and linear 1D/2D ones up to [`MAX_LINEAR_BYTES`] (one mip,
+//! layer and sample) with the console's row pitch. The water's CPU views do not come through `Map`:
+//! the title takes the texture's address itself, which this module cannot see.
 
-use std::sync::Once;
+mod lock;
+
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Once};
 
 use ash::vk;
 use parking_lot::Mutex;
-use victory_vulkan::copy_memory::ImageToBuffer;
+use victory_vulkan::copy_memory::{ImageToBuffer, Staging};
 use victory_vulkan::stream::{Command, Stream, handles};
 
 use crate::object::This;
 
-/// Textures remembered at once; 1x1 targets are never evicted by non-1x1 linear textures.
+/// Textures served at once; more keep title memory (`map_readback.full`).
 const MOST: usize = 64;
-/// Upper bound on linear/pitched mapped texture readbacks (excludes large CPU-written caches such
-/// as Scaleform's 2048x2048 glyph atlas).
-pub(crate) const MAX_LINEAR_BYTES: u64 = 64 * 1024;
+/// Largest linear texture read back. A read lock names it, so a big cache the CPU writes is not one.
+pub(crate) const MAX_LINEAR_BYTES: u64 = 4 << 20;
 
-static MAPPED: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
-/// `MAPPED.len()`, so a submission with nothing to do takes no lock.
-static HELD: AtomicUsize = AtomicUsize::new(0);
+static HELD: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+/// `HELD.len()`, so a submission with nothing to do takes no lock.
+static COUNT: AtomicUsize = AtomicUsize::new(0);
 static NOTED: AtomicU64 = AtomicU64::new(0);
 static NOTED_LINEAR: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -47,7 +49,14 @@ static WRITTEN_CLEAR: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_COPY: AtomicU64 = AtomicU64::new(0);
 static WRITTEN_UAV: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
-static NO_PLACE: AtomicU64 = AtomicU64::new(0);
+static MAP_BUFFER: AtomicU64 = AtomicU64::new(0);
+static MAP_TITLE: AtomicU64 = AtomicU64::new(0);
+static MAP_WRITE: AtomicU64 = AtomicU64::new(0);
+static MAP_NO_LOCK: AtomicU64 = AtomicU64::new(0);
+static MAP_OFFSET: AtomicU64 = AtomicU64::new(0);
+static MAP_SHAPE: AtomicU64 = AtomicU64::new(0);
+static FULL: AtomicU64 = AtomicU64::new(0);
+static NO_BUFFER: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     for (name, v) in [
@@ -59,7 +68,16 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("map_readback.written_copy", &WRITTEN_COPY),
         ("map_readback.written_uav", &WRITTEN_UAV),
         ("map_readback.copied", &COPIED),
-        ("map_readback.no_place", &NO_PLACE),
+        // Maps of textures the GPU may write, by answer: the buffer; title memory because the GPU
+        // has not written it, the lock may write, it is no lock, it has an offset, or its shape.
+        ("map_readback.map_buffer", &MAP_BUFFER),
+        ("map_readback.map_title", &MAP_TITLE),
+        ("map_readback.map_write", &MAP_WRITE),
+        ("map_readback.map_no_lock", &MAP_NO_LOCK),
+        ("map_readback.map_offset", &MAP_OFFSET),
+        ("map_readback.map_shape", &MAP_SHAPE),
+        ("map_readback.full", &FULL),
+        ("map_readback.no_buffer", &NO_BUFFER),
     ] {
         out.push((name.to_owned(), v.load(Relaxed)));
     }
@@ -67,7 +85,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
 
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_READBACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAP_READBACK").is_none_or(|v| v != "0"))
 }
 
 /// The shape of a resource, as far as this module reads it.
@@ -88,10 +106,10 @@ pub(crate) struct CopySpec {
     pub extent: (u32, u32),
     /// Buffer row length in texels (`0` when tightly packed).
     pub row_length: u32,
-    /// Offset of mip 0 from the texture's title base address.
-    pub src_offset: u64,
     /// Minimum bytes required in the destination buffer span for `vkCmdCopyImageToBuffer`.
     pub bytes: u64,
+    /// Bytes of one texel.
+    pub texel: u64,
     pub is_one_by_one: bool,
 }
 
@@ -135,11 +153,10 @@ pub(crate) fn eligible(shape: Shape) -> Option<u64> {
     }
 }
 
-/// Copy geometry for a small linear/pitched 1D or 2D uncompressed texture.
+/// Copy geometry (rows at the console's pitch, mip 0 at the start) for a small linear/pitched 1D or 2D uncompressed texture.
 pub(crate) fn eligible_linear(
     shape: Shape,
     pitch_bytes: u64,
-    mip0_offset: u64,
     is_linear: bool,
 ) -> Option<CopySpec> {
     const TEXTURE_1D: u32 = 2;
@@ -163,113 +180,191 @@ pub(crate) fn eligible_linear(
     let rl_texels = victory_vulkan::copy_memory::row_length(row_pitch, texel_bytes, 1, width)?;
     let row_length = if row_pitch == tight_row { 0 } else { rl_texels };
     let bytes = u64::from(height - 1).checked_mul(row_pitch)?.checked_add(tight_row)?;
-    if bytes == 0 || bytes > MAX_LINEAR_BYTES || mip0_offset.checked_add(bytes).is_none() {
+    if bytes == 0 || bytes > MAX_LINEAR_BYTES {
         return None;
     }
     Some(CopySpec {
         extent: (width, height),
         row_length,
-        src_offset: mip0_offset,
         bytes,
+        texel: texel_bytes,
         is_one_by_one: width == 1 && height == 1,
     })
 }
 
 /// Resolves the readback copy spec for `shape` and its full `ResourceDesc`.
-fn copy_spec(shape: Shape, desc: Option<&crate::resource::ResourceDesc>) -> Option<CopySpec> {
+fn copy_spec(shape: Shape, desc: &crate::resource::ResourceDesc) -> Option<CopySpec> {
     if let Some(bytes) = eligible(shape) {
         return Some(CopySpec {
             extent: (1, 1),
             row_length: 0,
-            src_offset: 0,
             bytes,
+            texel: bytes,
             is_one_by_one: true,
         });
     }
-    let desc = desc?;
     let layout = crate::resource::texture_layout(desc)?;
     let plane = layout.planes.first()?;
     let is_linear = plane.layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
     let mip0 = plane.layout.mips.first()?;
-    eligible_linear(shape, u64::from(mip0.pitch), mip0.offset, is_linear)
+    eligible_linear(shape, u64::from(mip0.pitch), is_linear)
 }
 
-/// Inserts `(key, is_one_by_one)` without letting non-1x1 entries evict 1x1 exposure targets.
-fn remember(list: &mut Vec<(usize, bool)>, key: usize, is_one_by_one: bool) -> bool {
-    if list.iter().any(|&(k, _)| k == key) {
-        return false;
+/// The buffer of a served texture.
+#[derive(Clone)]
+struct Buffer {
+    raw: u64,
+    /// Where the title reads it.
+    at: usize,
+    _keep: Option<Arc<Staging>>,
+}
+
+impl Buffer {
+    fn new(device: &victory_vulkan::device::Device, bytes: u64) -> Option<Buffer> {
+        let staging = match Staging::new(device, bytes) {
+            Ok(staging) => Arc::new(staging),
+            Err(error) => {
+                tracing::warn!(bytes, error, "no readback buffer for a mapped texture: it keeps title memory");
+                return None;
+            }
+        };
+        let at = staging.zeroed()?;
+        Some(Buffer { raw: vk::Handle::as_raw(staging.buffer()), at: at.as_ptr() as usize, _keep: Some(staging) })
     }
-    if list.len() == MOST {
-        if let Some(evict) = list.iter().position(|&(_, one)| !one) {
-            list.remove(evict);
-        } else {
-            list.remove(0);
+}
+
+/// A texture the title read-locked.
+struct Entry {
+    key: usize,
+    spec: CopySpec,
+    /// `None` with the switch off, or refused by the driver.
+    buffer: Option<Buffer>,
+    /// The buffer is the answer: a copy is recorded, or the GPU wrote the texture and one is `owed`.
+    fresh: bool,
+    /// Copy behind the next submission whether or not that one writes the texture.
+    owed: bool,
+}
+
+/// `Map` of texture `resource` with read range `range` and out pointer `out`: the address to hand the
+/// title in place of the texture's memory, if any. Never waits for the card.
+pub(crate) fn mapped(resource: This, desc: &crate::resource::ResourceDesc, range: u64, out: u64) -> Option<*mut u8> {
+    if !desc.gpu_writable() {
+        return None;
+    }
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| crate::counters::register_provider(fields));
+    let shape = crate::resource::shape(resource)?;
+    let key = resource as usize;
+    let peek = crate::host_os::read_own_memory;
+    let refused = |n: &AtomicU64, why: &str| {
+        if n.fetch_add(1, Relaxed) < 8 {
+            tracing::info!(resource = format_args!("{key:#x}"), ?shape, why, "a texture Map keeps title memory");
+        }
+    };
+    match lock::mode(key, out, peek) {
+        Some(lock::READ) => {}
+        Some(mode) => {
+            title_writes(&mut HELD.lock(), key);
+            refused(&MAP_WRITE, if mode == 2 { "a write lock" } else { "a lock that may write" });
+            return None;
+        }
+        None => {
+            refused(&MAP_NO_LOCK, "no lock of this texture");
+            return None;
         }
     }
-    list.push((key, is_one_by_one));
+    if lock::begin(range, peek) != 0 {
+        refused(&MAP_OFFSET, "a read lock at an offset");
+        return None;
+    }
+    let Some(spec) = copy_spec(shape, desc) else {
+        refused(&MAP_SHAPE, "a read lock of a shape not copied back");
+        return None;
+    };
+    let known = HELD.lock().iter().any(|e| e.key == key);
+    if !known {
+        // Made outside the lock: a submission must not wait for an allocation.
+        // One the driver refused is not asked for again: the texture stays with title memory.
+        let buffer = if on() { Buffer::new(crate::record::shared_if_open()?.device(), spec.bytes) } else { None };
+        if on() && buffer.is_none() {
+            NO_BUFFER.fetch_add(1, Relaxed);
+        }
+        let written = drawn(resource);
+        let entry = Entry { key, spec, buffer, fresh: written, owed: written };
+        if !remember(&mut HELD.lock(), entry) {
+            refused(&FULL, "too many mapped textures");
+            return None;
+        }
+        let n = if spec.is_one_by_one { &NOTED } else { &NOTED_LINEAR };
+        if n.fetch_add(1, Relaxed) < 8 {
+            tracing::info!(resource = format_args!("{key:#x}"), ?shape, ?spec, "the title read-locks a GPU texture");
+        }
+    }
+    let at = answer(&HELD.lock(), key);
+    if at.is_some() { &MAP_BUFFER } else { &MAP_TITLE }.fetch_add(1, Relaxed);
+    at.map(|at| at as *mut u8)
+}
+
+/// Whether the card has written `resource`'s image, and the image is not a copy of title memory.
+fn drawn(resource: This) -> bool {
+    crate::target::handles(resource).is_some_and(|(image, ..)| {
+        victory_vulkan::target_layout::get(handles::image(image)) != vk::ImageLayout::UNDEFINED
+    }) && !crate::target::made_from_memory(resource)
+}
+
+/// Where a read of `key` goes, `None` for title memory.
+fn answer(held: &[Entry], key: usize) -> Option<usize> {
+    let entry = held.iter().find(|e| e.key == key && e.fresh)?;
+    Some(entry.buffer.as_ref()?.at)
+}
+
+/// The CPU may write `key`: title memory is the newer of the two until the card writes again.
+fn title_writes(held: &mut [Entry], key: usize) {
+    if let Some(entry) = held.iter_mut().find(|e| e.key == key) {
+        (entry.fresh, entry.owed) = (false, false);
+    }
+}
+
+/// False when there is no room. A texture another thread added first keeps its entry.
+fn remember(held: &mut Vec<Entry>, entry: Entry) -> bool {
+    if held.iter().any(|e| e.key == entry.key) {
+        return true;
+    }
+    if held.len() >= MOST {
+        return false;
+    }
+    held.push(entry);
+    COUNT.store(held.len(), Relaxed);
     true
 }
 
-/// The title `Map`ped `resource`.
-pub(crate) fn note_map(resource: This, shape: Shape) {
-    let desc = if eligible(shape).is_none() {
-        crate::resource::texture_memory(resource).map(|(_, d)| d)
-    } else {
-        None
-    };
-    let Some(spec) = copy_spec(shape, desc.as_ref()) else {
-        return;
-    };
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| crate::counters::register_provider(fields));
-    let mut mapped = MAPPED.lock();
-    let key = resource as usize;
-    if !remember(&mut mapped, key, spec.is_one_by_one) {
-        return;
-    }
-    HELD.store(mapped.len(), Relaxed);
-    if spec.is_one_by_one {
-        if NOTED.fetch_add(1, Relaxed) < 8 {
-            tracing::info!(
-                resource = format_args!("{key:#x}"),
-                ?shape,
-                "the title mapped a 1x1 texture"
-            );
-        }
-    } else if NOTED_LINEAR.fetch_add(1, Relaxed) < 8 {
-        tracing::info!(
-            resource = format_args!("{key:#x}"),
-            ?shape,
-            ?spec,
-            "the title mapped a small linear texture"
-        );
-    }
-}
-
-/// `resource` is released.
+/// `resource` is released: its buffer goes once the submissions that name it are done.
 pub(crate) fn forget(resource: usize) {
-    if HELD.load(Relaxed) == 0 {
+    if COUNT.load(Relaxed) == 0 {
         return;
     }
-    let mut mapped = MAPPED.lock();
-    mapped.retain(|&(k, _)| k != resource);
-    HELD.store(mapped.len(), Relaxed);
+    let gone = {
+        let mut held = HELD.lock();
+        let gone = held.iter().position(|e| e.key == resource).map(|i| held.swap_remove(i));
+        COUNT.store(held.len(), Relaxed);
+        gone
+    };
+    if let Some(buffer) = gone.and_then(|e| e.buffer) {
+        crate::remap::retire(Box::new(buffer));
+    }
 }
 
-/// A mapped texture that has an image: where it is read from and written to.
-#[derive(Clone, Copy, Debug)]
+/// A served texture that has an image: where it is copied from and to.
+#[derive(Clone, Debug)]
 pub(crate) struct Candidate {
     pub key: usize,
     pub image: u64,
     pub format: i32,
-    /// The texture's title memory base address.
-    pub address: u64,
-    /// Offset of mip 0 from `address`.
-    pub src_offset: u64,
-    pub extent: (u32, u32),
-    /// Texels between rows in the destination buffer (`0` for tightly packed).
-    pub row_length: u32,
-    pub bytes: u64,
+    pub spec: CopySpec,
+    /// The buffer copied into; `None` only counts.
+    pub buffer: Option<u64>,
+    /// Copied even when these streams do not write it.
+    pub owed: bool,
     /// Whether this resource was bound as a storage image (UAV) by compute.
     pub uav_written: bool,
 }
@@ -323,28 +418,25 @@ fn written_kinds(streams: &[Stream], candidates: &[Candidate]) -> Vec<WriteMask>
     found
 }
 
-/// Appends to the last stream one copy per candidate the streams write; `place` answers the
-/// `(buffer, offset)` of `bytes` bytes at a title address. Returns the candidates copied.
-pub(crate) fn plan(
-    streams: &mut [Stream],
-    candidates: &[Candidate],
-    copy: bool,
-    place: impl Fn(u64, u64) -> Option<(u64, u64)>,
-) -> Vec<usize> {
+/// Appends to the last stream one copy per candidate that is owed one or that the streams write.
+/// Returns the candidates copied.
+pub(crate) fn plan(streams: &mut [Stream], candidates: &[Candidate]) -> Vec<usize> {
     if candidates.is_empty() || streams.is_empty() {
         return Vec::new();
     }
     let mut commands = Vec::new();
     let mut copied = Vec::new();
     for (c, kind) in candidates.iter().zip(written_kinds(streams, candidates)) {
-        if !kind.any() {
+        if !kind.any() && !c.owed {
             continue;
         }
         // Only color images have a single packed plane matching `CopyImageToBuffer` here.
         if victory_vulkan::format::aspect(handles::format(c.format)) != vk::ImageAspectFlags::COLOR {
             continue;
         }
-        WRITTEN.fetch_add(1, Relaxed);
+        if kind.any() {
+            WRITTEN.fetch_add(1, Relaxed);
+        }
         if kind.contains(WriteMask::RT) {
             WRITTEN_RT.fetch_add(1, Relaxed);
         }
@@ -357,23 +449,13 @@ pub(crate) fn plan(
         if kind.contains(WriteMask::UAV) {
             WRITTEN_UAV.fetch_add(1, Relaxed);
         }
-        if !copy {
-            continue;
-        }
-        let target_addr = c.address.saturating_add(c.src_offset);
-        let Some((buffer, offset)) = place(target_addr, c.bytes) else {
-            NO_PLACE.fetch_add(1, Relaxed);
+        let Some(buffer) = c.buffer else {
             continue;
         };
+        let (image, format) = (handles::image(c.image), handles::format(c.format));
         commands.push(Command::CopyImageToBuffer(
-            ImageToBuffer::rect(
-                handles::image(c.image),
-                handles::format(c.format),
-                c.extent,
-                handles::buffer(buffer),
-                offset,
-            )
-            .row_length(c.row_length),
+            ImageToBuffer::rect(image, format, c.spec.extent, handles::buffer(buffer), 0)
+                .row_length(c.spec.row_length),
         ));
         copied.push(c.key);
     }
@@ -388,42 +470,43 @@ pub(crate) fn plan(
 
 /// Run on every submission's streams, after their passes are recorded.
 pub(crate) fn append(streams: &mut [Stream]) {
-    if HELD.load(Relaxed) == 0 {
+    if COUNT.load(Relaxed) == 0 {
         return;
     }
-    // Held while the resources are read: a release waits in [`forget`].
-    let mapped = MAPPED.lock();
-    let candidates: Vec<Candidate> = mapped
+    // The buffers are kept alive by the clones until the copies are in the streams; from there a
+    // release keeps them until the submission is done ([`forget`]). The title's Maps do not wait for
+    // the walk over the commands.
+    let held: Vec<(usize, CopySpec, Option<Buffer>, bool)> =
+        HELD.lock().iter().map(|e| (e.key, e.spec, e.buffer.clone(), e.owed)).collect();
+    let candidates: Vec<Candidate> = held
         .iter()
-        .filter_map(|&(key, _)| {
-            let (address, desc) = crate::resource::texture_memory(key as This)?;
-            let shape = crate::resource::shape(key as This)?;
-            let spec = copy_spec(shape, Some(&desc))?;
-            let (image, _, format, ..) = crate::target::handles(key as This)?;
-            Some(Candidate {
-                key,
+        .filter_map(|(key, spec, buffer, owed)| {
+            let (image, _, format, ..) = crate::target::handles(*key as This)?;
+            same_texel(handles::format(format), *spec).then(|| Candidate {
+                key: *key,
                 image,
                 format,
-                address: address as u64,
-                src_offset: spec.src_offset,
-                extent: spec.extent,
-                row_length: spec.row_length,
-                bytes: spec.bytes,
-                uav_written: crate::hazard::gpu_written(key),
+                spec: *spec,
+                buffer: buffer.as_ref().map(|b| b.raw),
+                owed: *owed,
+                uav_written: crate::hazard::gpu_written(*key),
             })
         })
         .collect();
-    drop(mapped);
-    let copied = plan(streams, &candidates, on(), |address, bytes| {
-        crate::phys::vram_tiles_wait::note_view(address, bytes);
-        crate::phys::vram_tiles::written::note_range(address, bytes);
-        let (buffer, offset, room) = crate::resource::device_span(address)?;
-        (room >= bytes).then_some((buffer, offset))
-    });
-    for key in copied {
-        // The image is the newer of the two from here on: an image once made from memory is no
-        // longer refreshed from the bytes this copy writes.
-        crate::target::gpu_owns_mapped(key);
+    let copied = plan(streams, &candidates);
+    if !copied.is_empty() {
+        delivered(&mut HELD.lock(), &copied);
+    }
+}
+
+/// Whether the image's texels are as wide as the console's (a stand-in format's may not be).
+fn same_texel(format: vk::Format, spec: CopySpec) -> bool {
+    victory_vulkan::upload::byte_size_3d(format, 1, 1, 1) == Some(spec.texel)
+}
+
+fn delivered(held: &mut [Entry], copied: &[usize]) {
+    for entry in held.iter_mut().filter(|e| copied.contains(&e.key)) {
+        (entry.fresh, entry.owed) = (true, false);
     }
 }
 

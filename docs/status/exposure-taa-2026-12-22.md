@@ -56,6 +56,20 @@ The log names the first eight (`the title mapped a 1x1 texture`).
 
 A/B with `=1`: the exposure over consecutive frames (`--dump-at`), and `PS_ResetExposure`'s target.
 
+## Update 2026-12-26: on by default, through a buffer of our own
+
+- The premise holds. `tex_lock` (rva 0x5121690) passes its 64-byte lock as `Map`'s out pointer, and the exposure
+  reader (rva 0xb96aa0) takes mode 1 (read) locks. Every run w310..w325 counts two such textures, written once a frame
+  by `PS_CalculateExposure`. With title memory as the answer the CPU always read the memory's first content.
+- The copy into title memory is gone: that memory can be a VRAM tile, and the title's read of one waits for the GPU.
+  Each read-locked texture now has a host-cached buffer, filled behind each submission that writes it, and the read
+  `Map` is answered with the buffer. Nothing waits. The rule is vodka's (`larp-gpu/src/copyback.rs`, GPL-3.0).
+- `VICTORY_MAP_READBACK=0` = title memory. CPU-proved only: the design has not run on a device (w236 ran the old copy).
+- Read `map_readback.map_buffer` (reads served), `map_readback.copied` (about `written`), and `map_title`, `map_write`,
+  `map_no_lock`, `map_offset`, `map_shape`, `full`, `no_buffer` for the Maps of GPU textures that keep title memory.
+- Not covered: the water's CPU views (region maps, sets A and B, query targets). The title takes those addresses without
+  `Map`; vodka replaces the title's functions for them.
+
 ## Translator evidence
 
 `ARCHDIFF_WG` ran with no image comparison: an `image_store` was dropped on both sides, so a

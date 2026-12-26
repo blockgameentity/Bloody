@@ -164,6 +164,7 @@ pub(crate) mod shared_bytes;
 pub(crate) mod residency;
 pub(crate) mod shown;
 pub(crate) mod shown_async;
+mod stand_in;
 mod storage;
 pub(crate) mod texsrc;
 pub(crate) mod tex_modes;
@@ -316,7 +317,8 @@ fn image_or_reuse(
         return None;
     }
     let (phys_info, precomputed) = if !TARGETS.contains(key) && crate::resource::at_title_address(resource) {
-        let pre = desc.vulkan_image().ok().map(|d| {
+        let pre = desc.vulkan_image().ok().map(|mut d| {
+            stand_in::apply(device, desc, &mut d);
             let mip0 = victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth)
                 .unwrap_or(0);
             (d, mip0)
@@ -367,7 +369,8 @@ fn create_or_reuse_image(
     let (mut description, mip0_bytes) = match precomputed {
         Some(pair) => pair,
         None => match desc.vulkan_image() {
-            Ok(description) => {
+            Ok(mut description) => {
+                stand_in::apply(device, desc, &mut description);
                 let mip0 = victory_vulkan::upload::byte_size_3d(
                     description.format,
                     description.width,

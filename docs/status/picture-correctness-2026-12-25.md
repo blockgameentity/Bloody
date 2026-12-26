@@ -30,7 +30,7 @@ No game load, no GPU run, no `nvidia-smi`.
 | Descriptor | `LARP_ARRAY_VIEWS` (2D desc -> 2DArray view) | opt-in `draw.rs:309` | none | Open; check if any draw binds 2D to 2DArray |
 | Descriptor | `raw_window` (unaligned structured -> raw + shift) | `descriptor/host.rs:3402` | none | Open |
 | Format | `R32_UINT` <-> `R9G9B9E5` cast | `formatviews.rs` `(42, 67)` | `MUTABLE_FORMAT | EXTENDED_USAGE` + `alias_inherit` | Ported (`target/placed.rs`) |
-| Format | `target_format` stand-ins (86->28, 115->28, 67->10) | `resource.rs:284` | dead stub returning `format`; `supported_usage` strips bits | Gap (0 RT/UAV hits in `w254`; `67` only `gpu_writable=false`) |
+| Format | `target_format` stand-ins (86->28, 115->28, 67->10) | `resource.rs:284` | `target/stand_in.rs`, `VICTORY_FORMAT_STAND_IN=1` (off, 2026-12-26) | Ported, not run. 86 is asked for as a UAV in every run and refused; 67 and 115 were not seen as RT or UAV |
 | Format | `family()` range `(60, 64)` vs `(60, 65)` | `(60, 65)` includes `A8_UNORM` | `(60, 64)` (0 callers) | **Vodka wrong**: DXGI `A8_UNORM` (65) is not in `R8_TYPELESS` (60) family |
 | Blend | `integer_target`, `dual_source`, `CB_BLEND0..7_CONTROL` | `pipeline/host.rs:167` | `VICTORY_INTEGER_BLEND` (on), `dual_source.rs`, `translate.rs` | Ported (`gfx10_blend` matches GFX10 fields) |
 | Depth | `DB_DEPTH_CONTROL` / `STENCIL_CONTROL` / `REFMASK` | `pipeline/host.rs:219` | `depth_stencil.rs` (bit 3 `DEPTH_BOUNDS_ENABLE` ignored) | `depth_bounds` unhooked (`list/state.rs:619`); 0 warnings in `w254` |

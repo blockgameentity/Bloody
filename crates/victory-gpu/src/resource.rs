@@ -173,6 +173,16 @@ impl ResourceDesc {
         self.flags & (1 | 2 | 4) != 0
     }
 
+    /// The console's format number.
+    pub(crate) fn console_format(&self) -> u32 {
+        self.format
+    }
+
+    /// The console's resource flags (1 render target, 2 depth, 4 unordered access).
+    pub(crate) fn console_flags(&self) -> u32 {
+        self.flags
+    }
+
     /// D3D12 resource dimension (`1` = buffer, `2` = 1D, `3` = 2D, `4` = 3D).
     pub(crate) fn dimension(&self) -> u32 {
         self.dimension
@@ -699,29 +709,6 @@ pub(crate) fn pc_format(format: u32) -> u32 {
         other => other,
     }
 }
-
-/// The format of a texture the host GPU renders to or writes as unordered
-/// access, for the title's `format`. The console's GPU does both with the
-/// 16-bit colour formats B5G5R5A1 (86) and B4G4R4A4 (115), and
-/// the title has full-screen targets in both; a host that refuses either use
-/// (NVIDIA) refused the whole texture, so every pass that wrote it drew
-/// nothing. There 8-bit RGBA stands in: the same channels in the same
-/// order, every 4-bit level exact and every 5-bit level within 1/510.
-/// The title also renders to R9G9B9E5 (67), which no PC GPU does: 16-bit
-/// float RGBA stands in, with at least R9G9B9E5's precision and range.
-/// The title's pipelines and views of such targets name the stand-in too
-/// ([`view_format`], the host view checks).
-/// shortcut: copies between such a target and a texture the title fills
-/// itself in the 16-bit format are skipped ([`stands_in`]); convert them
-/// if a pass turns out to need one.
-pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
-    let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
-        return format;
-    };
-    format
-}
-
 
 /// Depth textures the title also asks unordered access for (the console
 /// allows both; the host copy loses the unordered access): how many were
@@ -4087,18 +4074,19 @@ extern "win64" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "win64" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "win64" fn map(this: This, sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    let mut readback = None;
     // A texture the CPU can write: its image is checked against its memory
     // (`target::refresh_mapped`), since no call says when the title writes it.
     if resource(this).desc.dimension != BUFFER {
         crate::target::note_mapped(this as usize);
-        if let Some(shape) = shape(this) {
-            crate::list::map_readback::note_map(this, shape);
+        if sub == 0 {
+            readback = crate::list::map_readback::mapped(this, &resource(this).desc, read as u64, out as u64);
         }
     }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(readback.unwrap_or_else(|| resource(this).data())) };
     }
     S_OK
 }

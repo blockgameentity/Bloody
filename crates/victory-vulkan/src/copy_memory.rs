@@ -259,6 +259,15 @@ impl Staging {
         self.requested
     }
 
+    /// Fills it with zeros and answers its host address, for a reader that looks on while copies
+    /// land. `None` when the host cannot see it. Only for a buffer no command names yet.
+    pub fn zeroed(&self) -> Option<std::ptr::NonNull<u8>> {
+        let base = self.heap.pointer()?;
+        // SAFETY: mapped for the buffer's life and at least `requested` bytes long.
+        unsafe { base.as_ptr().write_bytes(0, self.requested as usize) };
+        Some(base)
+    }
+
     /// The first `len` bytes, as the host sees them.
     ///
     /// # Safety

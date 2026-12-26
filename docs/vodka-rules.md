@@ -1045,3 +1045,11 @@ Run `target/loop/w103-ab/0-plain/at-80`. Numbers are from `magick -alpha off`, s
 | `65c272d`, `8df4d24`, `136d72f` streamed textures and caches | runtime of their layer, not compared |
 
 The ray-tracing replacement shaders belong to the ray-tracing areas.
+
+## Read Maps and stand-in formats (2026-12-26)
+
+| vodka | ours |
+|---|---|
+| `larp-gpu/src/copyback.rs` `mapped`, `lock_mode`: a read lock of a texture the card writes is answered with a readback buffer filled behind each writing submission; no wait | **ported** (`list/map_readback.rs`, `map_readback/lock.rs`; `VICTORY_MAP_READBACK`, on, `=0` old). Differences: title memory stays the answer until the card has written the texture, and again after a write lock; row pitch is the console's |
+| `apps/larp/src/copyback.rs`: replaced title functions for the water's CPU views and readback items | **open**: these do not come through `Map` |
+| `larp-gpu/src/resource.rs` `target_format`: 86 -> 28, 115 -> 28, 67 -> 10 where the host refuses render target or typed UAV | **ported, off** (`target/stand_in.rs`, `VICTORY_FORMAT_STAND_IN=1`): textures with the unordered-access flag only. The title asks for a UAV of a full-screen format-86 target in every run |

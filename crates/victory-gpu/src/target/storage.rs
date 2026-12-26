@@ -173,7 +173,7 @@ fn refused_cast(image: &victory_vulkan::image::Image, view_dxgi: u32, storage: b
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let d = image.description();
     let Some(want) = victory_vulkan::format::from_console(view_dxgi) else { return };
-    if want == d.format {
+    if want == d.format || super::stand_in::stands_in(view_dxgi, d.format) {
         return;
     }
     let n = N.fetch_add(1, Ordering::Relaxed) + 1;

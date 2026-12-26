@@ -158,14 +158,17 @@ pub(super) fn make(
     let mut source = super::texture_source::Source::new(ptr as u64, span_bytes);
     // Before anything reads the memory; dropped on the ways out until `done`.
     let fill = made::filling(key, ptr as u64, span_bytes, &desc, phys_info.as_ref().map(|(_, _, pk)| pk), false);
-    let gpu_detiled = source.can_try_gpu(needed)
+    // A stand-in's texels are wider than the title's: it starts as zeros.
+    let stands_in = super::stand_in::stands_in(desc.console_format(), img_desc.format);
+    let gpu_detiled = !stands_in
+        && source.can_try_gpu(needed)
         && gpu_detile::try_detile_gpu(device, &img, ptr as u64, &desc, 0, 0);
     if !gpu_detiled {
-        if !source.prepare_host() {
+        if !stands_in && !source.prepare_host() {
             super::made::retire(key);
             return None;
         }
-        let readable = source.covers(needed);
+        let readable = !stands_in && source.covers(needed);
         let zeros;
         let detiled = readable
             .then(|| {
@@ -185,13 +188,14 @@ pub(super) fn make(
         } else {
             tracing::info!(
                 resource = format_args!("{key:#x}"),
+                stands_in,
                 at = format_args!("{:#x}", ptr as u64),
                 needed,
                 readable = source.available(),
                 format = ?img_desc.format,
                 width = img_desc.width,
                 height = img_desc.height,
-                "a texture's memory is not readable for its mip 0: uploading zeros"
+                "a texture's memory is not readable for its mip 0, or not laid out as its image: uploading zeros"
             );
             zeros = vec![0u8; needed as usize];
             &zeros[..]
