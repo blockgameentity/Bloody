@@ -2,7 +2,8 @@
 //!
 //! Each cycle runs both arms at nearly the same moment of the scene, so the pair's difference carries the change
 //! and little of the noise. Differences are of logarithms (`ln(b/a)`): a heavy moment scales both arms, and the
-//! answer is a ratio. The interval is Student's t on those. With many hashes judged at once, about one in
+//! answer is a ratio. The answer is the 20 % trimmed mean of those with Yuen's interval (Student's t over the winsorized
+//! variance): a compile stall or a scene cut makes one pair 3x and a plain mean then says nothing (w353-ab, 2026-12-26). With many hashes judged at once, about one in
 //! twenty "faster/slower" at the edge of its interval is chance: repeat a run before acting on a small one.
 
 /// Pairs needed before a verdict.
@@ -30,10 +31,10 @@ impl Verdict {
 #[derive(Clone, Copy, Debug)]
 pub struct Paired {
     pub pairs: usize,
-    /// Mean of the pairs' A and B values.
+    /// Median of the pairs' A and B values.
     pub a: f64,
     pub b: f64,
-    /// B against A as a change in percent (geometric mean of the ratios) and its 95 % interval.
+    /// B against A as a change in percent (trimmed geometric mean of the ratios) and its 95 % interval.
     pub change_pct: f64,
     pub low_pct: f64,
     pub high_pct: f64,
@@ -54,6 +55,16 @@ fn t95(df: usize) -> f64 {
     }
 }
 
+/// The share of the pairs left out at each end.
+const TRIM: f64 = 0.2;
+
+fn median(v: impl Iterator<Item = f64>) -> f64 {
+    let mut v: Vec<f64> = v.collect();
+    v.sort_by(f64::total_cmp);
+    let mid = v.len() / 2;
+    if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 }
+}
+
 /// Lower is better (milliseconds): `(a, b)` per cycle, `a` the base. Pairs with a value `<= 0` are left out.
 pub fn paired(pairs: &[(f64, f64)]) -> Option<Paired> {
     let used: Vec<(f64, f64)> = pairs.iter().copied().filter(|&(a, b)| a > 0.0 && b > 0.0).collect();
@@ -61,11 +72,20 @@ pub fn paired(pairs: &[(f64, f64)]) -> Option<Paired> {
     if n == 0 {
         return None;
     }
-    let nf = n as f64;
-    let d: Vec<f64> = used.iter().map(|(a, b)| (b / a).ln()).collect();
-    let mean = d.iter().sum::<f64>() / nf;
-    let var = d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (nf - 1.0).max(1.0);
-    let half = if n < 2 { f64::INFINITY } else { t95(n - 1) * (var / nf).sqrt() };
+    let mut d: Vec<f64> = used.iter().map(|(a, b)| (b / a).ln()).collect();
+    d.sort_by(f64::total_cmp);
+    // Under `MIN_PAIRS` there is no verdict anyway: every pair counts.
+    let cut = if n < MIN_PAIRS { 0 } else { (n as f64 * TRIM) as usize };
+    let kept = &d[cut..n - cut];
+    let mean = kept.iter().sum::<f64>() / kept.len() as f64;
+    let held: Vec<f64> = d.iter().map(|x| x.clamp(kept[0], kept[kept.len() - 1])).collect();
+    let centre = held.iter().sum::<f64>() / n as f64;
+    let var = held.iter().map(|x| (x - centre).powi(2)).sum::<f64>() / (n as f64 - 1.0).max(1.0);
+    let half = if n < 2 {
+        f64::INFINITY
+    } else {
+        t95(kept.len() - 1) * (var * (n as f64 - 1.0) / (kept.len() * (kept.len() - 1)) as f64).sqrt()
+    };
     let pct = |x: f64| (x.exp() - 1.0) * 100.0;
     let verdict = if n < MIN_PAIRS {
         Verdict::TooFewPairs
@@ -78,8 +98,8 @@ pub fn paired(pairs: &[(f64, f64)]) -> Option<Paired> {
     };
     Some(Paired {
         pairs: n,
-        a: used.iter().map(|p| p.0).sum::<f64>() / nf,
-        b: used.iter().map(|p| p.1).sum::<f64>() / nf,
+        a: median(used.iter().map(|p| p.0)),
+        b: median(used.iter().map(|p| p.1)),
         change_pct: pct(mean),
         low_pct: pct(mean - half),
         high_pct: pct(mean + half),
@@ -127,6 +147,19 @@ mod tests {
             .count();
         // A 95 % interval: about 10 of 200 by chance.
         assert!(claimed <= 20, "{claimed} of 200 equal runs were told apart");
+    }
+
+    /// Eight of 120 pairs hold a stall of one arm: a plain mean cannot see the 3 % then.
+    #[test]
+    fn stalls_in_a_few_pairs_do_not_hide_a_small_gain() {
+        let mut v = run(0.97, 11, 120);
+        for i in 0..8 {
+            let p = &mut v[i * 14 + 3];
+            if i % 4 == 0 { p.1 *= 3.0 } else { p.0 *= 3.0 }
+        }
+        let p = paired(&v).unwrap();
+        assert_eq!(p.verdict, Verdict::Faster, "{p:?}");
+        assert!((p.change_pct + 3.0).abs() < 2.0 && p.high_pct - p.low_pct < 6.0, "{p:?}");
     }
 
     #[test]
