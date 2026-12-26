@@ -21,6 +21,8 @@ pub(crate) struct Sample {
     pub gpu_written: bool,
     pub in_block: bool,
     pub o14_eligible: bool,
+    /// Not bound, stamped or drawn to for [`IDLE_FRAMES`].
+    pub idle: bool,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -31,6 +33,7 @@ struct UniqueImage {
     gpu_written: bool,
     in_block: bool,
     o14_eligible: bool,
+    idle: bool,
 }
 
 /// Byte totals of one pass over the live unique `VkImage`s.
@@ -62,9 +65,15 @@ pub(crate) struct Ledger {
     /// Unique images backed by dedicated `vkAllocateMemory` (`Memory::Dedicated`).
     pub dedicated_n: u64,
     pub dedicated_bytes: u64,
+    /// Writable images idle under every key. Only a bind, stamp or draw is seen: a view stamped once and
+    /// sampled through the heap since looks idle too, and the image may hold the only copy of its texels.
+    /// A figure to look into, not bytes that may be freed.
+    pub writable_idle_n: u64,
+    pub writable_idle_bytes: u64,
 }
 
 const BIG: u64 = 16 << 20;
+const IDLE_FRAMES: u64 = 600;
 
 /// Adds one unique image: `uploaded` (made from title memory), `writable` (the GPU
 /// may write it per `ResourceDesc`), its estimated VRAM bytes.
@@ -100,6 +109,7 @@ pub(crate) fn summarize(samples: impl IntoIterator<Item = Sample>) -> Ledger {
                     gpu_written: s.gpu_written,
                     in_block: s.in_block,
                     o14_eligible: s.o14_eligible,
+                    idle: s.idle,
                 });
             }
             Entry::Occupied(mut slot) => {
@@ -111,6 +121,7 @@ pub(crate) fn summarize(samples: impl IntoIterator<Item = Sample>) -> Ledger {
                 u.gpu_written |= s.gpu_written;
                 u.in_block |= s.in_block;
                 u.o14_eligible |= s.o14_eligible;
+                u.idle &= s.idle;
             }
         }
     }
@@ -127,6 +138,10 @@ pub(crate) fn summarize(samples: impl IntoIterator<Item = Sample>) -> Ledger {
         if u.gpu_written {
             l.gpu_written_n += 1;
             l.gpu_written_bytes += u.vram_bytes;
+        }
+        if u.writable && u.idle {
+            l.writable_idle_n += 1;
+            l.writable_idle_bytes += u.vram_bytes;
         }
         if u.writable && u.uploaded {
             l.writable_uploaded_n += 1;
@@ -145,6 +160,7 @@ pub(crate) fn summarize(samples: impl IntoIterator<Item = Sample>) -> Ledger {
 
 fn scan() -> Ledger {
     let mut entries = Vec::new();
+    let now = crate::frame::current();
     TARGETS.for_each(|key, t| {
         let raw = t.image.raw();
         let image_key = if raw != 0 {
@@ -152,12 +168,14 @@ fn scan() -> Ledger {
         } else {
             Arc::as_ptr(&t._tracked) as usize as u64
         };
-        entries.push((key, image_key, t.vram_bytes, t.image.memory().is_block()));
+        let last = t.last_used_frame.load(std::sync::atomic::Ordering::Relaxed);
+        let idle = now.saturating_sub(last) >= IDLE_FRAMES;
+        entries.push((key, image_key, t.vram_bytes, t.image.memory().is_block(), idle));
     });
     if entries.is_empty() {
         return Ledger::default();
     }
-    let samples = entries.into_iter().map(|(key, image_key, vram_bytes, in_block)| {
+    let samples = entries.into_iter().map(|(key, image_key, vram_bytes, in_block, idle)| {
         let uploaded = UPLOADED.contains(key);
         let desc = DESCRIPTIONS.get(key);
         let writable = desc.is_some_and(|d| d.gpu_writable());
@@ -171,6 +189,7 @@ fn scan() -> Ledger {
             gpu_written,
             in_block,
             o14_eligible,
+            idle,
         }
     });
     summarize(samples)
@@ -199,6 +218,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("block_bytes", l.block_bytes),
         ("dedicated_n", l.dedicated_n),
         ("dedicated_bytes", l.dedicated_bytes),
+        ("writable_idle_n", l.writable_idle_n),
+        ("writable_idle_bytes", l.writable_idle_bytes),
         ("evict_reopened_slots", super::residency::reopened_slots()),
     ] {
         out.push((format!("footprint.vram.{name}"), v));
@@ -241,6 +262,7 @@ mod tests {
                 gpu_written: false,
                 in_block: true,
                 o14_eligible: true,
+                idle: false,
             },
             Sample {
                 image_key: 0x10,
@@ -250,6 +272,7 @@ mod tests {
                 gpu_written: false,
                 in_block: true,
                 o14_eligible: false,
+                idle: false,
             },
             // Read-only texture written via storage bind (hazard::gpu_written = true) in a block.
             Sample {
@@ -260,6 +283,7 @@ mod tests {
                 gpu_written: true,
                 in_block: true,
                 o14_eligible: true,
+                idle: false,
             },
             // Two aliases sharing dedicated writable+uploaded image 0x30 (32 MiB).
             Sample {
@@ -270,6 +294,7 @@ mod tests {
                 gpu_written: true,
                 in_block: false,
                 o14_eligible: false,
+                idle: false,
             },
             Sample {
                 image_key: 0x30,
@@ -279,6 +304,7 @@ mod tests {
                 gpu_written: false,
                 in_block: false,
                 o14_eligible: false,
+                idle: false,
             },
             // Other (neither uploaded nor writable) dedicated image.
             Sample {
@@ -289,6 +315,7 @@ mod tests {
                 gpu_written: false,
                 in_block: false,
                 o14_eligible: false,
+                idle: false,
             },
         ]);
         assert_eq!(l.aliases_deduped_n, 2);
@@ -302,5 +329,27 @@ mod tests {
         assert_eq!((l.writable_uploaded_n, l.writable_uploaded_bytes), (2, 48 << 20));
         assert_eq!((l.block_n, l.block_bytes), (2, 20 << 20));
         assert_eq!((l.dedicated_n, l.dedicated_bytes), (2, 34 << 20));
+    }
+
+    #[test]
+    fn a_writable_image_is_idle_only_when_every_key_of_it_is() {
+        let sample = |image_key, writable, idle| Sample {
+            image_key,
+            vram_bytes: 1 << 20,
+            uploaded: !writable,
+            writable,
+            gpu_written: false,
+            in_block: false,
+            o14_eligible: false,
+            idle,
+        };
+        let l = summarize([
+            sample(1, true, true),
+            sample(2, true, true),
+            sample(2, true, false),
+            sample(3, true, false),
+            sample(4, false, true),
+        ]);
+        assert_eq!((l.writable_n, l.writable_idle_n, l.writable_idle_bytes), (3, 1, 1 << 20));
     }
 }
