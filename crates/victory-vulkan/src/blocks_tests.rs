@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use ash::vk;
 use ash::vk::Handle as _;
 
+use super::blocks::policy::Order::Tightest;
 use super::blocks::{
     BLOCK, Block, CLASS, DEDICATED_ABOVE, Key, Kind, Request, best_fit, heap_bytes, homes_images,
     is_large_bar, is_uma, size_class,
@@ -64,18 +65,18 @@ fn the_block_with_the_least_room_left_is_chosen_first() {
         blocks.insert(key(0, id), held);
     }
     assert_eq!(
-        best_fit(&blocks, 0, CLASS),
+        best_fit(&blocks, 0, CLASS, Tightest),
         vec![key(0, 2), key(0, 1), key(0, 0)],
         "the fullest block first, so the holes that are left stay whole"
     );
-    assert_eq!(best_fit(&blocks, 0, 2 * CLASS), vec![key(0, 1), key(0, 0)]);
+    assert_eq!(best_fit(&blocks, 0, 2 * CLASS, Tightest), vec![key(0, 1), key(0, 0)]);
     assert_eq!(
-        best_fit(&blocks, 0, 4 * CLASS),
+        best_fit(&blocks, 0, 4 * CLASS, Tightest),
         Vec::<Key>::new(),
         "no block has a big enough hole"
     );
     assert_eq!(
-        best_fit(&blocks, 1, CLASS),
+        best_fit(&blocks, 1, CLASS, Tightest),
         Vec::<Key>::new(),
         "and another memory type is another heap"
     );

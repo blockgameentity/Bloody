@@ -22,6 +22,12 @@ use std::sync::LazyLock;
 use ash::vk;
 use parking_lot::Mutex;
 
+pub(crate) mod policy;
+#[cfg(test)]
+mod replay_tests;
+
+use policy::Policy;
+
 /// One block's numbers: [`crate::image_alloc`] owns them, so the portable
 /// allocator and this device side cannot disagree about what a block is.
 pub use crate::image_alloc::{Arena, BLOCK, CLASS, DEDICATED_ABOVE, size_class};
@@ -296,12 +302,47 @@ fn create_gate_for(memory_type: u32) -> &'static Mutex<()> {
 struct Pool {
     blocks: BTreeMap<Key, Block>,
     next_id: u64,
+    /// Blocks given back: `next_id - freed` are held.
+    freed: u64,
 }
 
 impl Pool {
     /// Bytes of the reservations: what the driver sees as our image blocks.
     fn bytes(&self) -> u64 {
         self.blocks.values().map(|block| block.size).sum()
+    }
+
+    /// Bytes of the reservations of one memory type.
+    fn reserved(&self, memory_type: u32) -> u64 {
+        self.blocks
+            .iter()
+            .filter(|(key, _)| key.memory_type == memory_type)
+            .map(|(_, block)| block.size)
+            .sum()
+    }
+
+    fn insert(&mut self, memory_type: u32, block: Block) -> Key {
+        let key = Key {
+            memory_type,
+            id: self.next_id,
+        };
+        self.next_id += 1;
+        self.blocks.insert(key, block);
+        key
+    }
+
+    /// Gives a range back, answering its block when that was the last range in it, or `Err` when the
+    /// range is not live.
+    fn give_back(&mut self, placed: &Placed) -> Result<Option<Block>, ()> {
+        let block = self.blocks.get_mut(&placed.key).ok_or(())?;
+        if block.memory != placed.memory || !block.free(placed.offset, placed.size) {
+            return Err(());
+        }
+        if !block.is_empty() {
+            return Ok(None);
+        }
+        self.freed += 1;
+        Ok(self.blocks.remove(&placed.key))
     }
 }
 
@@ -312,6 +353,11 @@ pub struct Stats {
     pub blocks: usize,
     pub bytes: u64,
     pub used: u64,
+    /// Blocks smaller than [`BLOCK`] among `blocks` ([`policy`]).
+    pub small: usize,
+    /// Blocks made and given back since the start.
+    pub made: u64,
+    pub freed: u64,
 }
 
 /// What the allocator holds right now.
@@ -325,93 +371,95 @@ pub fn stats() -> Stats {
             .values()
             .map(|block| block.allocation.used())
             .sum(),
+        small: pool.blocks.values().filter(|block| block.size < BLOCK).count(),
+        made: pool.next_id,
+        freed: pool.freed,
     }
 }
 
-/// The blocks of `memory_type` with a hole big enough for `want` bytes, the
-/// block with the least room left first: PLAN §10's best fit, which fills a
-/// block before opening another and so keeps the holes that are left whole.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn best_fit(blocks: &BTreeMap<Key, Block>, memory_type: u32, want: u64) -> Vec<Key> {
-    let mut order: Vec<(u64, Key)> = blocks
+/// The blocks of `memory_type` with a hole big enough for `want` bytes, in the order `order` tries
+/// them ([`policy::Order::Tightest`]: the least room left first, PLAN §10's best fit).
+pub(crate) fn best_fit(
+    blocks: &BTreeMap<Key, Block>,
+    memory_type: u32,
+    want: u64,
+    order: policy::Order,
+) -> Vec<Key> {
+    let mut found: Vec<(u64, Key)> = blocks
         .iter()
         .filter(|(key, block)| {
             key.memory_type == memory_type && block.allocation.largest_free() >= want
         })
-        .map(|(key, block)| (block.allocation.largest_free(), *key))
+        .map(|(key, block)| order.rank(*key, block))
         .collect();
-    if order.len() > 1 {
-        order.sort();
-    }
-    order.into_iter().map(|(_, key)| key).collect()
+    found.sort_unstable();
+    found.into_iter().map(|(_, key)| key).collect()
 }
 
-fn try_place_existing(pool: &mut Pool, memory_type: u32, want: u64, request: &Request) -> Option<Placed> {
-    // Fast path: find and try the single tightest-fitting block with zero allocations.
-    let best = pool
+fn try_place_existing(
+    pool: &mut Pool,
+    memory_type: u32,
+    want: u64,
+    request: &Request,
+    order: policy::Order,
+) -> Option<Placed> {
+    // Fast path: find and try the single best block with zero allocations.
+    let (_, first) = pool
         .blocks
         .iter()
         .filter(|(key, block)| {
             key.memory_type == memory_type && block.allocation.largest_free() >= want
         })
-        .map(|(key, block)| (block.allocation.largest_free(), *key))
+        .map(|(key, block)| order.rank(*key, block))
         .min()?;
-    let first_key = best.1;
-    if let Some(block) = pool.blocks.get_mut(&first_key)
-        && let Some(offset) = block.place(request)
-    {
-        return Some(Placed {
-            key: first_key,
-            memory: block.memory,
-            offset,
-            size: want,
-        });
+    if let Some(placed) = place_in(pool, first, want, request) {
+        return Some(placed);
     }
-    // Slow path: tightest block was blocked by `bufferImageGranularity`; try remaining candidates.
-    for key in best_fit(&pool.blocks, memory_type, want) {
-        if key == first_key {
-            continue;
-        }
-        if let Some(block) = pool.blocks.get_mut(&key)
-            && let Some(offset) = block.place(request)
-        {
-            return Some(Placed {
-                key,
-                memory: block.memory,
-                offset,
-                size: want,
-            });
-        }
-    }
-    None
+    // Slow path: that block was blocked by `bufferImageGranularity`; try the other candidates.
+    best_fit(&pool.blocks, memory_type, want, order)
+        .into_iter()
+        .filter(|key| *key != first)
+        .find_map(|key| place_in(pool, key, want, request))
+}
+
+fn place_in(pool: &mut Pool, key: Key, want: u64, request: &Request) -> Option<Placed> {
+    let block = pool.blocks.get_mut(&key)?;
+    let offset = block.place(request)?;
+    Some(Placed {
+        key,
+        memory: block.memory,
+        offset,
+        size: want,
+    })
 }
 
 /// Places `request` in a block of `memory_type`, making one when no existing
 /// block has room, and answers the range and the memory it is in.
 ///
-/// Best fit: of the blocks of this type that could hold the size class, the
-/// one with the least room left is tried first. A block whose holes are all
+/// Of the blocks of this type that could hold the size class, the one [`policy::Order`]
+/// ranks first is tried first. A block whose holes are all
 /// blocked by `bufferImageGranularity` is passed over for the next — one
 /// stubborn page does not fail the allocation while another block has room.
 pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Result<Placed, String> {
     let want = size_class(request.size, CLASS);
+    let policy: Policy = policy::current();
     {
         let mut pool = POOL_WAIT.lock(&POOL);
-        if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request) {
+        if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request, policy.order) {
             return Ok(placed);
         }
     }
     let creating = GATE_WAIT.lock(create_gate_for(memory_type));
-    {
+    let size = {
         let mut pool = POOL_WAIT.lock(&POOL);
-        if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request) {
+        if let Some(placed) = try_place_existing(&mut pool, memory_type, want, request, policy.order) {
             return Ok(placed);
         }
-    }
+        policy.block_size(pool.reserved(memory_type), want)
+    };
     // No block of this type has room, or every hole is blocked: allocate one
     // `VkDeviceMemory` outside `POOL` so existing frees/hits never wait on
     // `vkAllocateMemory`.
-    let size = BLOCK.max(want);
     // SAFETY: the caller's device is live and `memory_type` is a type the
     // image's own requirements allowed.
     let memory = {
@@ -431,14 +479,10 @@ pub fn place(device: &ash::Device, memory_type: u32, request: &Request) -> Resul
         ));
     };
     let mut pool = POOL_WAIT.lock(&POOL);
-    let key = Key {
-        memory_type,
-        id: pool.next_id,
-    };
-    pool.next_id += 1;
-    pool.blocks.insert(key, block);
+    let key = pool.insert(memory_type, block);
     tracing::debug!(
         memory_type,
+        size,
         bytes = pool.bytes(),
         blocks = pool.blocks.len(),
         "image block created (VICTORY_IMAGE_BLOCKS=0 allocates per image)"
@@ -459,18 +503,14 @@ pub fn release(device: &ash::Device, placed: Placed) {
     // p99 8 ms and max 3 s in `b13` while its p50 was 26 us).
     let emptied = {
         let mut pool = POOL_WAIT.lock(&POOL);
-        let Some(block) = pool.blocks.get_mut(&placed.key) else {
+        if !pool.blocks.contains_key(&placed.key) {
             return;
-        };
-        if block.memory != placed.memory || !block.free(placed.offset, placed.size) {
+        }
+        let Ok(emptied) = pool.give_back(&placed) else {
             tracing::warn!(?placed, "an image block free was refused");
             return;
-        }
-        if !block.is_empty() {
-            return;
-        }
-        let removed = pool.blocks.remove(&placed.key);
-        if removed.is_some() {
+        };
+        if emptied.is_some() {
             tracing::debug!(
                 key = ?placed.key,
                 bytes = pool.bytes(),
@@ -478,7 +518,7 @@ pub fn release(device: &ash::Device, placed: Placed) {
                 "image block given back"
             );
         }
-        removed
+        emptied
     };
     if let Some(block) = emptied {
         // SAFETY: no live range is left in it, so no image is bound to it.
@@ -541,7 +581,9 @@ mod gate_tests {
         pool.blocks.insert(k_tight, tight);
         pool.blocks.insert(k_other, other);
 
-        let placed = try_place_existing(&mut pool, 1, CLASS, &req).expect("placed");
+        let placed = try_place_existing(&mut pool, 1, CLASS, &req, policy::Order::Tightest).expect("placed");
         assert_eq!(placed.key, k_tight);
+        let placed = try_place_existing(&mut pool, 1, CLASS, &req, policy::Order::Oldest).expect("placed");
+        assert_eq!(placed.key, k_big, "the block made first");
     }
 }
