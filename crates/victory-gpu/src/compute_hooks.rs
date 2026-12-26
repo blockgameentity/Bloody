@@ -96,11 +96,12 @@ pub(crate) fn dead(list: usize) -> bool {
     !audit_active() && !skin_active() && crate::taint::dead::dispatch(list)
 }
 
-/// A runtime switch of one cut of the chain: on unless `VICTORY_CH_<NAME>=0`; tests force it.
+/// A runtime switch of one cut of the chain: on unless `VICTORY_CH_<NAME>=0`, or off unless `=1` ([`Switch::opt_in`]); tests force it.
 pub(crate) struct Switch {
     var: &'static str,
     /// Its in-run A/B override (`victory_core::ab::live`).
     live: Option<Live>,
+    default: bool,
     on: CachedFlag,
     #[cfg(test)]
     force: AtomicU8,
@@ -111,10 +112,17 @@ impl Switch {
         Self {
             var,
             live,
+            default: true,
             on: CachedFlag::new(),
             #[cfg(test)]
             force: AtomicU8::new(0),
         }
+    }
+
+    /// Off unless the variable is set, and not to `0`.
+    pub(crate) const fn opt_in(mut self) -> Self {
+        self.default = false;
+        self
     }
 
     pub(crate) fn name(&self) -> &'static str {
@@ -132,7 +140,7 @@ impl Switch {
         if let Some(on) = self.live.and_then(victory_core::ab::live::get) {
             return on;
         }
-        self.on.get(|| std::env::var_os(self.var).is_none_or(|v| v != "0"))
+        self.on.get(|| std::env::var_os(self.var).map_or(self.default, |v| v != "0"))
     }
 
     /// Tests and benches: `Some(on)` overrides the switch, `None` gives it back.
@@ -154,7 +162,7 @@ pub(crate) static BOOK_FX: Switch = Switch::new("VICTORY_CH_BOOK_FX", None);
 pub(crate) static BOOK_LEAN: Switch = Switch::new("VICTORY_CH_BOOK_LEAN", Some(Live::ChBookLean));
 /// `VICTORY_CH_PARAMS_ONCE`: a dispatch's two table walks share one read of the list's root addresses.
 pub(crate) static PARAMS_ONCE: Switch = Switch::new("VICTORY_CH_PARAMS_ONCE", Some(Live::ChParamsOnce));
-/// `VICTORY_CH_NOTE_GROUP`: a dispatch's shadow and tile notes have one memo (`taint::note_group`).
-pub(crate) static NOTE_GROUP: Switch = Switch::new("VICTORY_CH_NOTE_GROUP", Some(Live::ChNoteGroup));
+/// `VICTORY_CH_NOTE_GROUP=1` (off: no gain in w362): a dispatch's shadow and tile notes have one memo (`taint::note_group`).
+pub(crate) static NOTE_GROUP: Switch = Switch::new("VICTORY_CH_NOTE_GROUP", Some(Live::ChNoteGroup)).opt_in();
 /// `VICTORY_CH_END_MEMO`: how far a root table is readable is asked once a stretch (`readable_memo`).
 pub(crate) static END_MEMO: Switch = Switch::new("VICTORY_CH_END_MEMO", Some(Live::ChEndMemo));

@@ -1,4 +1,4 @@
-//! One memo for all the notes of a dispatch (`VICTORY_CH_NOTE_GROUP`, default on, `=0` = every note asks its own memo).
+//! One memo for all the notes of a dispatch (`VICTORY_CH_NOTE_GROUP=1`; off: every note asks its own memo).
 //!
 //! A dispatch tells the shadow book about three lists of ranges and the tile book about four. Each of those calls had a memo of its own: a
 //! hash of the same ranges, a probe of 64 slots a thread shares among all its dispatches, and for the shadows a walk that asks the program under

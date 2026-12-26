@@ -566,7 +566,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `fixed` checks from the thread's last run instead of 5-6 shared guards (`bench_whole_stamp`, 4 threads 908 -> 469 ns).
   `stamp_memo.whole_{entry,constant,placed,other}` split whole stamps by record kind.
 - **The notes of a dispatch have one memo, and its root tables one question about how far they are readable (2026-12-26, `VICTORY_CH_NOTE_GROUP`, `VICTORY_CH_END_MEMO`,
-  both default on, runtime, no warm, flippable with `--ab-switches`, CPU-proved only; `=0` = old).** Read `note_group.{shadow,tiles}_{hit,miss}`, `t.ch.{shadow,written,walk_roots}`.
+  runtime, no warm, flippable with `--ab-switches`; the first is off since w362: both off against both on -1.4 % [-3.6, +0.9], no gain, and four mutants of it pass its tests; the second is on).** Read `note_group.{shadow,tiles}_{hit,miss}`, `t.ch.{shadow,written,walk_roots}`.
   With the first on, `vram_shadow.quiet.*` stays 0 and `note_repeat.skipped` falls: its hits never reach those memos. `taint/note_group.rs`, `readable_memo.rs`.
 - **Slot witnesses, read from w123 (2026-12-19, CPU-proved only; runtime switches, no warm).** w123: `table_stamp` 67-70 ms/frame over
   five job threads, ~5k tables/frame, ~10 of a table's ~10.7 slots are copies of stamped heap records (`unwritten` 16.6M of 23.5M hits)
