@@ -736,6 +736,11 @@ comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler)
 with the load's own environment, overrides included, which a hand-started `scripts/warmd` got wrong on 2026-12-16. `--dry` prints
 the commands. It also samples `nvidia-smi dmon` once a second (`<out>/gpu-dmon.txt`) and prints `gpu power ... W, MHz, memory controller %, PCIe`
 (`scripts/gpu-power`, 2026-12-25): 192 W of 450 at 87 % busy = the GPU waits on drains; a change that lets work overlap raises it. Examples: `scripts/load --warm w240-merged`; `scripts/load w241-rt VICTORY_RAYTRACING=on -- --dump-at 60,90`.
+**`--strict`** (2026-12-26, opt-in, no live load yet) replaces the quiet gate by `scripts/load-quiet`: 6 checks 10 s apart with >= 20 GiB
+available, load <= 12, memory pressure (PSI avg10) some <= 1 % and full <= 0.5 %, IO full <= 2 %, swap in + out <= 64 MiB/s and no compiler. It prints
+why it is blocked and exits 3 after `LOAD_WAIT_MIN` (90) minutes. The plain gate lets a run start at 14 GiB, less than a load's own 17-19 GiB, and such runs
+were void with a quiet CPU (w320, w322). Limits: `LOAD_QUIET_*` (listed in `scripts/load-quiet`; a mistyped one exits 2 before any warm). Not with `--now`.
+`LOAD_VOID_OTHERS_PCT` (20) and `LOAD_VOID_RECLAIM` (5000) move the two whole-run VOID limits. Fixtures (no load, no lock): `scripts/load-quiet-test.sh`.
 **True GPU frame time:** the default `VICTORY_GPU_TIMESTAMPS=1` puts an `ALL_COMMANDS` drain at every pipeline bind, so nothing
 overlaps and its GPU ms/frame is an upper bound. `scripts/load <name> VICTORY_GPU_TIMESTAMPS=submit` marks only list ends: the real
 GPU ms/frame and fps, no per-pipeline table. Use `submit` for fps claims and `1` to find what is expensive.
