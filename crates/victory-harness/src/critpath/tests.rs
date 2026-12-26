@@ -216,6 +216,25 @@ fn only_frames_in_the_window_count_and_a_stall_is_left_out() {
 }
 
 #[test]
+fn asked_windows_replace_the_frames_and_read_seconds_from_the_first_world_frame() {
+    let b = B::new().thread(1, "m").present(1, 0, 1).present(1, 1_100, 2).present(1, 2_100, 3).present(1, 3_100, 4).present(1, 4_100, 5);
+    let mut a = analyze(&b.trace, &Opts::default()).unwrap();
+    let zero = 1_000 * MS as i64;
+    let frames = |a: &Analysis| a.frames.iter().map(|f| f.frame).collect::<Vec<u64>>();
+    a.rewindow(&parse_windows("1:2,3:3.5", zero).unwrap(), &[]);
+    assert_eq!(frames(&a), vec![3, 5]);
+    a.rewindow(&parse_windows("0:1", zero).unwrap(), &[]);
+    assert_eq!(frames(&a), vec![2]);
+    assert!(["5", "5:x", "7:6", ""].iter().all(|t| parse_windows(t, zero).is_none()));
+    assert_eq!(scene_zero("x\nZ\t1798308610.5\tvia\n"), Some(1798308610.5));
+    let ev = |kind, a, t| { let mut e = Event::new(kind, t); e.a = a; e };
+    let s = |s: u64| s * 1_000_000_000;
+    let holds = |e: Event| near(&[(s(100), s(110))], &e);
+    assert!(holds(ev(Kind::Span, s(1), s(500))) && holds(ev(Kind::Wait, s(105), s(106))) && holds(ev(Kind::Present, 7, s(1))));
+    assert!(!holds(ev(Kind::Wait, s(1), s(90))) && !holds(ev(Kind::Span, s(113), s(114))) && !holds(ev(Kind::ValueWrite, s(105), s(500))));
+}
+
+#[test]
 fn a_real_file_written_by_the_recorder_format_walks() {
     let b = chain();
     let mut buf = Vec::new();

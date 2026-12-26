@@ -2,7 +2,7 @@
 //!
 //! A hook family's name is `list_record.<hook>`, and a part of it (or, under `other`, a method) is
 //! `list_record.<hook>.<name>` (`victory_core::critpath::event::OWN_FAMILIES`). A recording from before the
-//! names had parts gives the same rows without them.
+//! names had parts gives the same rows without them. `table_stamp` has a row of its own beside them.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -50,7 +50,7 @@ impl Analysis {
             let calls = f.hook_calls.iter().map(|(&(th, fam), &c)| (th, fam, 0.0, c));
             for (th, fam, ns, calls) in ns.chain(calls) {
                 let name = self.family(fam);
-                if !name.starts_with("list_record") {
+                if !name.starts_with("list_record") && name != "table_stamp" {
                     continue;
                 }
                 let group = hook_group(&name).to_owned();

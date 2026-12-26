@@ -14,7 +14,7 @@
 //! Times in events are ns on the recorder's clock, which began at `origin_unix_us` (Unix us), so the
 //! analyzer can put them next to the queue timeline's Unix-us lines.
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 
 use super::event::{EVENT_BYTES, Event};
 
@@ -122,20 +122,37 @@ impl Trace {
 
 /// Parses a file's bytes; a truncated tail (a killed run) is dropped, a wrong magic is `None`.
 pub fn parse(bytes: &[u8]) -> Option<Trace> {
-    if bytes.get(..8)? != MAGIC {
+    read(bytes, |_, _| true)
+}
+
+/// [`parse`] from a stream, a chunk at a time, holding only the events for which `keep(origin_unix_us, event)`: a recording is
+/// several GB, and its raw bytes beside the events of the whole run took 11 GiB for one of 3.2 GB.
+pub fn read(mut from: impl Read, mut keep: impl FnMut(u64, &Event) -> bool) -> Option<Trace> {
+    fn take<const N: usize>(from: &mut impl Read) -> Option<[u8; N]> {
+        let mut b = [0; N];
+        from.read_exact(&mut b).ok().map(|()| b)
+    }
+    fn body(from: &mut impl Read, len: usize, buf: &mut Vec<u8>) -> Option<()> {
+        buf.clear();
+        (from.by_ref().take(len as u64).read_to_end(buf).ok()? == len).then_some(())
+    }
+    if &take::<8>(&mut from)? != MAGIC {
         return None;
     }
-    let mut trace = Trace { origin_unix_us: u64::from_le_bytes(bytes.get(8..16)?.try_into().ok()?), ..Trace::default() };
-    let mut at = 16;
-    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    while let Some(&tag) = bytes.get(at) {
-        at += 1;
+    let mut trace = Trace { origin_unix_us: u64::from_le_bytes(take(&mut from)?), ..Trace::default() };
+    let mut buf = Vec::new();
+    // One record; `None` at the end, at a cut record and at an unknown tag.
+    let mut record = |trace: &mut Trace| -> Option<()> {
+        let [tag] = take(&mut from)?;
+        if !(1..=5).contains(&tag) {
+            return None;
+        }
+        let id = u16::from_le_bytes(take(&mut from)?);
         match tag {
             1 | 2 => {
-                let (Some(id), Some(len)) = (u16_at(at), u16_at(at + 2)) else { break };
-                let Some(name) = bytes.get(at + 4..at + 4 + usize::from(len)) else { break };
-                let name = String::from_utf8_lossy(name).into_owned();
-                at += 4 + usize::from(len);
+                let len = u16::from_le_bytes(take(&mut from)?);
+                body(&mut from, usize::from(len), &mut buf)?;
+                let name = String::from_utf8_lossy(&buf).into_owned();
                 if tag == 1 {
                     trace.thread_mut(id).name = name;
                 } else {
@@ -144,32 +161,27 @@ pub fn parse(bytes: &[u8]) -> Option<Trace> {
                 }
             }
             3 => {
-                let (Some(tid), Some(n)) = (u16_at(at), bytes.get(at + 2..at + 6)) else { break };
-                let n = u32::from_le_bytes(n.try_into().ok()?) as usize;
-                let Some(body) = bytes.get(at + 6..at + 6 + n * EVENT_BYTES) else { break };
-                trace.thread_mut(tid).events.extend(body.chunks_exact(EVENT_BYTES).filter_map(Event::from_bytes));
-                at += 6 + n * EVENT_BYTES;
+                let n = u32::from_le_bytes(take(&mut from)?) as usize;
+                body(&mut from, n * EVENT_BYTES, &mut buf)?;
+                let origin = trace.origin_unix_us;
+                let events = buf.chunks_exact(EVENT_BYTES).filter_map(Event::from_bytes).filter(|e| keep(origin, e));
+                trace.thread_mut(id).events.extend(events);
             }
-            4 => {
-                let (Some(tid), Some(n)) = (u16_at(at), bytes.get(at + 2..at + 10)) else { break };
-                trace.thread_mut(tid).lost += u64::from_le_bytes(n.try_into().ok()?);
-                at += 10;
-            }
-            5 => {
-                let (Some(idx), Some(head)) = (u16_at(at), bytes.get(at + 2..at + 18)) else { break };
-                let (base, size) = (u64::from_le_bytes(head[..8].try_into().ok()?), u64::from_le_bytes(head[8..].try_into().ok()?));
-                let Some(len) = u16_at(at + 18) else { break };
-                let Some(name) = bytes.get(at + 20..at + 20 + usize::from(len)) else { break };
-                let idx = usize::from(idx);
+            4 => trace.thread_mut(id).lost += u64::from_le_bytes(take(&mut from)?),
+            _ => {
+                let (base, size) = (u64::from_le_bytes(take(&mut from)?), u64::from_le_bytes(take(&mut from)?));
+                let len = u16::from_le_bytes(take(&mut from)?);
+                body(&mut from, usize::from(len), &mut buf)?;
+                let idx = usize::from(id);
                 if trace.images.len() <= idx {
                     trace.images.resize(idx + 1, Image::default());
                 }
-                trace.images[idx] = Image { base, size, name: String::from_utf8_lossy(name).into_owned() };
-                at += 20 + usize::from(len);
+                trace.images[idx] = Image { base, size, name: String::from_utf8_lossy(&buf).into_owned() };
             }
-            _ => break,
         }
-    }
+        Some(())
+    };
+    while record(&mut trace).is_some() {}
     Some(trace)
 }
 
@@ -201,6 +213,11 @@ mod tests {
         assert_eq!(cut.threads[0].events.len(), 0);
         assert_eq!(cut.threads[0].name, "guest-20");
         assert!(parse(b"nope").is_none());
+        // Only the events asked for are held; names and losses stay.
+        ev.t = 2_000;
+        write_events(&mut buf, 3, &[ev]).unwrap();
+        let late = read(&buf[..], |origin, e| origin == 1234 && e.t > 1_000).unwrap();
+        assert_eq!((late.threads[0].events.as_slice(), late.lost()), (&[ev][..], 7));
     }
 }
 
