@@ -60,6 +60,7 @@ impl Default for BuildOpts {
 
 fn build_with(opts: BuildOpts, params: Vec<RootParam>, code: &[u32]) -> Vec<u8> {
     set("VICTORY_VIEW_DIRECT", "1");
+    set("VICTORY_RESOLVE_BATCH", "0");
     set("VICTORY_GUARD_FLAT", if opts.guard_flat { "1" } else { "0" });
     set("VICTORY_WIDE_LOADS", if opts.wide_loads { "1" } else { "0" });
     set("VICTORY_ZERO_REDIRECT", if opts.zero_redirect { "1" } else { "0" });

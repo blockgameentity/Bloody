@@ -22,6 +22,8 @@ fn set(name: &str, value: &str) {
 /// words are stored to the root buffer.
 fn module() -> Vec<u8> {
     set("VICTORY_GUARD_FLAT", "1");
+    // The module as it comes in: the tests group it themselves.
+    set("VICTORY_RESOLVE_BATCH", "0");
     let mut code: Vec<u32> = vec![
         0xBE84_0300, 0xBE85_0380, // s4 = s0, s5 = 0
         0xBE96_0380, // s22 = 0
