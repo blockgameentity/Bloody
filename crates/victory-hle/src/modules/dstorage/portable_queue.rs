@@ -50,6 +50,7 @@ impl<T> Instance<T> {
     }
 }
 
+#[inline(never)] // One address: the tests compare it with the table.
 pub extern "win64" fn query_instance<T>(
     this: *const Instance<T>,
     iid: *const u8,
@@ -67,10 +68,12 @@ pub extern "win64" fn query_instance<T>(
     S_OK
 }
 
+#[inline(never)] // One address: the tests compare it with the table.
 pub extern "win64" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+#[inline(never)] // One address: the tests compare it with the table.
 pub extern "win64" fn release_instance<T>(this: *mut Instance<T>) -> u32 {
     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
@@ -102,8 +105,10 @@ impl DStorageFile {
     }
 }
 
+#[inline(never)] // One address: the tests compare it with the table.
 extern "win64" fn file_close(_this: *mut Instance<DStorageFile>) {}
 
+#[inline(never)] // One address: the tests compare it with the table.
 extern "win64" fn file_stub() -> i32 {
     E_NOTIMPL
 }
@@ -280,6 +285,7 @@ impl QueueState {
 
 type QueueRef = *mut Instance<QueueState>;
 
+#[inline(never)] // One address: the tests compare it with the table.
 extern "win64" fn enqueue_request(this: QueueRef, request: *const Request) {
     if request.is_null() {
         return;
@@ -305,6 +311,7 @@ pub(super) fn plausible_object(pointer: *const c_void) -> bool {
     !pointer.is_null() && (pointer as usize) % 8 == 0
 }
 
+#[inline(never)] // One address: the tests compare it with the table.
 extern "win64" fn enqueue_status(this: QueueRef, array: StatusRef, index: u32) {
     if array.is_null() {
         return;
@@ -352,6 +359,7 @@ extern "win64" fn enqueue_signal(this: QueueRef, fence: *mut c_void, value: u64)
 
 /// `IDStorageQueueX::Submit`: hands everything enqueued to the queue's
 /// ordered worker and returns (inline when `VICTORY_DSTORAGE_ASYNC=0`).
+#[inline(never)] // One address: the tests compare it with the table.
 extern "win64" fn submit(this: QueueRef) {
     let started = std::time::Instant::now();
     let q = &unsafe { &*this }.state;
@@ -397,6 +405,7 @@ extern "win64" fn submit(this: QueueRef) {
 
 /// `Close`: submits what is enqueued and waits for everything submitted to
 /// complete, so the title may free what the queue's requests name.
+#[inline(never)] // One address: the tests compare it with the table.
 extern "win64" fn queue_close(this: QueueRef) {
     submit(this);
     if let Some(exec) = unsafe { &*this }.state.worker.get().and_then(Option::as_ref) {
