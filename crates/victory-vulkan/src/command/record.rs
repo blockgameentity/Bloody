@@ -151,6 +151,8 @@ pub fn d3d12_sync_to_stage(sync: u32) -> vk::PipelineStageFlags2 {
         out |= S::COMPUTE_SHADER;
     }
     if sync & (0x200 | 0x400 | 0x8000) != 0 {
+        // `COMPUTE_SHADER` also makes the indirect guard of `enhanced_memory_barrier` fire for copied
+        // arguments. (A cross-format depth copy is a graphics pass, `depth_copy`, with barriers of its own.)
         out |= S::ALL_TRANSFER | S::COMPUTE_SHADER;
     }
     if sync & 0x800 != 0 {
@@ -274,11 +276,34 @@ fn init_drop_r2r(slot: &std::sync::atomic::AtomicU8) -> bool {
 /// returning `None` for pure no-sync barriers and falling back to `Barrier::Memory`
 /// when both stages are `ALL_COMMANDS`.
 pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
-    enhanced_memory_barrier_with(barriers, drop_r2r_enabled())
+    enhanced_memory_barrier_opts(barriers, drop_r2r_enabled(), sync_none_enabled())
+}
+
+/// Whether half-open read-to-read entries are kept from widening their siblings
+/// (`VICTORY_BARRIER_SYNC_NONE=1`, default off): [`enhanced_memory_barrier_opts`].
+fn sync_none_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BARRIER_SYNC_NONE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Inner form of [`enhanced_memory_barrier`] taking the `VICTORY_BARRIER_DROP_R2R` flag.
+#[cfg(test)]
 pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r: bool) -> Option<Barrier> {
+    enhanced_memory_barrier_opts(barriers, drop_cross_r2r, false)
+}
+
+/// Inner form of [`enhanced_memory_barrier`] taking both switches.
+///
+/// With `sync_none`, a read-to-read entry with `SYNC_NONE` on exactly one side (first or last use of
+/// a resource) stays out of the merged masks, where its one stage would be paired with the other
+/// side of an unrelated sibling. Only when every other entry left names both sides: a batch that
+/// ends one resource and begins another (aliased memory) gets its order from the pairing. Image
+/// layouts are not decided here (`target_layout`), so no transition is lost.
+fn enhanced_memory_barrier_opts(
+    barriers: &[[u32; 4]],
+    drop_cross_r2r: bool,
+    sync_none: bool,
+) -> Option<Barrier> {
     use super::{ALL_READS, ALL_WRITES};
     use crate::frame_graph::stages::expand_stages;
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
@@ -287,6 +312,10 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
     let mut src_access = A::NONE;
     let mut dst_access = A::NONE;
     let mut dropped_any_r2r = false;
+    // `sync_none`: the stages and accesses of the half-open reads, and what the other entries are.
+    let mut half_reads = 0u64;
+    let (mut half_src, mut half_dst, mut half_access) = (S::NONE, S::NONE, A::NONE);
+    let (mut any_whole, mut any_half) = (false, false);
     for &[sync_before, sync_after, acc_before, acc_after] in barriers {
         let s_before = d3d12_sync_to_stage(sync_before);
         let s_after = d3d12_sync_to_stage(sync_after);
@@ -320,6 +349,29 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
             crate::barrier_ask::note_r2r_dropped_in_batch();
             continue;
         }
+        if sync_none {
+            let half = (sync_before == 0) != (sync_after == 0);
+            // (`is_ask_r2r` lets an acceleration structure write through: ask the masks too.)
+            let after = d3d12_access_to_vk(acc_after, false);
+            if half
+                && is_ask_r2r
+                && (acc_before | acc_after) & 0x40 == 0
+                && s_before != S::ALL_COMMANDS
+                && s_after != S::ALL_COMMANDS
+                && d3d12_access_to_vk(acc_before, true).is_empty()
+                && !after.intersects(ALL_WRITES)
+            {
+                half_reads += 1;
+                half_src |= s_before;
+                half_dst |= s_after;
+                if !s_after.is_empty() {
+                    half_access |= after;
+                }
+                continue;
+            }
+            any_half |= half;
+            any_whole |= sync_before != 0 && sync_after != 0;
+        }
         if is_ask_r2r {
             use crate::barrier_ask::R2rSkip;
             if sync_before == 0 || sync_after == 0 {
@@ -341,6 +393,17 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
         }
         if !s_after.is_empty() {
             dst_access |= d3d12_access_to_vk(acc_after, false);
+        }
+    }
+    if half_reads != 0 {
+        if any_whole && !any_half {
+            let narrower = !src_stage.contains(half_src) || !dst_stage.contains(half_dst);
+            crate::barrier_ask::note_sync_none(half_reads, narrower);
+        } else {
+            src_stage |= half_src;
+            dst_stage |= half_dst;
+            dst_access |= half_access;
+            (0..half_reads).for_each(|_| crate::barrier_ask::note_r2r_skip(crate::barrier_ask::R2rSkip::ZeroSync));
         }
     }
     if src_stage.is_empty() || dst_stage.is_empty() {
@@ -1501,6 +1564,10 @@ mod tests {
         assert_eq!(batch[1].src_access_mask, A::TRANSFER_WRITE);
     }
 }
+
+#[cfg(test)]
+#[path = "barrier_sync_none_tests.rs"]
+mod barrier_sync_none_tests;
 
 #[cfg(test)]
 #[path = "barrier_keep_state_tests.rs"]

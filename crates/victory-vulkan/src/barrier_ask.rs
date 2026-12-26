@@ -112,6 +112,8 @@ static GROUP_FAIL_UNKNOWN_KIND: AtomicU64 = AtomicU64::new(0);
 static GROUP_FAIL_NULL_BARRIERS: AtomicU64 = AtomicU64::new(0);
 static R2R_DROPPED_IN_BATCH: AtomicU64 = AtomicU64::new(0);
 static R2R_KEPT_ZERO_SYNC: AtomicU64 = AtomicU64::new(0);
+static SYNC_NONE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static SYNC_NONE_NARROWED: AtomicU64 = AtomicU64::new(0);
 static R2R_KEPT_ALL_STAGE: AtomicU64 = AtomicU64::new(0);
 static R2R_KEPT_NO_ACCESS: AtomicU64 = AtomicU64::new(0);
 static R2R_KEPT_DS_READ: AtomicU64 = AtomicU64::new(0);
@@ -227,6 +229,13 @@ pub fn note_r2r_dropped_in_batch() {
     R2R_DROPPED_IN_BATCH.fetch_add(1, Relaxed);
 }
 
+/// Counts `entries` half-open read-to-read entries left out of one batch (`VICTORY_BARRIER_SYNC_NONE`),
+/// and the batch when its stage masks got `narrower` by it.
+pub fn note_sync_none(entries: u64, narrower: bool) {
+    SYNC_NONE_SKIPPED.fetch_add(entries, Relaxed);
+    SYNC_NONE_NARROWED.fetch_add(u64::from(narrower), Relaxed);
+}
+
 /// Counts why an ask-classified read-to-read entry was kept.
 pub fn note_r2r_skip(reason: R2rSkip) {
     let counter = match reason {
@@ -322,6 +331,8 @@ pub fn fields() -> Vec<(String, u64)> {
         ("group_fail_unknown_kind", &GROUP_FAIL_UNKNOWN_KIND),
         ("group_fail_null_barriers", &GROUP_FAIL_NULL_BARRIERS),
         ("r2r_dropped_in_batch", &R2R_DROPPED_IN_BATCH),
+        ("sync_none_skipped", &SYNC_NONE_SKIPPED),
+        ("sync_none_narrowed", &SYNC_NONE_NARROWED),
         ("r2r_kept_zero_sync", &R2R_KEPT_ZERO_SYNC),
         ("r2r_kept_all_stage", &R2R_KEPT_ALL_STAGE),
         ("r2r_kept_no_access", &R2R_KEPT_NO_ACCESS),
