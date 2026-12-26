@@ -143,3 +143,56 @@ fn an_image_written_over_during_its_upload_does_not_stay_in_the_cache() {
         assert_eq!(rewritten(key), ordered, "retired during the upload");
     });
 }
+
+/// No call reports a write into a mapped texture: only its shadow can find it.
+#[test]
+fn a_write_into_a_mapped_texture_during_its_upload_is_found() {
+    let key = 0xC0DE_1007;
+    with_orders(key, |ordered, write, start, desc| {
+        let desc = &desc.with_layout(1);
+        mapped::note_mapped(key);
+        let fill = filling(key, start, LEN, desc, None, false);
+        write();
+        // The upload takes the copy, which the write cannot reach.
+        assert_eq!(fill.copy(LEN).map(|b| b[0x2000]), ordered.then_some(3));
+        assert!(fill.copy(LEN / 2).is_none(), "not the bytes the upload needs");
+        fill.done();
+        filled_with_phys(key, start, LEN, desc, None, false);
+        assert_eq!(mapped::next_write(key), ordered.then_some(Some((0x2000, 0x2000))));
+        mapped::forget_mapped(key);
+    });
+}
+
+#[test]
+fn a_mapped_image_of_unknown_bytes_is_written_whole() {
+    let key = 0xC0DE_1008;
+    with_orders(key, |ordered, write, start, desc| {
+        if !ordered {
+            return;
+        }
+        let desc = &desc.with_layout(1);
+        // Mapped while the upload ran.
+        let fill = filling(key, start, LEN, desc, None, false);
+        mapped::note_mapped(key);
+        write();
+        fill.done();
+        assert_eq!(mapped::next_write(key), Some(None));
+        // Two uploads at once.
+        let first = filling(key, start, LEN, desc, None, false);
+        let second = filling(key, start, LEN, desc, None, false);
+        second.done();
+        first.done();
+        assert_eq!(mapped::next_write(key), Some(None));
+        // An image filled for another address, some time ago.
+        retire(key);
+        assert_eq!(mapped::next_write(key), None);
+        mapped::reused(key, start, LEN, desc);
+        assert_eq!(mapped::next_write(key), Some(None));
+        // One upload, no write: nothing to do. A failed one leaves the shadow as it was.
+        filling(key, start, LEN, desc, None, false).done();
+        assert_eq!(mapped::next_write(key), None);
+        drop(filling(key, start, LEN, desc, None, false));
+        assert_eq!(mapped::next_write(key), None);
+        mapped::forget_mapped(key);
+    });
+}

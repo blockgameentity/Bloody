@@ -360,7 +360,9 @@ fn note_shown(key: usize, start: u64, len: u64, desc: &ResourceDesc, is_placed: 
         super::readonly_cap::note_reopened(key, crate::frame::current());
     }
     crate::phys::census_use::note(start, len, crate::phys::census_use::TEXTURE);
-    super::mapped::keep_shadow(key, start, len);
+    if !crate::pipeline::placed_volatile::ordered() {
+        super::mapped::keep_shadow(key, start, len, desc);
+    }
     true
 }
 

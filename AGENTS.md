@@ -153,6 +153,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       `map_readback.{map_buffer,copied,written}`. The water's CPU views do not use `Map` and still read old memory.
     - `VICTORY_FORMAT_STAND_IN=1` (**off**, not run yet, no warm): a B5G5R5A1 / B4G4R4A4 / R9G9B9E5 texture with unordered access is made as RGBA8 /
       RGBA16F where the device cannot store to it. The title has one such full-screen target (86); without the switch its compute writes are lost.
+      And the shadow of a CPU-mapped texture (glyph cache, `target/mapped.rs`): copied before the upload and, for packed linear rows,
+      uploaded from that copy; where the image's bytes are not known (reused image, crossed uploads) mip 0 is written once in full.
   - **Emitter (keyed, so a change needs a warm):**
     - `VICTORY_LANE_EXACT_LOOPS=narrow`. The default; `=0` = old split plan, `=1` = every region.
     - `VICTORY_ROTATED_LOOPS` (default on 2026-12-19; `=0` = node splitting): a rotated loop entered at two blocks by one

@@ -160,24 +160,29 @@ pub(super) fn make(
     let fill = made::filling(key, ptr as u64, span_bytes, &desc, phys_info.as_ref().map(|(_, _, pk)| pk), false);
     // A stand-in's texels are wider than the title's: it starts as zeros.
     let stands_in = super::stand_in::stands_in(desc.console_format(), img_desc.format);
+    // A mapped texture is uploaded from the copy its shadow keeps, not from a second read.
+    let copy = if stands_in { None } else { fill.copy(needed) };
     let gpu_detiled = !stands_in
+        && copy.is_none()
         && source.can_try_gpu(needed)
         && gpu_detile::try_detile_gpu(device, &img, ptr as u64, &desc, 0, 0);
     if !gpu_detiled {
-        if !stands_in && !source.prepare_host() {
+        if !stands_in && copy.is_none() && !source.prepare_host() {
             super::made::retire(key);
             return None;
         }
         let readable = !stands_in && source.covers(needed);
         let zeros;
-        let detiled = readable
+        let detiled = (readable && copy.is_none())
             .then(|| {
                 let _t = crate::counters::time(crate::counters::Stage::Detile);
                 linear_mip0(ptr, &desc, needed)
             })
             .flatten();
         let pulled;
-        let bytes = if let Some(d) = detiled.as_deref() {
+        let bytes = if let Some(copy) = copy {
+            copy
+        } else if let Some(d) = detiled.as_deref() {
             d
         } else if readable {
             crate::counters::memory::read(crate::counters::memory::Reader::Upload, ptr as u64, needed);

@@ -17,8 +17,8 @@
 //! Its next mark costs a remake (`dirty.unhashed`).
 //!
 //! `VICTORY_PLACED_VOLATILE_ORDERED=0` = the old order. A write and its undoing, both inside one
-//! upload, cannot be seen by a hash. A mapped texture's shadow (`mapped::keep_shadow`) is still
-//! taken after the upload.
+//! upload, cannot be seen by a hash. A mapped texture's shadow (`mapped::Upload`) is copied in
+//! [`filling`] too and kept by [`Fill::done`]; [`Fill::copy`] hands it to the upload.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,7 +27,7 @@ use super::{BY_KEY, MadeRecord, PhysKey, insert_made, insert_made_with, key_shar
 use crate::pipeline::placed_volatile::ordered;
 use crate::resource::ResourceDesc;
 use crate::target::phys_cache::{self, TrackedImage};
-use crate::target::{content_hash, dirty};
+use crate::target::{content_hash, dirty, mapped};
 
 /// An upload into `key`'s image that has begun.
 #[must_use]
@@ -35,27 +35,43 @@ pub(in crate::target) struct Fill {
     key: usize,
     /// Never used twice; `0` = no record to settle.
     token: u64,
+    /// `None` when there is no record to settle.
+    mapped: Option<mapped::Upload>,
+    /// No other upload into the image was running when this one began.
+    alone: bool,
 }
 
 impl Fill {
-    /// Everything that reads the memory is issued.
-    pub(in crate::target) fn done(mut self) {
-        self.settle(true);
+    /// The bytes to upload instead of reading the memory again: a mapped texture's, when they are `needed` packed bytes.
+    pub(in crate::target) fn copy(&self, needed: u64) -> Option<&[u8]> {
+        self.mapped.as_ref()?.copy(needed)
     }
 
-    fn settle(&mut self, filled: bool) {
+    /// Everything that reads the memory is issued.
+    pub(in crate::target) fn done(mut self) {
+        if self.settle(true)
+            && let Some(upload) = self.mapped.take()
+        {
+            upload.end(self.alone);
+        }
+    }
+
+    /// Whether the record was still this fill's.
+    fn settle(&mut self, filled: bool) -> bool {
         let token = std::mem::take(&mut self.token);
         if token == 0 {
-            return;
+            return false;
         }
         let mut guard = BY_KEY[key_shard_idx(self.key)].map.write();
         // Retired meanwhile, or another thread began to fill it since: not this fill's record.
-        if let Some(r) = guard.as_mut().and_then(|m| m.get_mut(&self.key)).filter(|r| r.filling == token) {
-            r.filling = 0;
-            if !filled {
-                r.hash = None;
-            }
+        let Some(r) = guard.as_mut().and_then(|m| m.get_mut(&self.key)).filter(|r| r.filling == token) else {
+            return false;
+        };
+        r.filling = 0;
+        if !filled {
+            r.hash = None;
         }
+        true
     }
 }
 
@@ -75,18 +91,21 @@ pub(in crate::target) fn filling(
     is_placed: bool,
 ) -> Fill {
     if desc.gpu_writable() || !ordered() {
-        return Fill { key, token: 0 };
+        return Fill { key, token: 0, mapped: None, alone: true };
     }
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
     let end = start.saturating_add(len);
     let hash = content_hash::of(start, end);
+    let upload = mapped::Upload::begin(key, start, len, desc);
+    let mut alone = true;
     insert_made_with(key, start, end, phys.cloned(), is_placed, false, |prev| {
         // Two uploads of different bytes at once: which one the image ends up with is not known.
+        alone = prev.is_none_or(|r| r.filling == 0);
         let other = prev.is_some_and(|r| r.filling != 0 && r.hash != hash);
         (if other { None } else { hash }, token)
     });
-    Fill { key, token }
+    Fill { key, token, mapped: Some(upload), alone }
 }
 
 /// Whether `key`'s image is being filled now.
@@ -131,6 +150,10 @@ pub(in crate::target) fn reused_with_phys(
     }
     if !ordered() {
         return hash_now(key, start, len, phys, is_placed);
+    }
+    // Without `phys` the image was the key's own: whoever filled it keeps its shadow.
+    if phys.is_some() {
+        mapped::reused(key, start, len, desc);
     }
     let end = start.saturating_add(len);
     let same = |r: &&MadeRecord| r.start == start && r.end == end && !r.writable;

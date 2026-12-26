@@ -1,13 +1,20 @@
 //! In-place row refresh for CPU-mapped textures (such as Scaleform's glyph
 //! cache) that the title writes directly without a remap call.
+//!
+//! No call reports such a write, so the shadow is all that finds it: it must never hold bytes newer
+//! than the image's, or "unchanged" is said of an old image for good. So the copy is made before the
+//! upload reads the memory ([`Upload`]) and, where it can be, is what is uploaded. Where the image's
+//! bytes are not known the shadow says so and the whole of mip 0 is written at the next check.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::TARGETS;
+use crate::resource::ResourceDesc;
 
 /// Textures the title has `Map`ped: the CPU may write them at any time
 /// without a call saying so (Scaleform rasterises each new glyph straight
@@ -21,9 +28,21 @@ static MAPPED_SINGLE: AtomicUsize = AtomicUsize::new(0);
 /// What a mapped texture's image was made from.
 struct Shadow {
     start: u64,
-    bytes: Vec<u8>,
+    len: usize,
+    /// What the image shows of `start..start + len`; `None` = not known, the next check writes all of it.
+    bytes: Option<Vec<u8>>,
     /// When last compared.
-    checked: std::time::Instant,
+    checked: Instant,
+    /// A [`refresh_mapped`] is writing the image: a second one could land first and be noted last.
+    writing: bool,
+    /// When the last such write ended.
+    written: Option<Instant>,
+}
+
+impl Shadow {
+    fn new(start: u64, len: usize, bytes: Option<Vec<u8>>) -> Shadow {
+        Shadow { start, len, bytes, checked: Instant::now(), writing: false, written: None }
+    }
 }
 
 /// Each shadow has its own lock: a compare reads a whole texture and must not hold up the binds of others.
@@ -106,21 +125,117 @@ pub(super) fn forget_mapped(key: usize) {
     }
 }
 
-/// Keeps the bytes a mapped texture's image was just made from.
-pub(super) fn keep_shadow(key: usize, start: u64, len: u64) {
-    if !is_mapped(key) {
+/// Whether the texture's rows are refreshed at all: a tiled one keeps its first image and needs no shadow.
+fn linear(desc: &ResourceDesc) -> bool {
+    crate::resource::texture_layout(desc).is_none_or(|t| {
+        t.planes.first().is_none_or(|p| p.layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR)
+    })
+}
+
+/// Whether the memory starts with mip 0 as the packed rows an upload takes (`made::linear_mip0`
+/// has nothing to do). Linear mips lie smallest first, so mip 0 is at the start only when alone.
+fn packed(desc: &ResourceDesc) -> bool {
+    crate::resource::texture_layout(desc).is_none_or(|t| {
+        t.planes.len() == 1
+            && t.planes[0].layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
+            && t.planes[0].layout.mips.first().is_some_and(|m| {
+                m.offset == 0 && m.pitch == m.width && m.rows == m.height && m.depth <= 1
+            })
+    })
+}
+
+/// A copy of title memory that is known to be readable.
+///
+/// # Safety
+/// `start..start + len` is mapped and readable.
+unsafe fn copy_of(start: u64, len: usize) -> Vec<u8> {
+    // SAFETY: the caller's contract.
+    let raw = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+    let bytes = super::detile::pull_if_wc(start, raw).into_owned();
+    crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, start, len as u64);
+    bytes
+}
+
+fn readable(start: u64, len: usize) -> bool {
+    start >= 0x10000 && crate::maps::readable_end(start).is_some_and(|end| end >= start.saturating_add(len as u64))
+}
+
+fn insert(map: &mut FxHashMap<usize, Arc<Mutex<Shadow>>>, key: usize, shadow: Shadow) {
+    if map.insert(key, Arc::new(Mutex::new(shadow))).is_none() {
+        bucket(key).fetch_add(1, Ordering::Release);
+    }
+}
+
+/// The old order (`VICTORY_PLACED_VOLATILE_ORDERED=0`): the memory as it is after the upload.
+pub(super) fn keep_shadow(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
+    if !is_mapped(key) || !linear(desc) {
         return;
     }
     // SAFETY: the image was just uploaded from these bytes, so they are
     // mapped and readable.
-    let raw = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) };
-    let bytes = super::detile::pull_if_wc(start, raw).into_owned();
-    crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, start, len);
+    let bytes = unsafe { copy_of(start, len as usize) };
+    let mut guard = SHADOWS.lock();
+    insert(guard.get_or_insert_with(FxHashMap::default), key, Shadow::new(start, len as usize, Some(bytes)));
+}
+
+/// An upload of `start..start + len` into `key`'s image, begun before anything reads the memory.
+pub(super) struct Upload {
+    key: usize,
+    start: u64,
+    len: usize,
+    desc: ResourceDesc,
+    begun: Instant,
+    /// The copy, when the title had mapped the texture and the memory was readable.
+    bytes: Option<Vec<u8>>,
+}
+
+impl Upload {
+    pub(super) fn begin(key: usize, start: u64, len: u64, desc: &ResourceDesc) -> Upload {
+        let len = len as usize;
+        let begun = Instant::now();
+        let bytes = (is_mapped(key) && linear(desc) && readable(start, len)).then(|| {
+            // SAFETY: just checked.
+            unsafe { copy_of(start, len) }
+        });
+        Upload { key, start, len, desc: *desc, begun, bytes }
+    }
+
+    /// The copy, when it is exactly the `needed` bytes of packed rows the upload takes: uploading it
+    /// saves a read of the memory, and image and shadow are then the same bytes.
+    pub(super) fn copy(&self, needed: u64) -> Option<&[u8]> {
+        self.bytes.as_deref().filter(|b| b.len() as u64 == needed && packed(&self.desc))
+    }
+
+    /// The image is filled. `alone`: no other upload into it ran at the same time.
+    pub(super) fn end(self, alone: bool) {
+        // Asked again: the title may have mapped it during the upload.
+        if !is_mapped(self.key) || !linear(&self.desc) {
+            return;
+        }
+        let mut guard = SHADOWS.lock();
+        let map = guard.get_or_insert_with(FxHashMap::default);
+        // Rows an older check wrote meanwhile may lie over the upload's or under them. One that ends
+        // after this finds another shadow than its own (`finish`).
+        let crossed = map.get(&self.key).is_some_and(|s| {
+            s.try_lock().is_none_or(|s| s.written.is_some_and(|at| at >= self.begun))
+        });
+        let bytes = self.bytes.filter(|_| alone && !crossed);
+        if bytes.is_some() || packed(&self.desc) {
+            insert(map, self.key, Shadow::new(self.start, self.len, bytes));
+        }
+    }
+}
+
+/// `key` was handed an image filled earlier for another address: what the memory held then is not known.
+pub(super) fn reused(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
+    if !is_mapped(key) || !packed(desc) {
+        return;
+    }
     let mut guard = SHADOWS.lock();
     let map = guard.get_or_insert_with(FxHashMap::default);
-    let shadow = Shadow { start, bytes, checked: std::time::Instant::now() };
-    if map.insert(key, Arc::new(Mutex::new(shadow))).is_none() {
-        bucket(key).fetch_add(1, Ordering::Release);
+    // One that is there is of a thread that made the image meanwhile.
+    if !map.contains_key(&key) {
+        insert(map, key, Shadow::new(start, len as usize, None));
     }
 }
 
@@ -215,82 +330,11 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
     if !refresh_enabled() {
         return;
     }
-    let (snapshot, first, last) = {
-        // Another thread is comparing it now: its answer serves this bind too, as one of the last 4 ms does.
-        let Some(mut shadow) = shadow.try_lock() else { return };
-        let Shadow { start, bytes, checked } = &mut *shadow;
-        // At most once per `CHECK_EVERY`: an uncapped run presents ~600
-        // frames a second and the compare reads the whole texture, so one
-        // per frame was a quarter of the run's CPU. A title at 60 Hz still
-        // gets one per frame.
-        const CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(4);
-        if checked.elapsed() < CHECK_EVERY && !check_every_bind() {
-            return;
-        }
-        *checked = std::time::Instant::now();
-        // SAFETY: the memory of a resource a descriptor names this frame,
-        // which the title keeps alive while it is in use; the length is the
-        // one it was uploaded with.
-        let raw_now = unsafe { std::slice::from_raw_parts(*start as *const u8, bytes.len()) };
-        let now = super::detile::pull_if_wc(*start, raw_now);
-        crate::counters::memory::read(
-            crate::counters::memory::Reader::MappedCompare,
-            *start,
-            bytes.len() as u64,
-        );
-        let Some((first, last)) = changed_span(now.as_ref(), bytes) else {
-            return;
-        };
-        // What is copied is what the shadow then says was: the CPU may go
-        // on writing the memory meanwhile.
-        (now.into_owned(), first, last)
-    };
-    let linear =
-        crate::resource::texture_memory(key as crate::object::This).is_some_and(|(_, desc)| {
-            crate::resource::texture_layout(&desc).is_none_or(|t| {
-                t.planes.first().is_none_or(|p| {
-                    p.layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
-                })
-            })
-        });
-    if !linear {
-        return;
-    }
-    let result = {
-        let Some(image) = TARGETS.with_ref(key, |t| Arc::clone(&t.image)) else {
-            return;
-        };
-        let d = image.description();
-        if !d.is_2d() {
-            return;
-        }
-        let (Some(row), Some(whole)) = (
-            victory_vulkan::upload::byte_size(d.format, d.width, 1),
-            victory_vulkan::upload::byte_size(d.format, d.width, d.height),
-        ) else {
-            return;
-        };
-        if row == 0 || whole as usize > snapshot.len() || last as u64 >= whole {
-            return;
-        }
-        // In rows of blocks, then in texels: a compressed row is 4 texels high.
-        let block_h = d.height.div_ceil((whole / row) as u32).max(1);
-        let (top, bottom) = (first as u64 / row, last as u64 / row + 1);
-        let y = top as u32 * block_h;
-        let rect = (
-            0,
-            y,
-            d.width,
-            ((bottom - top) as u32 * block_h).min(d.height - y),
-        );
-        // SAFETY: `snapshot` holds the whole of mip 0 (`whole` bytes, checked).
-        unsafe { victory_vulkan::upload::refresh_region(device, &image, snapshot.as_ptr(), rect) }
-            .map(|()| (rect.1, rect.1 + rect.3))
-    };
+    let Some((snapshot, changed)) = rewritten(&shadow) else { return };
+    let result = write_rows(device, key, &snapshot, changed);
+    finish(key, &shadow, matches!(result, Some(Ok(_))).then_some(snapshot));
     match result {
-        Ok(rows) => {
-            // A shadow made meanwhile (the image was made again) is another one and holds newer bytes.
-            shadow.lock().bytes.copy_from_slice(&snapshot);
+        Some(Ok(rows)) => {
             static SAID: AtomicU64 = AtomicU64::new(0);
             let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 4 || n.is_power_of_two() || std::env::var_os("VICTORY_GLYPH_TRACE").is_some() {
@@ -303,34 +347,181 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
                 );
             }
         }
-        Err(why) => {
+        Some(Err(why)) => {
             tracing::warn!(key = format_args!("{key:#x}"), %why, "a mapped texture's written rows did not reach its image");
         }
+        None => {}
     }
+}
+
+/// The memory now and the first and last byte the image lacks (`None`: all of mip 0), or `None` when
+/// there is nothing to write or it is too early to look. After `Some`, call [`finish`].
+#[allow(clippy::type_complexity)]
+fn rewritten(shadow: &Mutex<Shadow>) -> Option<(Vec<u8>, Option<(usize, usize)>)> {
+    // Another thread is comparing it now: its answer serves this bind too, as one of the last 4 ms does.
+    let mut shadow = shadow.try_lock()?;
+    // At most once per `CHECK_EVERY`: an uncapped run presents ~600
+    // frames a second and the compare reads the whole texture, so one
+    // per frame was a quarter of the run's CPU. A title at 60 Hz still
+    // gets one per frame.
+    const CHECK_EVERY: Duration = Duration::from_millis(4);
+    if shadow.writing || (shadow.checked.elapsed() < CHECK_EVERY && !check_every_bind()) {
+        return None;
+    }
+    shadow.checked = Instant::now();
+    let (start, len) = (shadow.start, shadow.len);
+    let found = match &shadow.bytes {
+        Some(then) => {
+            // SAFETY: the memory of a resource a descriptor names this frame,
+            // which the title keeps alive while it is in use; the length is the
+            // one it was uploaded with.
+            let raw_now = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+            let now = super::detile::pull_if_wc(start, raw_now);
+            crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, start, len as u64);
+            let span = changed_span(now.as_ref(), then)?;
+            // What is copied is what the shadow then says was: the CPU may go
+            // on writing the memory meanwhile.
+            (now.into_owned(), Some(span))
+        }
+        None if readable(start, len) => {
+            // SAFETY: just checked.
+            (unsafe { copy_of(start, len) }, None)
+        }
+        None => return None,
+    };
+    shadow.writing = true;
+    Some(found)
+}
+
+/// Ends what [`rewritten`] began: the image now shows `shown` (`None`: nothing was written).
+fn finish(key: usize, shadow: &Arc<Mutex<Shadow>>, shown: Option<Vec<u8>>) {
+    let wrote = shown.is_some();
+    {
+        let mut shadow = shadow.lock();
+        shadow.writing = false;
+        if wrote {
+            shadow.bytes = shown;
+            shadow.written = Some(Instant::now());
+        }
+    }
+    // The image was filled again meanwhile, and these older rows may lie over the newer ones.
+    if wrote
+        && let Some(current) = shadow_of(key)
+        && !Arc::ptr_eq(&current, shadow)
+    {
+        current.lock().bytes = None;
+    }
+}
+
+/// Writes the rows of `changed` (`None`: all) of `snapshot` into mip 0 of `key`'s image; the rows
+/// written, or `None` when the image cannot take them.
+fn write_rows(
+    device: &victory_vulkan::device::Device,
+    key: usize,
+    snapshot: &[u8],
+    changed: Option<(usize, usize)>,
+) -> Option<Result<(u32, u32), String>> {
+    let image = TARGETS.with_ref(key, |t| Arc::clone(&t.image))?;
+    let d = image.description();
+    if !d.is_2d() {
+        return None;
+    }
+    let row = victory_vulkan::upload::byte_size(d.format, d.width, 1)?;
+    let whole = victory_vulkan::upload::byte_size(d.format, d.width, d.height)?;
+    if row == 0 || whole < row || whole as usize > snapshot.len() {
+        return None;
+    }
+    let (first, last) = changed.unwrap_or((0, whole as usize - 1));
+    if last as u64 >= whole {
+        return None;
+    }
+    // In rows of blocks, then in texels: a compressed row is 4 texels high.
+    let block_h = d.height.div_ceil((whole / row) as u32).max(1);
+    let (top, bottom) = (first as u64 / row, last as u64 / row + 1);
+    let y = top as u32 * block_h;
+    let rect = (0, y, d.width, ((bottom - top) as u32 * block_h).min(d.height - y));
+    // SAFETY: `snapshot` holds the whole of mip 0 (`whole` bytes, checked).
+    let sent = unsafe { victory_vulkan::upload::refresh_region(device, &image, snapshot.as_ptr(), rect) };
+    Some(sent.map(|()| (rect.1, rect.1 + rect.3)))
+}
+
+/// Tests: what the next check of `key` would write (see [`rewritten`]); nothing is written.
+#[cfg(test)]
+pub(super) fn next_write(key: usize) -> Option<Option<(usize, usize)>> {
+    std::thread::sleep(Duration::from_millis(6));
+    let shadow = shadow_of(key)?;
+    let (_, changed) = rewritten(&shadow)?;
+    finish(key, &shadow, None);
+    Some(changed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// 64 x 64 R32_FLOAT, linear: 256-byte rows, packed.
+    fn desc() -> ResourceDesc {
+        ResourceDesc::sampled(41, 64, 64).with_layout(1)
+    }
+
+    /// Rows of an older check and a new upload cross: whichever landed last, the image's bytes are not known.
+    #[test]
+    fn a_check_that_crosses_an_upload_leaves_no_false_shadow() {
+        let _serial = crate::test_serial::lock();
+        let key = 0x7000_5550usize;
+        let mut memory = vec![3u8; 0x4000];
+        let start = memory.as_mut_ptr() as u64;
+        if !readable(start, 0x4000) {
+            return;
+        }
+        // SAFETY: `memory` lives to the end of the test and nothing else borrows it.
+        let write = |v: u8| unsafe { std::ptr::write_volatile((start as *mut u8).add(0x100), v) };
+        note_mapped(key);
+        for check_ends_first in [true, false] {
+            forget_shadow(key);
+            Upload::begin(key, start, 0x4000, &desc()).end(true);
+            assert_eq!(next_write(key), None);
+            write(if check_ends_first { 7 } else { 8 });
+            std::thread::sleep(Duration::from_millis(6));
+            let old = shadow_of(key).unwrap();
+            let (rows, changed) = rewritten(&old).expect("written");
+            assert_eq!(changed, Some((0x100, 0x100)));
+            std::thread::sleep(Duration::from_millis(6));
+            assert!(rewritten(&old).is_none(), "one write at a time");
+            let upload = Upload::begin(key, start, 0x4000, &desc());
+            if check_ends_first {
+                finish(key, &old, Some(rows));
+                upload.end(true);
+            } else {
+                upload.end(true);
+                finish(key, &old, Some(rows));
+            }
+            assert_eq!(next_write(key), Some(None), "all of it is written again");
+        }
+        forget_shadow(key);
+        forget_mapped(key);
+        drop(memory);
+    }
+
     /// The filter follows the map: a key is found from `keep_shadow` to `forget_shadow`, whatever else shares
     /// its bucket, and every bucket is back where it was after the last one goes.
     #[test]
     fn a_texture_has_a_shadow_from_keep_to_forget() {
         let _serial = crate::test_serial::lock();
-        let memory = [vec![3u8; 64], vec![4u8; 64]];
+        let memory = [vec![3u8; 0x4000], vec![4u8; 0x4000]];
+        let desc = desc();
         let a = 0x7000_1230usize;
         let b = (1..).map(|i| a + i * 16).find(|&k| std::ptr::eq(bucket(k), bucket(a))).unwrap();
         let before = bucket(a).load(Ordering::Relaxed);
         assert!(shadow_of(a).is_none());
-        keep_shadow(a, memory[0].as_ptr() as u64, 64);
+        keep_shadow(a, memory[0].as_ptr() as u64, 0x4000, &desc);
         assert!(shadow_of(a).is_none(), "never mapped");
         for (key, m) in [(a, &memory[0]), (b, &memory[1]), (a, &memory[1])] {
             note_mapped(key);
-            keep_shadow(key, m.as_ptr() as u64, 64);
+            keep_shadow(key, m.as_ptr() as u64, 0x4000, &desc);
         }
         assert_eq!(bucket(a).load(Ordering::Relaxed), before + 2);
-        assert_eq!(shadow_of(a).unwrap().lock().bytes, memory[1]);
+        assert_eq!(shadow_of(a).unwrap().lock().bytes.as_ref(), Some(&memory[1]));
         forget_shadow(a);
         forget_shadow(a);
         assert!(shadow_of(a).is_none() && shadow_of(b).is_some());
