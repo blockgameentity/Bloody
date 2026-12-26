@@ -2285,7 +2285,10 @@ enum EnhancedMemory {
     #[default]
     None,
     Full,
-    One(victory_vulkan::command::Barrier),
+    One {
+        barrier: victory_vulkan::command::Barrier,
+        indirect_widened: bool,
+    },
 }
 
 fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
@@ -2315,8 +2318,8 @@ fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
             return read;
         }
         victory_vulkan::title_barrier::note_split_dropped(dropped);
-        if let Some(b) = victory_vulkan::command::enhanced_memory_barrier(&raw) {
-            read.memory = EnhancedMemory::One(b);
+        if let (Some(barrier), indirect_widened) = victory_vulkan::command::enhanced_memory_barrier_info(&raw) {
+            read.memory = EnhancedMemory::One { barrier, indirect_widened };
         }
     }
     if !groups.is_null() && crate::target::has_any_depth_uav_twin() {
@@ -2330,7 +2333,19 @@ fn enhanced_apply(this: This, read: Enhanced) {
     match read.memory {
         EnhancedMemory::None => {}
         EnhancedMemory::Full => record_memory_barrier(this),
-        EnhancedMemory::One(b) => record(this, victory_vulkan::stream::Command::Barrier(vec![b])),
+        EnhancedMemory::One { barrier, indirect_widened } => {
+            if !this.is_null() {
+                // SAFETY: same as `record`: the title passes one of our lists,
+                // and it does not reset the list while recording into it.
+                unsafe {
+                    (*this.cast::<List>())
+                        .vulkan
+                        .lock()
+                        .stream_mut()
+                        .barrier_with_indirect_mark(vec![barrier], indirect_widened);
+                }
+            }
+        }
     }
     if !read.syncs.is_empty() {
         sync_depth_uav_twins(this, &read.syncs, "barrier_groups");

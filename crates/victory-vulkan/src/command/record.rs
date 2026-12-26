@@ -276,7 +276,19 @@ fn init_drop_r2r(slot: &std::sync::atomic::AtomicU8) -> bool {
 /// returning `None` for pure no-sync barriers and falling back to `Barrier::Memory`
 /// when both stages are `ALL_COMMANDS`.
 pub fn enhanced_memory_barrier(barriers: &[[u32; 4]]) -> Option<Barrier> {
-    enhanced_memory_barrier_opts(barriers, drop_r2r_enabled(), sync_none_enabled())
+    enhanced_memory_barrier_info(barriers).0
+}
+
+/// Like [`enhanced_memory_barrier`], also reporting whether the barrier lacked
+/// `D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT` (`0x200`) and was widened with
+/// `DRAW_INDIRECT | INDIRECT_COMMAND_READ`.
+pub fn enhanced_memory_barrier_info(barriers: &[[u32; 4]]) -> (Option<Barrier>, bool) {
+    enhanced_memory_barrier_full(
+        barriers,
+        drop_r2r_enabled(),
+        sync_none_enabled(),
+        super::indirect_exact::indirect_read_exact_enabled(),
+    )
 }
 
 /// Whether half-open read-to-read entries are kept from widening their siblings
@@ -299,11 +311,23 @@ pub(crate) fn enhanced_memory_barrier_with(barriers: &[[u32; 4]], drop_cross_r2r
 /// side of an unrelated sibling. Only when every other entry left names both sides: a batch that
 /// ends one resource and begins another (aliased memory) gets its order from the pairing. Image
 /// layouts are not decided here (`target_layout`), so no transition is lost.
+#[cfg(test)]
 fn enhanced_memory_barrier_opts(
     barriers: &[[u32; 4]],
     drop_cross_r2r: bool,
     sync_none: bool,
 ) -> Option<Barrier> {
+    enhanced_memory_barrier_full(barriers, drop_cross_r2r, sync_none, false).0
+}
+
+/// Innermost form of [`enhanced_memory_barrier_info`] taking all barrier switches.
+/// Returns `(barrier, widened_without_indirect_bit)`.
+fn enhanced_memory_barrier_full(
+    barriers: &[[u32; 4]],
+    drop_cross_r2r: bool,
+    sync_none: bool,
+    exact_indirect: bool,
+) -> (Option<Barrier>, bool) {
     use super::{ALL_READS, ALL_WRITES};
     use crate::frame_graph::stages::expand_stages;
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
@@ -411,32 +435,47 @@ fn enhanced_memory_barrier_opts(
         if dropped_any_r2r && src_stage.is_empty() && dst_stage.is_empty() {
             crate::barrier_census::note_r2r_dropped();
         }
-        return None;
+        return (None, false);
     }
     if src_stage == S::ALL_COMMANDS && dst_stage == S::ALL_COMMANDS {
         // The widest ask stays the widest barrier: the title named no stage, and nothing is gained by
         // trusting its access words here.
-        return Some(Barrier::Memory { src_access: ALL_WRITES, dst_access: ALL_READS | ALL_WRITES });
+        return (Some(Barrier::Memory { src_access: ALL_WRITES, dst_access: ALL_READS | ALL_WRITES }), false);
     }
     // Always guard `DRAW_INDIRECT` (`vkCmdDispatchIndirect` /
     // `vkCmdDrawMeshTasksIndirectEXT`) when compute or graphics shader stages
     // participate in a write barrier, so indirect argument writes from compute
     // never race with the indirect draw/dispatch consumer. Pure read-to-read
     // barriers carry no writes to make visible to indirect command fetch.
-    if (!src_access.is_empty()
-        && (dst_stage.intersects(S::COMPUTE_SHADER | S::ALL_GRAPHICS | S::VERTEX_SHADER)
-            || src_stage.intersects(S::COMPUTE_SHADER)))
-        || dst_access.contains(A::INDIRECT_COMMAND_READ)
-    {
+    // With `VICTORY_INDIRECT_READ_EXACT=1`, leave the widening out when the
+    // title did not ask for `INDIRECT_ARGUMENT` (`0x200`); `Stream::record_with`
+    // injects one consumer barrier before the next unclamped indirect consumer.
+    let want_widen = super::indirect_exact::needs_indirect_widening(
+        src_stage, dst_stage, src_access, dst_access,
+    );
+    let mut widened_without_bit = false;
+    if dst_access.contains(A::INDIRECT_COMMAND_READ) {
         dst_stage |= S::DRAW_INDIRECT;
         dst_access |= A::INDIRECT_COMMAND_READ;
+    } else if want_widen {
+        if exact_indirect {
+            crate::barrier_ask::note_indirect_exact_omitted();
+        } else {
+            dst_stage |= S::DRAW_INDIRECT;
+            dst_access |= A::INDIRECT_COMMAND_READ;
+            widened_without_bit = true;
+            crate::barrier_ask::note_indirect_widened();
+        }
     }
-    Some(Barrier::MemoryScoped {
-        src_stage,
-        dst_stage,
-        src_access,
-        dst_access,
-    })
+    (
+        Some(Barrier::MemoryScoped {
+            src_stage,
+            dst_stage,
+            src_access,
+            dst_access,
+        }),
+        widened_without_bit,
+    )
 }
 
 impl Barrier {
@@ -1569,6 +1608,10 @@ mod tests {
 #[cfg(test)]
 #[path = "barrier_sync_none_tests.rs"]
 mod barrier_sync_none_tests;
+
+#[cfg(test)]
+#[path = "indirect_exact_tests.rs"]
+mod indirect_exact_tests;
 
 #[cfg(test)]
 #[path = "barrier_keep_state_tests.rs"]

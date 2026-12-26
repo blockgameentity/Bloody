@@ -118,6 +118,13 @@ static R2R_KEPT_ALL_STAGE: AtomicU64 = AtomicU64::new(0);
 static R2R_KEPT_NO_ACCESS: AtomicU64 = AtomicU64::new(0);
 static R2R_KEPT_DS_READ: AtomicU64 = AtomicU64::new(0);
 static R2R_KEPT_CROSS_STAGE: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_WIDENED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_WIDENED_FOLLOWED_INDIRECT: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_WIDENED_FOLLOWED_CLAMP: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_WIDENED_FOLLOWED_EITHER: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_EXACT_OMITTED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_EXACT_INJECTED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_EXACT_INJECTED_EOS: AtomicU64 = AtomicU64::new(0);
 
 /// Why `group_barriers` fell back to a full memory barrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,6 +243,37 @@ pub fn note_sync_none(entries: u64, narrower: bool) {
     SYNC_NONE_NARROWED.fetch_add(u64::from(narrower), Relaxed);
 }
 
+/// Counts one write barrier lacking `INDIRECT_ARGUMENT` (`0x200`) that was widened with `DRAW_INDIRECT`.
+pub fn note_indirect_widened() {
+    INDIRECT_WIDENED.fetch_add(1, Relaxed);
+}
+
+/// Adds follow-up counts for widened barriers seen before the next barrier of the same command buffer.
+pub fn note_indirect_widened_followups(indirect: u64, clamp: u64, either: u64) {
+    if indirect != 0 {
+        INDIRECT_WIDENED_FOLLOWED_INDIRECT.fetch_add(indirect, Relaxed);
+    }
+    if clamp != 0 {
+        INDIRECT_WIDENED_FOLLOWED_CLAMP.fetch_add(clamp, Relaxed);
+    }
+    if either != 0 {
+        INDIRECT_WIDENED_FOLLOWED_EITHER.fetch_add(either, Relaxed);
+    }
+}
+
+/// Counts one write barrier where `VICTORY_INDIRECT_READ_EXACT=1` left `DRAW_INDIRECT` out.
+pub fn note_indirect_exact_omitted() {
+    INDIRECT_EXACT_OMITTED.fetch_add(1, Relaxed);
+}
+
+/// Counts one consumer `DRAW_INDIRECT` barrier injected by `VICTORY_INDIRECT_READ_EXACT=1`.
+pub fn note_indirect_exact_injected(end_of_stream: bool) {
+    INDIRECT_EXACT_INJECTED.fetch_add(1, Relaxed);
+    if end_of_stream {
+        INDIRECT_EXACT_INJECTED_EOS.fetch_add(1, Relaxed);
+    }
+}
+
 /// Counts why an ask-classified read-to-read entry was kept.
 pub fn note_r2r_skip(reason: R2rSkip) {
     let counter = match reason {
@@ -338,6 +376,13 @@ pub fn fields() -> Vec<(String, u64)> {
         ("r2r_kept_no_access", &R2R_KEPT_NO_ACCESS),
         ("r2r_kept_ds_read", &R2R_KEPT_DS_READ),
         ("r2r_kept_cross_stage", &R2R_KEPT_CROSS_STAGE),
+        ("indirect_widened", &INDIRECT_WIDENED),
+        ("indirect_widened_followed_indirect", &INDIRECT_WIDENED_FOLLOWED_INDIRECT),
+        ("indirect_widened_followed_clamp", &INDIRECT_WIDENED_FOLLOWED_CLAMP),
+        ("indirect_widened_followed_either", &INDIRECT_WIDENED_FOLLOWED_EITHER),
+        ("indirect_exact_omitted", &INDIRECT_EXACT_OMITTED),
+        ("indirect_exact_injected", &INDIRECT_EXACT_INJECTED),
+        ("indirect_exact_injected_eos", &INDIRECT_EXACT_INJECTED_EOS),
     ].into_iter().map(|(n, c)| (format!("barrier_ask_{n}"), c.load(Relaxed))));
     out.extend(SYNCS.lock().iter().map(|((f, c), n)| (format!("barrier_ask_sync_flags{f:x}_control{c:x}"), *n)));
     out.extend(FULL.lock().iter().map(|((b, a), n)| (format!("barrier_ask_full_before{b:x}_after{a:x}"), *n)));

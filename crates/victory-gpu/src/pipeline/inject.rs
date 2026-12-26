@@ -60,6 +60,7 @@ pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>
     let mut last_graphics_sets_idx: Option<usize> = None;
     let mut current_opening_idx: Option<usize> = None;
     let graphics_point = victory_vulkan::stream::handles::graphics();
+    let widened_indirect = stream.widened_indirect_ordinals().to_vec();
     let commands = stream.into_commands();
     // Up to sixteen commands follow each opening: bind, sets, the dynamic block, vertex, index.
     let mut with = Vec::with_capacity(commands.len() + openings * 16);
@@ -111,7 +112,9 @@ pub(crate) fn passes(stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<State>
             current_opening_idx = None;
         }
     }
-    Stream::from_commands(with)
+    let mut out = Stream::from_commands(with);
+    out.set_widened_indirect_ordinals(widened_indirect);
+    out
 }
 
 fn null_bind(command: &Command, graphics_point: ash::vk::PipelineBindPoint) -> bool {

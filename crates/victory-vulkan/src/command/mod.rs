@@ -76,6 +76,7 @@ pub fn guard_range_wanted() -> bool {
 mod compute;
 mod dynamic;
 mod indirect;
+mod indirect_exact;
 pub mod issued;
 pub mod null_bind;
 mod quad_mask;
@@ -94,10 +95,18 @@ pub use compute::{
     streams_are_compute_eligible,
 };
 pub use indirect::{MultiDraw, MultiDrawIndexed};
+pub(crate) use indirect_exact::{
+    IndirectExactTracker, barriers_cover_indirect_read, count_widened_followups,
+    is_indirect_consumer, pass_has_indirect_consumer,
+};
+pub use indirect_exact::indirect_read_exact_enabled;
 pub use owned::{Ring, RingQueue};
 #[cfg(test)]
 pub(crate) use record::{enhanced_memory_barrier_with, next_bind_state};
-pub use record::{Barrier, CommandBuffer, Pool, d3d12_access_to_vk, d3d12_sync_to_stage, drop_r2r_enabled, enhanced_memory_barrier, whole};
+pub use record::{
+    Barrier, CommandBuffer, Pool, d3d12_access_to_vk, d3d12_sync_to_stage, drop_r2r_enabled,
+    enhanced_memory_barrier, enhanced_memory_barrier_info, whole,
+};
 pub use render::{attachment, render_area};
 pub use transfer::{buffer_image_copy, whole_image};
 

@@ -691,6 +691,10 @@ pub struct Stream {
     commands: Vec<Command>,
     /// What the lists before this one of a planned submission left ordered.
     entry: crate::title_barrier::entry::Slot,
+    /// Number of `Command::Barrier` entries currently in `commands`.
+    barrier_count: usize,
+    /// Sorted 0-based `Command::Barrier` ordinals widened without title `0x200`.
+    widened_indirect: Vec<usize>,
 }
 
 impl Stream {
@@ -721,17 +725,48 @@ impl Stream {
     /// Appends a barrier set, dropping an empty one and coalescing with a
     /// preceding `Command::Barrier` when no image transition conflicts.
     pub fn barrier(&mut self, barriers: Vec<Barrier>) {
+        self.barrier_with_indirect_mark(barriers, false);
+    }
+
+    /// Appends a barrier set, optionally recording its 0-based `Command::Barrier`
+    /// ordinal as widened without `D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT` (`0x200`).
+    pub fn barrier_with_indirect_mark(&mut self, barriers: Vec<Barrier>, indirect_widened: bool) {
         if barriers.is_empty() {
             return;
         }
-        if barrier_coalesce_enabled()
-            && let Some(Command::Barrier(prev)) = self.commands.last_mut()
-            && can_coalesce_barriers(prev, &barriers)
-        {
-            crate::stream_opt::coalesce_barriers(prev, barriers);
+        let coalesced = barrier_coalesce_enabled()
+            && matches!(self.commands.last(), Some(Command::Barrier(prev)) if can_coalesce_barriers(prev, &barriers));
+        if coalesced {
+            let ordinal = self.barrier_count.saturating_sub(1);
+            let new_covers_indirect =
+                !indirect_widened && crate::command::barriers_cover_indirect_read(&barriers);
+            if let Some(Command::Barrier(prev)) = self.commands.last_mut() {
+                crate::stream_opt::coalesce_barriers(prev, barriers);
+            }
+            if new_covers_indirect {
+                self.widened_indirect.retain(|&o| o != ordinal);
+            } else if indirect_widened && self.widened_indirect.last() != Some(&ordinal) {
+                self.widened_indirect.push(ordinal);
+            }
             return;
         }
+        let ordinal = self.barrier_count;
+        self.barrier_count += 1;
         self.commands.push(Command::Barrier(barriers));
+        if indirect_widened {
+            self.widened_indirect.push(ordinal);
+        }
+    }
+
+    /// Sorted 0-based `Command::Barrier` ordinals widened without title `0x200`.
+    pub fn widened_indirect_ordinals(&self) -> &[usize] {
+        &self.widened_indirect
+    }
+
+    /// Restores widened-barrier ordinals after a pass that rebuilt the stream
+    /// without adding, removing, or reordering `Command::Barrier` commands.
+    pub fn set_widened_indirect_ordinals(&mut self, ordinals: Vec<usize>) {
+        self.widened_indirect = ordinals;
     }
 
     /// The commands, in the order they were recorded.
@@ -747,7 +782,13 @@ impl Stream {
 
     /// A stream of `commands`, in that order.
     pub fn from_commands(commands: Vec<Command>) -> Stream {
-        Stream { commands, entry: Default::default() }
+        let barrier_count = commands.iter().filter(|c| matches!(c, Command::Barrier(_))).count();
+        Stream {
+            commands,
+            entry: Default::default(),
+            barrier_count,
+            widened_indirect: Vec::new(),
+        }
     }
 
     /// A copy with other barriers is recorded in place of this stream.
@@ -792,6 +833,8 @@ impl Stream {
     pub fn clear(&mut self) {
         const MAX_RETAINED_COMMANDS: usize = 4096;
         self.commands.clear();
+        self.barrier_count = 0;
+        self.widened_indirect.clear();
         if self.commands.capacity() > MAX_RETAINED_COMMANDS {
             self.commands.shrink_to(MAX_RETAINED_COMMANDS);
         }
@@ -931,6 +974,16 @@ impl Stream {
                 |i| clamp_plan.batch_at(i).is_some(),
             )
         });
+        let mut indirect_exact =
+            crate::command::IndirectExactTracker::new(crate::command::indirect_read_exact_enabled());
+        if !self.widened_indirect.is_empty() {
+            let fu = crate::command::count_widened_followups(
+                &self.commands,
+                &self.widened_indirect,
+                |i| clamp.starts_batch(i),
+            );
+            crate::barrier_ask::note_indirect_widened_followups(fu.indirect, fu.clamp, fu.either);
+        }
 
         let flush_copies = |commands: &CommandBuffer<'_>,
                             run: &mut Vec<&crate::copy_memory::MemoryCopy>,
@@ -1085,6 +1138,7 @@ impl Stream {
             }
             if let Command::Barrier(barriers) = command {
                 use crate::title_barrier::{NarrowCtx, has_draw_after_in_pass, is_noop_barrier, is_trailing_in_pass, kept, narrowed_full_cow};
+                indirect_exact.note_raw_barriers(barriers);
                 let Some(barriers) = kept(command_index, barriers, ranged.as_ref(), elide.as_ref()) else {
                     continue;
                 };
@@ -1138,6 +1192,7 @@ impl Stream {
                         later: later.as_ref(),
                     },
                 );
+                indirect_exact.note_emitted_barriers(&narrowed);
                 if can_defer_or_skip {
                     if narrowed.is_empty() || narrowed.iter().all(is_noop_barrier) {
                         if has_draw_in_pass && narrowed.is_empty() {
@@ -1239,6 +1294,13 @@ impl Stream {
                 if kinds && !pending.is_empty() && let Some(t) = timing.as_deref_mut() {
                     t.mark(commands.raw(), crate::mark_kinds::BARRIER);
                 }
+                if matches!(command, Command::DispatchIndirect { .. })
+                    && redirected.is_none()
+                    && !commands.pass_is_open()
+                    && let Some(b) = indirect_exact.take_barrier(false)
+                {
+                    pending.push_slice(commands, &[b], coalesce);
+                }
                 pending.flush(commands);
                 if kinds && let Some(t) = timing.as_deref_mut() {
                     t.mark(commands.raw(), crate::mark_kinds::WORK);
@@ -1279,6 +1341,7 @@ impl Stream {
             }
             if matches!(command, Command::EndRendering) {
                 if merge_same_target
+                    && !indirect_exact.is_pending()
                     && commands.pass_is_open()
                     && deferred_pass_barriers.is_empty()
                     && run.is_empty()
@@ -1379,6 +1442,7 @@ impl Stream {
                 for &index in &early {
                     use crate::title_barrier::{NarrowCtx, kept, narrowed_full_cow};
                     let Command::Barrier(barriers) = &self.commands[index] else { continue };
+                    indirect_exact.note_raw_barriers(barriers);
                     if let Some(barriers) = kept(index, barriers, ranged.as_ref(), elide.as_ref()) {
                         clamp.note_barriers(&barriers);
                         let narrowed = narrowed_full_cow(
@@ -1402,6 +1466,7 @@ impl Stream {
                                 later: later.as_ref(),
                             },
                         );
+                        indirect_exact.note_emitted_barriers(&narrowed);
                         if !narrowed.is_empty() {
                             if front.is_empty() {
                                 let close = crate::title_barrier::empty_close_order(command);
@@ -1415,6 +1480,16 @@ impl Stream {
                             crate::title_barrier::note_empty_close_skipped();
                         }
                     }
+                }
+                if indirect_exact.is_pending()
+                    && crate::command::pass_has_indirect_consumer(
+                        &self.commands,
+                        command_index + 1,
+                        &early,
+                    )
+                    && let Some(b) = indirect_exact.take_barrier(false)
+                {
+                    crate::stream_opt::coalesce_one(&mut front, b);
                 }
                 if let Some(batch_idx) = early_clamp {
                     early_clamps.push(batch_idx);
@@ -1488,6 +1563,16 @@ impl Stream {
                 has_draw_in_pass = false;
                 skipped_clears.clear();
                 skip_cursor = 0;
+                if indirect_exact.is_pending()
+                    && crate::command::pass_has_indirect_consumer(
+                        &self.commands,
+                        command_index + 1,
+                        &[],
+                    )
+                    && let Some(b) = indirect_exact.take_barrier(false)
+                {
+                    pending.push_slice(commands, &[b], coalesce);
+                }
                 pending.flush(commands);
                 ledger.disable();
                 command.record_with_desc_state(commands, &mut desc_state)?;
@@ -1513,6 +1598,17 @@ impl Stream {
                 && let Some(begin) = reopen_pending.take()
             {
                 flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                if indirect_exact.is_pending()
+                    && ((crate::command::is_indirect_consumer(command) && redirected.is_none())
+                        || crate::command::pass_has_indirect_consumer(
+                            &self.commands,
+                            command_index + 1,
+                            &[],
+                        ))
+                    && let Some(b) = indirect_exact.take_barrier(false)
+                {
+                    pending.push_slice(commands, &[b], coalesce);
+                }
                 ledger.opens(begin);
                 ledger.graphics();
                 record_begin_target(
@@ -1553,6 +1649,12 @@ impl Stream {
                 has_draw_in_pass = true;
             }
             if !crate::stream_opt::is_pure_state(command) && !commands.pass_is_open() {
+                if crate::command::is_indirect_consumer(command)
+                    && redirected.is_none()
+                    && let Some(b) = indirect_exact.take_barrier(false)
+                {
+                    pending.push_slice(commands, &[b], coalesce);
+                }
                 pending.flush(commands);
             }
             match command {
@@ -1678,6 +1780,9 @@ impl Stream {
         }
         if !run.is_empty() {
             flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+        }
+        if let Some(b) = indirect_exact.take_barrier(true) {
+            pending.push_slice(commands, &[b], coalesce);
         }
         pending.flush(commands);
         if let Some(w) = crumbs {
