@@ -20,7 +20,8 @@
 //! The rewrite makes `LocalSize` `(x*K, y, z)`, reads `LocalInvocationId.x % x` and
 //! `WorkgroupId.x * K + LocalInvocationId.x / x` where the module read the originals, and starts
 //! `main` with `if (that group id >= X) return` where `X` is the dispatch's original X, a push
-//! constant at offset [`X_PUSH_OFFSET`] (inside the layout's guard range, `command::POINTER_CHECK_OFFSET`).
+//! constant at offset [`X_PUSH_OFFSET`] (declared for `COMPUTE` by `Layout::new` when enabled
+//! and `maxPushConstantsSize` allows).
 //!
 //! Direct dispatches ([`registry`]) bind the folded pipeline, push `X` and dispatch `ceil(X/K)`
 //! groups. With VICTORY_WG_FOLD_INDIRECT=1 (or a comma-separated list of shader hash
@@ -53,9 +54,25 @@ pub use registry::{Binding, Bound, forget, lookup, register};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Where the dispatch's original X is pushed: the guard's range starts here
-/// (`command::POINTER_CHECK_OFFSET`), and a folded module reads one `u32` at its start.
+use ash::vk;
+
+/// Where the dispatch's original X is pushed: past the 128 guaranteed bytes (`Layout::new`
+/// declares a `COMPUTE` range here when `wg_fold` is enabled and `maxPushConstantsSize` allows).
 pub const X_PUSH_OFFSET: u32 = 128;
+
+/// The shader stage mask for the dispatch-X push constant (disjoint from `quad_mask`'s `FRAGMENT`).
+pub const X_PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
+
+/// Size in bytes of the dispatch-X push constant at [`X_PUSH_OFFSET`].
+pub const X_PUSH_SIZE: u32 = 4;
+
+/// The push-constant range declared for folded compute pipelines.
+pub(crate) fn push_range() -> vk::PushConstantRange {
+    vk::PushConstantRange::default()
+        .stage_flags(X_PUSH_STAGES)
+        .offset(X_PUSH_OFFSET)
+        .size(X_PUSH_SIZE)
+}
 
 /// The largest module worth a second compile (bytes of SPIR-V) unless `VICTORY_WG_FOLD_MAX_KIB` says more.
 pub const MAX_SPIRV_BYTES: usize = 512 * 1024;
@@ -86,7 +103,7 @@ pub fn subgroup_fold_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_WG_FOLD_SUBGROUP").is_ok_and(|v| v == "1"))
 }
 
-pub(crate) fn target_from(var: Option<&str>) -> Option<u32> {
+pub fn target_from(var: Option<&str>) -> Option<u32> {
     match var.map(str::trim) {
         None | Some("") | Some("1") => Some(64),
         Some("0") => None,

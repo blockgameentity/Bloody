@@ -66,6 +66,11 @@ pub fn salt_of(wave: u32, get: impl Fn(&str) -> Option<String>) -> String {
     if victory_vulkan::command::quad_mask_dynamic_from(get("VICTORY_QUAD_MASK_DYNAMIC").as_deref()) {
         s.push_str(" VICTORY_QUAD_MASK_DYNAMIC=1");
     }
+    // `Layout::new` declares `wg_fold`'s `COMPUTE` push range (offset 128, 4 bytes) when `VICTORY_WG_FOLD` is on
+    // (default on), separating it from pre-fix indexes and from `VICTORY_WG_FOLD=0`.
+    if victory_vulkan::wg_fold::target_from(get("VICTORY_WG_FOLD").as_deref()).is_some() {
+        s.push_str(" VICTORY_WG_FOLD_PUSH=1");
+    }
     for name in SALT_VARS {
         let value = get(name).unwrap_or_default();
         // Only whether a dump directory is set changes the flags, not its path.
@@ -345,6 +350,9 @@ mod tests {
         let quad = |value: &str| salt_of(32, |k| (k == "VICTORY_QUAD_MASK_DYNAMIC").then(|| value.into()));
         assert_eq!(plain, quad("0"), "off keeps every key");
         assert_ne!(plain, quad("1"), "the layout has a push range");
+        let fold = |value: &str| salt_of(32, |k| (k == "VICTORY_WG_FOLD").then(|| value.into()));
+        assert_eq!(plain, fold("1"), "default is on");
+        assert_ne!(plain, fold("0"), "turning wg_fold off drops the offset-128 push range from Layout::new");
         let stats = salt_of(32, |k| (k == "VICTORY_SHADER_STATS").then(|| "1".into()));
         assert_ne!(plain, stats, "capture-statistics flag is in the driver's key");
         let d1 = salt_of(32, |k| (k == "VICTORY_SASS_DUMP").then(|| "/tmp/a".into()));

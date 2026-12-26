@@ -441,3 +441,116 @@ mod lazy_bind {
         assert!(Bound::at_bind(binding(), vk::Pipeline::from_raw(BASE), vk::PipelineLayout::null(), true).deferred);
     }
 }
+
+/// Checks `VkPushConstantRange` validity (`00292`, `00294`, `00297`, `00298`, `00299`)
+/// and `vkCmdPushConstants` coverage (`01795`, `01796`) on CPU.
+fn push_range_error(ranges: &[vk::PushConstantRange], max_bytes: u32) -> Option<String> {
+    let mut seen_stages = vk::ShaderStageFlags::empty();
+    for r in ranges {
+        if r.size == 0 || r.size % 4 != 0 || r.offset % 4 != 0 {
+            return Some(format!("bad range alignment/size: {r:?}"));
+        }
+        if r.offset.checked_add(r.size).is_none_or(|end| end > max_bytes) {
+            return Some(format!("range {r:?} exceeds maxPushConstantsSize {max_bytes}"));
+        }
+        if seen_stages.intersects(r.stage_flags) {
+            return Some(format!("overlapping stage flags in {r:?}"));
+        }
+        seen_stages |= r.stage_flags;
+    }
+    None
+}
+
+fn push_call_error(
+    ranges: &[vk::PushConstantRange],
+    stages: vk::ShaderStageFlags,
+    offset: u32,
+    size: u32,
+) -> Option<String> {
+    if stages == vk::ShaderStageFlags::empty() || size == 0 || offset % 4 != 0 || size % 4 != 0 {
+        return Some(format!("bad push call: {stages:?} {offset}+{size}"));
+    }
+    let Some(end) = offset.checked_add(size) else {
+        return Some(format!("overflow: {offset}+{size}"));
+    };
+    // VUID-vkCmdPushConstants-offset-01795: every stage bit and byte must be covered.
+    let mut bits = stages.as_raw();
+    while bits != 0 {
+        let bit = vk::ShaderStageFlags::from_raw(bits & bits.wrapping_neg());
+        bits &= bits - 1;
+        for byte in offset..end {
+            let covered = ranges
+                .iter()
+                .any(|r| r.stage_flags.contains(bit) && byte >= r.offset && byte < r.offset + r.size);
+            if !covered {
+                return Some(format!("VUID-01795: stage {bit:?} byte {byte} uncovered by {ranges:?}"));
+            }
+        }
+    }
+    // VUID-vkCmdPushConstants-offset-01796: overlapping range stages must be subset of call stages.
+    for r in ranges {
+        let overlaps = offset < r.offset + r.size && r.offset < end;
+        if overlaps && !stages.contains(r.stage_flags) {
+            return Some(format!("VUID-01796: push {stages:?} misses stages in {r:?}"));
+        }
+    }
+    None
+}
+
+#[test]
+fn every_push_fits_its_layouts_declared_ranges() {
+    use crate::command::{PUSH_CONSTANT_BYTES, QUAD_MASK_OFFSET, QUAD_MASK_STAGES};
+    use crate::pipeline::title_push_ranges;
+
+    // Title layout (`Layout::new`) across switch combinations and device limits.
+    for (quad_on, fold_on, max_bytes, want_fold) in [
+        (false, false, PUSH_CONSTANT_BYTES, false),
+        (true, false, PUSH_CONSTANT_BYTES, false),
+        (false, true, PUSH_CONSTANT_BYTES, false),
+        (true, true, PUSH_CONSTANT_BYTES, false),
+        (false, true, 256, true),
+        (true, true, 256, true),
+    ] {
+        let (buf, len, has_fold) = title_push_ranges(quad_on, fold_on, max_bytes);
+        let ranges = &buf[..len];
+        assert_eq!(has_fold, want_fold, "({quad_on}, {fold_on}, {max_bytes})");
+        assert_eq!(push_range_error(ranges, max_bytes), None, "{ranges:?}");
+        if quad_on {
+            assert_eq!(push_call_error(ranges, QUAD_MASK_STAGES, QUAD_MASK_OFFSET, 4), None);
+        }
+        if has_fold {
+            assert_eq!(push_call_error(ranges, X_PUSH_STAGES, X_PUSH_OFFSET, X_PUSH_SIZE), None);
+            // The pre-fix ALL-stage push violates VUID-vkCmdPushConstants-offset-01795.
+            assert!(
+                push_call_error(ranges, vk::ShaderStageFlags::ALL, X_PUSH_OFFSET, X_PUSH_SIZE)
+                    .is_some()
+            );
+        } else {
+            assert!(push_call_error(ranges, X_PUSH_STAGES, X_PUSH_OFFSET, X_PUSH_SIZE).is_some());
+        }
+    }
+
+    // Internal and gate layouts: (name, stage, declared_size, push_size).
+    let (v, f, c) = (
+        vk::ShaderStageFlags::VERTEX,
+        vk::ShaderStageFlags::FRAGMENT,
+        vk::ShaderStageFlags::COMPUTE,
+    );
+    for (name, stage, declared, push) in [
+        ("overlay.rs", v, 8u32, 8u32),
+        ("depth_copy.rs", f, 8, 8),
+        ("indirect_clamp plain/big_table", c, crate::indirect_clamp::shader::PUSH_BYTES, 64),
+        ("indirect_clamp table", c, 248, 248),
+        ("detile/serial.rs", c, crate::detile::PUSH_BYTES as u32, 72),
+        ("detile/buffers.rs", c, 84, 84),
+        ("accel_passes/decode.rs", c, 40, 40),
+        ("gates/g26_stencil_copy.rs", f, 4, 4),
+        ("gates/g13_draw_cost.rs", v, 4, 4),
+        ("gates/g25_barrier_prices.rs", c, 8, 4),
+    ] {
+        let range = [vk::PushConstantRange::default().stage_flags(stage).offset(0).size(declared)];
+        let limit = declared.max(PUSH_CONSTANT_BYTES);
+        assert_eq!(push_range_error(&range, limit), None, "{name}");
+        assert_eq!(push_call_error(&range, stage, 0, push), None, "{name}");
+    }
+}

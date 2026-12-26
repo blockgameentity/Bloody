@@ -13,6 +13,10 @@ use victory_vulkan::pipeline::{Layout, Pipeline};
 /// Makes and registers `base`'s sibling when `VICTORY_WG_FOLD` asks and `spirv` folds.
 pub(super) fn attach(device: &Device, layout: &Layout, cache: vk::PipelineCache, hash: &str, spirv: &[u8], base: &Pipeline) {
     let Some(threads) = victory_vulkan::wg_fold::target() else { return };
+    if !layout.supports_wg_fold_push() {
+        tracing::debug!(hash, "wg fold: layout lacks dispatch-X push range, left unfolded");
+        return;
+    }
     let indirect = std::env::var("VICTORY_WG_FOLD_INDIRECT").is_ok_and(|s| {
         s == "1" || s.split(',').map(str::trim).any(|p| p.len() >= 4 && hash.starts_with(p))
     });

@@ -94,7 +94,7 @@ fn emit(r: &Rig<'_>, cb: &CommandBuffer<'_>, qp: vk::QueryPool, entries: &[Entry
             Op::BindBase(e) => cb.bind_compute_pipeline(entries[e].base, r.layout.handle()),
             Op::BindFold(e) => unsafe { d.cmd_bind_pipeline(cb.raw(), vk::PipelineBindPoint::COMPUTE, entries[e].fold.expect("a folded entry").0) },
             Op::PushX(e) => unsafe {
-                d.cmd_push_constants(cb.raw(), r.layout.handle(), vk::ShaderStageFlags::ALL, crate::wg_fold::X_PUSH_OFFSET, &entries[e].groups.to_le_bytes());
+                d.cmd_push_constants(cb.raw(), r.layout.handle(), crate::wg_fold::X_PUSH_STAGES, crate::wg_fold::X_PUSH_OFFSET, &entries[e].groups.to_le_bytes());
             },
             Op::Param(e, alt) => set_param(r, cb, &mut state, if alt { entries[e].param_alt } else { entries[e].param }),
             Op::Dispatch(e) => {
@@ -178,11 +178,15 @@ fn kernels(dev: &Device, layout: &Layout, mods: Vec<(String, Vec<u8>)>) -> Vec<K
                 continue;
             }
         };
-        let fold = crate::wg_fold::folded(&spv).and_then(|f| {
-            let m = dev.shader_module(&f.spirv).ok()?;
-            let p = Pipeline::compute(dev, layout, &m, vk::PipelineCache::null()).ok()?;
-            Some((p, m, f.k))
-        });
+        let fold = if layout.supports_wg_fold_push() {
+            crate::wg_fold::folded(&spv).and_then(|f| {
+                let m = dev.shader_module(&f.spirv).ok()?;
+                let p = Pipeline::compute(dev, layout, &m, vk::PipelineCache::null()).ok()?;
+                Some((p, m, f.k))
+            })
+        } else {
+            None
+        };
         out.push(Kernel { hash, spv, _module: module, pipe, fold });
     }
     out

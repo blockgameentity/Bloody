@@ -275,14 +275,14 @@ impl CommandBuffer<'_> {
         self.use_folded(true);
         self.state
             .borrow_mut()
-            .invalidate_push_range(crate::wg_fold::X_PUSH_OFFSET, 4);
+            .invalidate_push_range(crate::wg_fold::X_PUSH_OFFSET, crate::wg_fold::X_PUSH_SIZE as usize);
         // SAFETY: recording is open with a compute pipeline bound and no pass open; the
-        // sibling was made on this layout, whose guard range covers the push.
+        // sibling was only registered when this layout declared the wg_fold push range.
         unsafe {
             self.device().cmd_push_constants(
                 self.raw(),
                 layout,
-                vk::ShaderStageFlags::ALL,
+                crate::wg_fold::X_PUSH_STAGES,
                 crate::wg_fold::X_PUSH_OFFSET,
                 &x.to_le_bytes(),
             );

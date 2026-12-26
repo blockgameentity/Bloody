@@ -282,6 +282,32 @@ fn create_title_set_layouts(
     Ok(sets)
 }
 
+/// The push-constant ranges declared by [`Layout::new`]. Stage masks stay
+/// disjoint (`quad_mask` is `FRAGMENT`, `wg_fold` is `COMPUTE`) so both can be
+/// active together (`VUID-VkPipelineLayoutCreateInfo-pPushConstantRanges-00292`),
+/// and `wg_fold` is only declared when `max_push_constants_size` covers it
+/// (`VUID-VkPushConstantRange-size-00299`).
+pub(crate) fn title_push_ranges(
+    quad_mask_on: bool,
+    wg_fold_on: bool,
+    max_push_constants_size: u32,
+) -> ([vk::PushConstantRange; 2], usize, bool) {
+    let mut ranges = [vk::PushConstantRange::default(); 2];
+    let mut len = 0;
+    if quad_mask_on {
+        ranges[len] = crate::command::quad_mask_range();
+        len += 1;
+    }
+    let wg_fold_push = wg_fold_on
+        && crate::wg_fold::X_PUSH_OFFSET.saturating_add(crate::wg_fold::X_PUSH_SIZE)
+            <= max_push_constants_size;
+    if wg_fold_push {
+        ranges[len] = crate::wg_fold::push_range();
+        len += 1;
+    }
+    (ranges, len, wg_fold_push)
+}
+
 /// A pipeline layout: the descriptor sets and push constants a pipeline
 /// binds.
 pub struct Layout {
@@ -290,6 +316,7 @@ pub struct Layout {
     sets: Vec<vk::DescriptorSetLayout>,
     push_parameters: bool,
     descriptor_buffer: bool,
+    wg_fold_push: bool,
 }
 
 impl Layout {
@@ -333,10 +360,22 @@ impl Layout {
                 sets = create_title_set_layouts(device, false, push_parameters)?;
             }
         }
-        let quad_mask = [crate::command::quad_mask_range()];
+        // SAFETY: plain physical-device property query on this device's adapter.
+        let max_push_bytes = unsafe {
+            device
+                .instance()
+                .get_physical_device_properties(device.physical())
+        }
+        .limits
+        .max_push_constants_size;
+        let (push_ranges, push_len, wg_fold_push) = title_push_ranges(
+            crate::command::quad_mask_dynamic(),
+            crate::wg_fold::enabled(),
+            max_push_bytes,
+        );
         let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
-        if crate::command::quad_mask_dynamic() {
-            info = info.push_constant_ranges(&quad_mask);
+        if push_len > 0 {
+            info = info.push_constant_ranges(&push_ranges[..push_len]);
         }
         // SAFETY: all set layouts were created just above and live until
         // this layout's `Drop`; the create info borrows them for the call.
@@ -356,6 +395,7 @@ impl Layout {
             sets,
             push_parameters,
             descriptor_buffer: use_descriptor_buffer,
+            wg_fold_push,
         })
     }
 
@@ -432,12 +472,19 @@ impl Layout {
             sets,
             push_parameters: false,
             descriptor_buffer: matches!(lowered.shape, crate::signature::Shape::Heap { .. }),
+            wg_fold_push: false,
         })
     }
 
     /// The handle a pipeline is created against.
     pub fn handle(&self) -> vk::PipelineLayout {
         self.layout
+    }
+
+    /// Whether this layout declares `wg_fold`'s `COMPUTE` push-constant range
+    /// at [`crate::wg_fold::X_PUSH_OFFSET`] (`VUID-vkCmdPushConstants-offset-01795`).
+    pub fn supports_wg_fold_push(&self) -> bool {
+        self.wg_fold_push
     }
 
     /// The descriptor set layouts, in set order.
