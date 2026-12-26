@@ -8,7 +8,8 @@ use parking_lot::RwLock;
 
 use crate::pipeline::Pipeline;
 
-pub(crate) type EnqueueFn = Box<dyn FnOnce(u64) + Send + 'static>;
+/// `Sync` too: a pending entry lives in a static `RwLock`, whose readers share it (it is only called once taken out).
+pub(crate) type EnqueueFn = Box<dyn FnOnce(u64) + Send + Sync + 'static>;
 
 enum State<P> {
     /// Foldable sibling registered under `VICTORY_WG_FOLD_LAZY=1`, not yet queued.
@@ -307,7 +308,7 @@ pub fn register_pending(
     base: vk::Pipeline,
     k: u32,
     indirect: bool,
-    enqueue: impl FnOnce(u64) + Send + 'static,
+    enqueue: impl FnOnce(u64) + Send + Sync + 'static,
 ) -> u64 {
     global().register_pending(base, k, indirect, Box::new(enqueue))
 }
