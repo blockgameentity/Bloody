@@ -29,6 +29,14 @@ pub(super) fn starts_past_4g(words: [u32; 4], index: u64, stride: u64) -> bool {
     words[2] == u32::MAX && stride > 0 && index * stride + stride > room
 }
 
+/// The dwords of a raw access at byte `offset` that end inside a view of 4 GiB - 1 bytes: `v0 - 4` with `v0` 0 names
+/// 0xffff_fffc, whose last byte is past it, so the console drops the store (as `smh_gen_*:CS_InterpolateStrands`; the SGPR
+/// offset counts, `vfx_triangleClip:CS_RelocateVfxStartIndexLocation`).
+fn below_4g(words: [u32; 4], offset: u64) -> u16 {
+    let ends = |k: u64| (offset & 0xffff_ffff) + 4 * k + 4 <= 0xffff_ffff;
+    (0..16).filter(|&k| words[2] != u32::MAX || ends(k)).fold(0, |m, k| m | 1 << k)
+}
+
 /// The address of a buffer access: `base` plus the byte offset `index * stride + voffset +
 /// inst_offset + soffset` taken mod 2^32. The translation holds a view's byte offset as a `u32`
 /// (`memory.rs::byte_offset`: no view the title makes reaches 4 GiB), and the fake memory's random
@@ -256,6 +264,7 @@ impl Native<'_> {
                 }
                 let past = *idxen && name.starts_with("buffer_load") && starts_past_4g(words, index, stride);
                 let mask = if past || super::strides::no_view(words[0]) { 0 } else { range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole) };
+                let mask = if *idxen { mask } else { mask & below_4g(words, voff + u64::from(*offset) + soff) };
                 let mut at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
                 // A dword access drops the offset's two low bits, as the translation does (`view_direct::byte_pointer`):
                 // D3D12 allows no unaligned one, only random offsets make it. `ARCHDIFF_MUBUF_ALIGN=0`: the unaligned bytes.
