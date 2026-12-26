@@ -57,3 +57,25 @@ fn slots_lanes_may_share_keep_their_barriers() {
     .concat();
     assert!(barriers(&left_out, &[]).1 > 0, "an address some lanes keep from before");
 }
+
+/// `ARCHDIFF_LDS_STACK=1`: the archive's programs whose LDS phases lose their barriers by this rule.
+#[test]
+fn own_slot_census() {
+    use rayon::prelude::*;
+    let (Some(data), Some(_)) = (super::archdiff::archive::open(), std::env::var_os("ARCHDIFF_LDS_STACK")) else { return };
+    let programs = super::archdiff::archive::compute(&data, "", usize::MAX);
+    let own: Vec<String> = programs
+        .par_iter()
+        .filter_map(|e| {
+            victory_shader::emit::with_host_max_wave(32, || {
+                let p = victory_shader::spill::build(&e.program).ok()?;
+                let accesses = p.blocks.iter().flat_map(|b| &b.insts).filter(|i| super::lds_barrier::lds_access(i).is_some());
+                let accesses = accesses.count();
+                let st = victory_shader::structure::structure(&p).ok()?;
+                (accesses > 0 && super::lds_no_skip::own_stacks(&e.program, &p, &st))
+                    .then(|| format!("own {} {} accesses {accesses}", e.hash, e.name))
+            })
+        })
+        .collect();
+    println!("{}\n{} of {} programs", own.join("\n"), own.len(), programs.len());
+}
