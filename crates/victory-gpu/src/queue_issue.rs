@@ -137,6 +137,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     } else { None };
     // The order of the submissions is final here (`VICTORY_TWIN_WINDOW`).
     crate::target::twin_window::apply(&mut streams);
+    crate::target::twin_stencil::apply(&mut streams);
     let mut sems = smallvec::SmallVec::<[victory_vulkan::command::Sem; 1]>::new();
     for (l, &v) in waits.iter().enumerate() {
         if let Some(sem) = shared.wait_sem(lane_of(l), v) {
@@ -193,6 +194,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         Err(e) => {
             xq.issued(queue, lane, epoch, waits, None);
             crate::target::twin_window::failed();
+            crate::target::twin_stencil::failed();
             failed::log_failure(&streams, lists, &e);
             None
         }

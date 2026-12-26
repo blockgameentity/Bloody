@@ -400,6 +400,9 @@ fn placed_texture_lookup(
     {
         record_slot_view(slot, view_raw);
         bound.update_sampled_raw(slot, view_raw, sro);
+        if plane == Plane::Stencil {
+            crate::target::twin_stencil::plane_viewed(owner);
+        }
         if crate::target::note_bound_slot(owner, slot, view_raw) {
             let mut map = placed_slots(addr).write();
             if let Some(entries) = map.as_mut().and_then(|m| m.get_mut(&addr)) {
@@ -504,6 +507,9 @@ pub(crate) fn make_placed_texture(
     slot_timer.done();
     let note_timer = crate::counters::time(crate::counters::Stage::NoteBound);
     let owner = crate::hazard::placed_owner(addr, desc);
+    if plane == Plane::Stencil {
+        crate::target::twin_stencil::plane_viewed(owner);
+    }
     let noted = crate::target::note_bound_slot(owner, slot, view_raw);
     note_timer.done();
     if !noted {

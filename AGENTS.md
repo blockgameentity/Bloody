@@ -429,6 +429,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `--frame-dump` writes every job of the frame with its buffers and images (`frame-jobs.txt`). `docs/status/overlap-bound-2026-12-25.md`.
 - **Timestamped runs before w302 carry ~1.5 ms a frame of GPU gaps that were the measurement** (8,192 queries cleared per command buffer, gate G28); fixed: gaps inside a submission 9.2 -> 2.0 us.
 - **A barrier syncs only the depth/stencil planes it names** (`VICTORY_TWIN_PLANES`, default on, runtime; `=0` = both). Check: `a barrier names a depth resource ... range=`.
+- **`VICTORY_STENCIL_LAZY=1` (2026-12-26, off, runtime, no warm, never run on a device):** stencil views of the lighting mask show its `R8_UINT` twin, and the
+  real plane is filled only before a draw that may test it, a copy or a partial clear (`target/twin_stencil.rs`; ~0.5 ms a frame to save). Expect
+  `stencil_lazy.left_out` ~2 a frame and `views_served` > 0; `kept.*`, `demand.*`, `back` near 0. Off with async compute, the isolator, `VICTORY_DISPATCH_REOPEN=0`
+  and `VICTORY_CAPTURE`. A dump of the attachment itself may show an old stencil; the dump of a stencil *view* follows the twin.
 - **The scene is GPU-bound (w288):** a hook cut of 2 ms on the critical path moved into the GPU wait. `docs/status/dead-dispatch-2026-12-25.md`.
 - **Async compute with real work (w266, 2026-12-25): 6.5-10 % slower at the same scene, and it lost the device (Xid 13/109/31). Off; do not rerun
   before the fault and the label-wait cycle are explained.** `docs/status/w259-w264-scene-aligned-2026-12-25.md`.

@@ -664,6 +664,9 @@ impl Drop for RetiredTarget {
                     crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
                 }
             }
+            for (_, view) in self.0.stencil_uav_twin.iter().flat_map(|t| &t.sampled) {
+                crate::pipeline::vulkan::clear_sampled_slot_if(slot, view.raw());
+            }
         }
         for &slot in &self.0.bound_storage_slots {
             crate::pipeline::vulkan::clear_storage_slot_if(slot, whole_raw);

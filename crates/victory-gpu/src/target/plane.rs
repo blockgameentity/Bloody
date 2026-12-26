@@ -79,7 +79,9 @@ impl super::Target {
             // without these a twin's bind was refused and its descriptor kept slot 0, so
             // `CS_GenerateMaterialMasks` wrote the material mask into whatever slot 0 held.
             || [&self.depth_uav_twin, &self.stencil_uav_twin].into_iter().flatten().any(|t| {
-                t.storage_float_view.raw() == view_raw || t.storage_uint_view.raw() == view_raw
+                t.storage_float_view.raw() == view_raw
+                    || t.storage_uint_view.raw() == view_raw
+                    || t.sampled.iter().any(|(_, v)| v.raw() == view_raw)
             })
     }
 }

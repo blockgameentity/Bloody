@@ -73,12 +73,14 @@ fn is_depth_format(bits: i32) -> bool {
 /// after the dispatch: a dump taken right after the dispatch of the depth image shows the old
 /// frame. So the dump follows the twin (`VICTORY_DUMP_IMAGES_TWIN=0` = the depth image, old).
 fn uav_twin_or(uav: bool, key: usize, view_dxgi: u32, own: Option<ImageInfo>) -> Option<ImageInfo> {
-    if !uav || std::env::var_os("VICTORY_DUMP_IMAGES_TWIN").is_some_and(|v| v == "0") {
+    // With `VICTORY_STENCIL_LAZY` a stencil view shows the twin too.
+    let stencil = matches!(view_dxgi, 22 | 47 | 62 | 120);
+    if !(uav || stencil && crate::target::twin_stencil::on()) || std::env::var_os("VICTORY_DUMP_IMAGES_TWIN").is_some_and(|v| v == "0") {
         return own;
     }
     match &own {
         Some(i) if is_depth_format(i.bits) => {
-            crate::target::twin_info_of_key(key, matches!(view_dxgi, 22 | 47 | 62 | 120)).or(own)
+            crate::target::twin_info_of_key(key, stencil).or(own)
         }
         _ => own,
     }

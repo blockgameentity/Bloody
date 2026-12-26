@@ -34,6 +34,26 @@ pub(crate) fn sampled_view(
     view_dxgi: u32,
     shape: ViewShape,
 ) -> Option<(u64, bool)> {
+    let own = own_view(device, resource, first, plane, view_dxgi, shape)?;
+    // `VICTORY_STENCIL_LAZY`: the image exists now, and its stencil may live in its twin (in `GENERAL`).
+    if plane == Plane::Stencil
+        && super::twin_stencil::on()
+        && let Some(raw) = super::twin_stencil::serve(device, resource, shape)
+    {
+        return Some((raw, false));
+    }
+    Some(own)
+}
+
+/// [`sampled_view`] of the texture's own image.
+fn own_view(
+    device: &Device,
+    resource: This,
+    first: u32,
+    plane: Plane,
+    view_dxgi: u32,
+    shape: ViewShape,
+) -> Option<(u64, bool)> {
     let key = resource as usize;
     if key == 0 {
         return None;

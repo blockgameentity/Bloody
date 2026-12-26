@@ -113,6 +113,7 @@ pub(crate) use describe::{Candidate, ImageInfo, candidates, describe, image_of_k
 #[cfg(test)]
 pub(crate) use describe::TwinParts;
 mod depth_twin;
+pub(crate) mod twin_stencil;
 pub(crate) mod twin_window;
 pub(crate) mod feedback;
 pub(crate) mod footprint;

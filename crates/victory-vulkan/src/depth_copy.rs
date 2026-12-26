@@ -34,7 +34,7 @@ pub enum DepthCopyMode {
     /// else `float(step) * uintBitsToFloat(0x37800080u)` (`1/65535`) matching `VS_TiledLighting`.
     Steps16,
     /// A stencil-plane UAV twin (`R8_UINT`) into the stencil aspect, by buffer copies
-    /// ([`crate::stencil_copy`]); the depth plane is left alone.
+    /// ([`crate::stencil_copy`]); the depth plane is left alone. With a depth-stencil source: the other way round.
     Stencil8,
 }
 
@@ -222,6 +222,10 @@ fn pipeline_for(
 
 /// Records one fullscreen depth copy outside an active render pass.
 pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
+    if copy.mode == DepthCopyMode::Stencil8 && crate::format::has_depth_and_stencil(copy.src_format) {
+        crate::stencil_copy::record_back(commands, copy.src_image, copy.src_format, copy.dst_image, copy.extent);
+        return;
+    }
     if copy.mode == DepthCopyMode::Stencil8 {
         crate::stencil_copy::record(commands, copy.src_image, copy.dst_image, copy.dst_format, copy.extent);
         return;

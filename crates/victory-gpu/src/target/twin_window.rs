@@ -58,16 +58,19 @@ static WALK_NS: AtomicU64 = AtomicU64::new(0);
 static UNREAD: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<State> = Mutex::new(State { pairs: Vec::new() });
 
-/// The switch. Off with a compute lane of its own (two lanes have no one order), with the isolator (it drops commands after the walk) and
-/// with `VICTORY_DISPATCH_REOPEN=0` (it drops copies inside a pass).
+/// Whether a walk at submission sees every command that runs, in order. Not with a compute lane of its own (two lanes have no one
+/// order), with the isolator (it drops commands after the walk) or with `VICTORY_DISPATCH_REOPEN=0` (it drops copies inside a pass).
+pub(super) fn one_order() -> bool {
+    std::env::var_os("VICTORY_DISPATCH_REOPEN").is_none_or(|v| v != "0")
+        && !crate::record::submit2::async_compute_enabled()
+        && !crate::isolator::active()
+}
+
+/// The switch.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let is = |name: &str, value: &str| std::env::var_os(name).is_some_and(|v| v == value);
-        let on = is("VICTORY_TWIN_WINDOW", "1")
-            && !is("VICTORY_DISPATCH_REOPEN", "0")
-            && !crate::record::submit2::async_compute_enabled()
-            && !crate::isolator::active();
+        let on = std::env::var_os("VICTORY_TWIN_WINDOW").is_some_and(|v| v == "1") && one_order();
         if on {
             crate::counters::register_provider(counts);
         }

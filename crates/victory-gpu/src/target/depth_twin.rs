@@ -96,6 +96,35 @@ pub(crate) struct DepthUavTwin {
     pub(crate) storage_float_view: ImageView,
     pub(crate) storage_uint_view: ImageView,
     pub(crate) mode: DepthCopyMode,
+    /// Views of a stencil twin served as stencil SRVs (`twin_stencil.rs`), by component mapping.
+    pub(crate) sampled: Vec<(u16, ImageView)>,
+}
+
+impl DepthUavTwin {
+    /// The view a stencil SRV with component mapping `swizzle` gets: as the plane's own, `.r` and `.g` both read the stencil.
+    pub(super) fn sampled_view(&mut self, device: &Device, swizzle: u16) -> Option<u64> {
+        if let Some((_, view)) = self.sampled.iter().find(|(s, _)| *s == swizzle) {
+            return Some(view.raw());
+        }
+        let components = victory_vulkan::image::view_components(true, false, swizzle);
+        let kind = self.image.description().view_type();
+        // No `STORAGE` in its usage: a storage view may not be swizzled.
+        let usage = Some(ash::vk::ImageUsageFlags::SAMPLED);
+        let view = ImageView::shaped(device, &self.image, kind, self.image.whole(), ash::vk::Format::R8_UINT, components, usage)
+            .map_err(|why| tracing::warn!(%why, "no sampled view of a stencil twin"))
+            .ok()?;
+        let raw = view.raw();
+        self.sampled.push((swizzle, view));
+        Some(raw)
+    }
+}
+
+impl Drop for DepthUavTwin {
+    fn drop(&mut self) {
+        if self.mode == DepthCopyMode::Stencil8 {
+            super::twin_stencil::gone(handles::image(self.image.raw()));
+        }
+    }
 }
 
 /// Whether `view_dxgi` targets a stencil plane rather than a depth plane.
@@ -112,7 +141,7 @@ fn init_stencil_twins(slot: &std::sync::atomic::AtomicU8) -> bool {
 
 /// Whether a stencil-plane UAV of `img` gets an `R8_UINT` twin synced into its stencil
 /// (`VICTORY_STENCIL_TWIN=0`: the old drop, no slot). The title's `CS_GenerateMaterialMasks`
-/// writes its material flags there and the tiled-lighting draws stencil-test against them.
+/// writes its material flags there; compute programs read them through a stencil view, and no draw tests them (w242..w301).
 #[inline]
 fn stencil_twins_on(img: &Image) -> bool {
     static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -281,6 +310,7 @@ pub(super) fn storage_view_for_depth(
         storage_float_view,
         storage_uint_view,
         mode,
+        sampled: Vec::new(),
     };
     let (raw, installed) = TARGETS.with_mut(key, |target| {
         let slot = if stencil {
@@ -296,6 +326,7 @@ pub(super) fn storage_view_for_depth(
         register_depth_uav_twin(key);
         if stencil && let Some(copy) = stencil_twin_copy(key as This) {
             super::twin_window::twin_made(&copy);
+            super::twin_stencil::made(&copy);
         }
         tracing::info!(
             key = format_args!("{key:#x}"),

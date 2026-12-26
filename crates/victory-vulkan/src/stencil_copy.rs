@@ -175,6 +175,93 @@ pub fn record(commands: &CommandBuffer<'_>, src: vk::Image, dst: vk::Image, dst_
     crate::target_layout::set_writer(dst, L::GENERAL, crate::target_layout::TargetWriter::TRANSFER);
 }
 
+/// The other way: the stencil aspect of `src` into its `R8_UINT` twin `dst` (in `GENERAL`), over `extent` at the origin. `src` keeps
+/// its layout; one that was never written (`UNDEFINED`) has nothing to copy. Outside a render pass only.
+pub fn record_back(commands: &CommandBuffer<'_>, src: vk::Image, src_format: vk::Format, dst: vk::Image, extent: (u32, u32)) {
+    use vk::{AccessFlags2 as A, ImageAspectFlags as Aspect, ImageLayout as L, PipelineStageFlags2 as S};
+    let (src_was, src_writer) = crate::target_layout::state_of(src);
+    if commands.pass_is_open() || extent.0 == 0 || extent.1 == 0 || src_was == L::UNDEFINED {
+        return;
+    }
+    let bytes = u64::from(extent.0) * u64::from(extent.1);
+    let direct = direct_enabled() && commands.backend_device().extensions.extras.maintenance8;
+    let buffer = if direct { vk::Buffer::null() } else {
+        let Some(buffer) = staging(commands, bytes) else { return };
+        buffer
+    };
+    let layers = |aspect| vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1);
+    let size = vk::Extent3D { width: extent.0, height: extent.1, depth: 1 };
+    let region = |aspect| [vk::BufferImageCopy::default().image_subresource(layers(aspect)).image_extent(size)];
+    let image = |image, aspect, from, to| {
+        vk::ImageMemoryBarrier2::default()
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1))
+            .old_layout(from)
+            .new_layout(to)
+    };
+    let planes = crate::format::aspect(src_format);
+    let (src_stage, src_access) = src_writer.src_scope();
+    let shaders = S::PRE_RASTERIZATION_SHADERS | S::FRAGMENT_SHADER | S::COMPUTE_SHADER;
+    let tests = S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
+    let depth_rw = A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
+    let before = [
+        image(src, planes, src_was, L::GENERAL)
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(S::COPY)
+            .dst_access_mask(A::TRANSFER_READ),
+        // Shaders may still read the twin as it was.
+        image(dst, Aspect::COLOR, L::GENERAL, L::GENERAL)
+            .src_stage_mask(shaders | S::COPY)
+            .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
+            .dst_stage_mask(S::COPY)
+            .dst_access_mask(A::TRANSFER_WRITE),
+    ];
+    let after = [
+        image(src, planes, L::GENERAL, src_was)
+            .src_stage_mask(S::COPY)
+            .dst_stage_mask(tests | shaders | S::ALL_TRANSFER)
+            .dst_access_mask(depth_rw | A::SHADER_SAMPLED_READ | A::TRANSFER_READ | A::TRANSFER_WRITE),
+        image(dst, Aspect::COLOR, L::GENERAL, L::GENERAL)
+            .src_stage_mask(S::COPY)
+            .src_access_mask(A::TRANSFER_WRITE)
+            .dst_stage_mask(shaders | S::COPY)
+            .dst_access_mask(A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ),
+    ];
+    let staged = |from, to, src_access, dst_access| {
+        [vk::BufferMemoryBarrier2::default()
+            .buffer(buffer)
+            .size(bytes)
+            .src_stage_mask(from)
+            .src_access_mask(src_access)
+            .dst_stage_mask(to)
+            .dst_access_mask(dst_access)]
+    };
+    let device = commands.device();
+    let cb = commands.raw();
+    // SAFETY: recording is open and no pass is; both images are live and in GENERAL between the barriers. `maintenance8`
+    // (enabled) allows the direct copy; without it the buffer holds `bytes`, one a texel, and has both transfer usages.
+    unsafe {
+        if direct {
+            let straight = [vk::ImageCopy::default()
+                .src_subresource(layers(Aspect::STENCIL))
+                .dst_subresource(layers(Aspect::COLOR))
+                .extent(size)];
+            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&before));
+            device.cmd_copy_image(cb, src, L::GENERAL, dst, L::GENERAL, &straight);
+        } else {
+            let reuse = staged(S::COPY, S::COPY, A::TRANSFER_READ | A::TRANSFER_WRITE, A::TRANSFER_WRITE);
+            let filled = staged(S::COPY, S::COPY, A::TRANSFER_WRITE, A::TRANSFER_READ);
+            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&before).buffer_memory_barriers(&reuse));
+            device.cmd_copy_image_to_buffer(cb, src, L::GENERAL, buffer, &region(Aspect::STENCIL));
+            device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().buffer_memory_barriers(&filled));
+            device.cmd_copy_buffer_to_image(cb, buffer, dst, L::GENERAL, &region(Aspect::COLOR));
+        }
+        device.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&after));
+    }
+    crate::target_layout::set_writer(dst, L::GENERAL, crate::target_layout::TargetWriter::TRANSFER);
+}
+
 #[cfg(test)]
 mod tests {
     use super::src_barrier_scope;
