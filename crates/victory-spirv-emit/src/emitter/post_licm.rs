@@ -104,6 +104,7 @@ fn finish(
     super::cfg_simplify::apply(&mut spirv);
     super::zero_redirect::apply(&mut spirv);
     if !super::read_load_cse::wants_fresh(program) {
+        super::resolve_batch::apply(stage, &mut spirv);
         super::read_load_cse::apply(&mut spirv);
     }
     super::pick_reuse::apply(&mut spirv, super::read_load_cse::wants_fresh(program));

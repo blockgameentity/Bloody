@@ -1,0 +1,329 @@
+//! `VICTORY_RESOLVE_BATCH=1` (default off; keyed; mesh programs): the view records a program needs are fetched together.
+//!
+//! `resolve_table_bounds_root(slot, offset)` reads a view's record from the title's table and then the guard's word for the
+//! address in it; both reads sit behind a branch on what the read before them said, so every call is two waits of its own and
+//! nothing after it starts sooner. The console loads its descriptors side by side. A skinned depth mesh makes 10 to 50 such
+//! calls one after another, and its draws are as long as that chain: drawing one twice costs the same (2026-12-26).
+//!
+//! [`run`] moves calls of the guard's helpers up to an earlier one whose block dominates them, at most [`budget`] dwords of
+//! answers to a group, and writes each group out without branches ([`super::resolve_batch_flat`]): all root words, then all
+//! records, then all guard words. A call whose arguments are not constants (or answers of a group) moves inside its own block only.
+//! No call enters or leaves a loop. One that a dominating call with the same arguments has answered goes.
+//!
+//! The checks are the helpers' own, each made before the address it admits is used; a load they refuse reads the zeros. A
+//! moved call can run where none ran before: it reads a table its own check admits. Modules that write title memory or images,
+//! or hold atomics, are left alone.
+
+use std::collections::{HashMap, HashSet};
+
+use victory_spirv::enums::StorageClass;
+use victory_spirv::ops::Op;
+
+use super::guard_spv::{
+    FnCfg, OP_COMPOSITE_EXTRACT, OP_FUNCTION, OP_LOOP_MERGE, build_cfg, def_id, find_functions, lca, ops_of,
+    rewrite_values, scan_meta, to_words,
+};
+use super::resolve_batch_flat::{Decls, Flat, Func, Val};
+use super::zero_redirect::Main;
+use crate::module::Stage;
+
+const OP_STORE: u32 = Op::Store as u32;
+const OP_CALL: u32 = Op::FunctionCall as u32;
+const OP_PARAMETER: u32 = Op::FunctionParameter as u32;
+const OP_TYPE_STRUCT: u32 = Op::TypeStruct as u32;
+const OP_TYPE_POINTER: u32 = Op::TypePointer as u32;
+const OP_VARIABLE: u32 = Op::Variable as u32;
+const OP_IMAGE_WRITE: u32 = Op::ImageWrite as u32;
+/// Every `OpAtomic*` of the core instruction set.
+const ATOMICS: std::ops::RangeInclusive<u32> = 227..=242;
+
+/// Dwords of answers a group may hold by default, five or six views. More saves few rounds and holds more registers (15520833:
+/// 147 rounds; 87, 82 and 75 with 40, 72 and 1000 dwords; b89c24c5: 73 dwords live at once; 81, 95 and 125).
+const DEFAULT_DWORDS: usize = 40;
+
+/// Dwords a group may hold: `=1` the default, a larger number itself; `None` when off.
+fn budget() -> Option<usize> {
+    match std::env::var("VICTORY_RESOLVE_BATCH").ok()?.trim().parse().ok()? {
+        0 => None,
+        1 => Some(DEFAULT_DWORDS),
+        n => Some(n),
+    }
+}
+
+pub(crate) fn apply(stage: Stage, spirv: &mut Vec<u8>) {
+    if stage == Stage::Mesh
+        && super::zero_redirect::enabled()
+        && let Some(dwords) = budget()
+        && let Some(out) = run(spirv, dwords)
+    {
+        *spirv = out;
+    }
+}
+
+/// One call of a helper: its place in `main`.
+struct Call {
+    at: usize,
+    block: usize,
+    func: u32,
+    result: u32,
+    ty: u32,
+    args: Vec<u32>,
+}
+
+struct Group {
+    at: usize,
+    block: usize,
+    dwords: usize,
+    calls: Vec<Call>,
+}
+
+/// `main`'s blocks and the loops around each.
+struct Places {
+    cfg: FnCfg,
+    block_of: Vec<usize>,
+    loops: Vec<Vec<usize>>,
+    /// Where each value of `main` is made.
+    made: HashMap<u32, usize>,
+}
+
+impl Places {
+    /// Whether the instruction at `a` runs before the one at `b` on every way to it.
+    fn before(&self, a: usize, b: usize) -> bool {
+        let (x, y) = (self.block_of[a], self.block_of[b]);
+        if x == y { a < b } else { lca(&self.cfg, x, y) == x }
+    }
+}
+
+fn declarations(w: &[u32], insts: &[super::guard_spv::Inst], first: usize, entry: u32) -> Decls {
+    let meta = scan_meta(w, insts);
+    let mut d = Decls { bool_ty: meta.bool_ty, u64_ty: meta.u64_ty, glsl: meta.glsl_id, ..Default::default() };
+    for &i in &insts[..first] {
+        let o = ops_of(w, i);
+        match i.op {
+            OP_TYPE_STRUCT => _ = d.structs.insert(o[0], o[1..].to_vec()),
+            OP_TYPE_POINTER => _ = d.pointers.insert(o[0], o[1]),
+            OP_VARIABLE => _ = d.variables.insert(o[1], o[2]),
+            _ => {}
+        }
+    }
+    for (fs, fe) in find_functions(insts) {
+        let id = ops_of(w, insts[fs])[1];
+        let params: Vec<u32> =
+            insts[fs + 1..fe].iter().take_while(|i| i.op == OP_PARAMETER).map(|&i| ops_of(w, i)[1]).collect();
+        let body = &insts[fs + 1 + params.len()..fe];
+        // A decorated result (`NoContraction`) would lose its decoration in a copy.
+        if id != entry && !body.iter().any(|&i| def_id(w, i).is_some_and(|r| meta.decorated.contains(&r))) {
+            d.funcs.insert(id, Func { params, body: body.iter().map(|i| w[i.at..i.at + i.len].to_vec()).collect() });
+        }
+    }
+    d
+}
+
+/// Whether nothing in the module writes what a helper may read.
+fn reads_only(w: &[u32], insts: &[super::guard_spv::Inst], d: &Decls) -> bool {
+    let mut physical = HashSet::new();
+    insts.iter().all(|&i| {
+        let o = ops_of(w, i);
+        let class = o.first().and_then(|ty| d.pointers.get(ty)).copied();
+        if let (Some(id), Some(c)) = (def_id(w, i), class)
+            && (c == StorageClass::PhysicalStorageBuffer as u32 || c == StorageClass::StorageBuffer as u32)
+        {
+            physical.insert(id);
+        }
+        !(i.op == OP_STORE && physical.contains(&o[0]) || i.op == OP_IMAGE_WRITE || ATOMICS.contains(&i.op))
+    })
+}
+
+/// The module with its helper calls in groups; `None` when it is left as it is.
+pub(super) fn run(bytes: &[u8], dwords: usize) -> Option<Vec<u8>> {
+    let (w, insts) = to_words(bytes)?;
+    let first = insts.iter().position(|i| i.op == OP_FUNCTION)?;
+    reads_only(&w, &insts, &declarations(&w, &insts, first, 0)).then(|| batch(bytes, dwords)).flatten()
+}
+
+/// [`run`] for a module known not to write what the helpers read.
+fn batch(bytes: &[u8], dwords: usize) -> Option<Vec<u8>> {
+    let mut main = Main::read(bytes)?;
+    let (w, insts) = to_words(bytes)?;
+    // `OpSelect` between vectors by one `bool`.
+    if w[1] < 0x0001_0400 {
+        return None;
+    }
+    let first = insts.iter().position(|i| i.op == OP_FUNCTION)?;
+    let (fs, fe) = *find_functions(&insts).first()?;
+    let entry = ops_of(&w, insts[fs])[1];
+    let decls = declarations(&w, &insts, first, entry);
+    let places = places(&w, &insts, fs, fe)?;
+    let zeros = main.page();
+    let mut flat = Flat::new(&decls, main.bound(), zeros);
+    let settled = usable(&w, &insts, (fs, fe), &mut flat);
+
+    let calls: Vec<Call> = (fs..fe)
+        .filter(|&k| insts[k].op == OP_CALL)
+        .filter_map(|k| {
+            let (o, at) = (ops_of(&w, insts[k]), k - fs);
+            // The guard's variables hold their words from here on.
+            (*settled.get(&o[2])? < at && places.cfg.reachable[places.block_of[at]]).then(|| Call {
+                at,
+                block: places.block_of[at],
+                func: o[2],
+                result: o[1],
+                ty: o[0],
+                args: o[3..].to_vec(),
+            })
+        })
+        .collect();
+    if calls.is_empty() {
+        return None;
+    }
+    let (groups, same) = group(calls, &decls, &places, dwords);
+
+    // What each call answers, then every use of it.
+    let mut answers: HashMap<u32, Val> = HashMap::new();
+    let whole = whole_uses(&w, &insts[fs..fe]);
+    let mut code: HashMap<usize, Vec<u32>> = HashMap::new();
+    for g in groups {
+        for c in &g.calls {
+            let args: Vec<Val> = c.args.iter().map(|a| {
+                let a = same.get(a).unwrap_or(a);
+                answers.get(a).cloned().unwrap_or(Val::Id(*a))
+            }).collect();
+            let v = flat.call(c.func, &args, None)?;
+            let needed = whole.contains(&c.result) || same.iter().any(|(k, v)| *v == c.result && whole.contains(k));
+            if let (Val::Struct(members), true) = (&v, needed) {
+                flat.construct(c.ty, c.result, members);
+            }
+            answers.insert(c.result, v);
+            main.clear(c.at);
+        }
+        code.insert(g.at, flat.take());
+    }
+    let mut values: HashMap<u32, u32> = HashMap::new();
+    for (&dead, &kept) in &same {
+        values.insert(dead, kept);
+        main.clear(places.made[&dead]);
+    }
+    for (&result, v) in &answers {
+        if let Val::Id(id) = v {
+            values.insert(result, *id);
+        }
+    }
+    for k in fs..fe {
+        let o = ops_of(&w, insts[k]);
+        if insts[k].op == OP_COMPOSITE_EXTRACT
+            && let Some(Val::Struct(members)) = answers.get(same.get(&o[2]).unwrap_or(&o[2]))
+        {
+            values.insert(o[1], members[o[3] as usize]);
+            main.clear(k - fs);
+        }
+    }
+    let bound = flat.bound;
+    for (at, words) in code {
+        main.put(at, words);
+    }
+    main.set_bound(bound);
+    main.rename(&values, &HashMap::new());
+    Some(main.write())
+}
+
+/// The helpers that can run without their branches, each with the last place in `main` that sets a variable it reads.
+fn usable(w: &[u32], insts: &[super::guard_spv::Inst], main: (usize, usize), flat: &mut Flat) -> HashMap<u32, usize> {
+    let mut stores: HashMap<u32, usize> = HashMap::new();
+    for (k, &i) in insts.iter().enumerate().filter(|(_, i)| i.op == OP_STORE) {
+        // One in another function can run at any time.
+        let at = if (main.0..main.1).contains(&k) { k - main.0 } else { usize::MAX };
+        let last = stores.entry(ops_of(w, i)[0]).or_default();
+        *last = at.max(*last);
+    }
+    let decls = flat.decls;
+    let mut out = HashMap::new();
+    for (&id, f) in &decls.funcs {
+        let mut trial = Flat::new(decls, flat.bound, 0);
+        let args: Vec<Val> = f.params.iter().map(|&p| Val::Id(p)).collect();
+        if trial.call(id, &args, None).is_some() {
+            let last = trial.private.iter().filter_map(|v| stores.get(v)).copied().max().unwrap_or(0);
+            out.insert(id, last);
+        }
+    }
+    out
+}
+
+fn places(w: &[u32], insts: &[super::guard_spv::Inst], fs: usize, fe: usize) -> Option<Places> {
+    let cfg = build_cfg(w, insts, fs, fe)?;
+    let mut block_of = vec![0; fe - fs + 1];
+    let labels: HashMap<u32, usize> = cfg.blocks.iter().enumerate().map(|(k, b)| (b.0, k)).collect();
+    let mut loops = vec![Vec::new(); cfg.blocks.len()];
+    for (k, &(_, from, to)) in cfg.blocks.iter().enumerate() {
+        block_of[from - fs..to - fs].fill(k);
+        let Some(&m) = insts[from..to].iter().find(|i| i.op == OP_LOOP_MERGE) else { continue };
+        let after = *labels.get(&ops_of(w, m)[0])?;
+        for (b, around) in loops.iter_mut().enumerate() {
+            if cfg.reachable[b] && lca(&cfg, k, b) == k && !(cfg.reachable[after] && lca(&cfg, after, b) == after) {
+                around.push(k);
+            }
+        }
+    }
+    let made = (fs..fe).filter_map(|k| Some((def_id(w, insts[k])?, k - fs))).collect();
+    Some(Places { cfg, block_of, loops, made })
+}
+
+/// Results of `main` used other than by taking a member out.
+fn whole_uses(w: &[u32], main: &[super::guard_spv::Inst]) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for &i in main {
+        let o = ops_of(w, i);
+        let member = i.op == OP_COMPOSITE_EXTRACT && o.len() == 4;
+        if !member {
+            rewrite_values(i.op, &mut o.to_vec(), |id| {
+                out.insert(id);
+                id
+            });
+        }
+    }
+    out
+}
+
+/// The calls by groups in the order of their places, and the calls an earlier one answers (`dead -> kept`).
+fn group(calls: Vec<Call>, d: &Decls, places: &Places, dwords: usize) -> (Vec<Group>, HashMap<u32, u32>) {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut same: HashMap<u32, u32> = HashMap::new();
+    // The group each result belongs to; the results by helper and arguments.
+    let mut owner: HashMap<u32, usize> = HashMap::new();
+    let mut known: HashMap<(u32, Vec<u32>), Vec<u32>> = HashMap::new();
+    for c in calls {
+        let args: Vec<u32> = c.args.iter().map(|a| *same.get(a).unwrap_or(a)).collect();
+        let answers = known.entry((c.func, args.clone())).or_default();
+        if let Some(&kept) = answers.iter().find(|r| places.before(groups[owner[*r]].at, c.at)) {
+            same.insert(c.result, kept);
+            continue;
+        }
+        answers.push(c.result);
+        let size = d.structs.get(&c.ty).map_or(1, |s| s.len().saturating_sub(1));
+        let constant = args.iter().all(|a| !places.made.contains_key(a) || owner.contains_key(a));
+        let fits = |g: &usize| {
+            let at = &groups[*g];
+            at.dwords + size <= dwords
+                && places.before(at.at, c.at)
+                && places.loops[at.block] == places.loops[c.block]
+                && (constant || at.block == c.block)
+                && args.iter().all(|a| match (owner.get(a), places.made.get(a)) {
+                    (Some(o), _) => o == g || places.before(groups[*o].at, at.at),
+                    (None, Some(&made)) => places.before(made, at.at),
+                    (None, None) => true,
+                })
+        };
+        let found = (0..groups.len()).rev().find(fits);
+        let g = found.unwrap_or_else(|| {
+            groups.push(Group { at: c.at, block: c.block, dwords: 0, calls: Vec::new() });
+            groups.len() - 1
+        });
+        groups[g].dwords += size;
+        owner.insert(c.result, g);
+        groups[g].calls.push(c);
+    }
+    (groups, same)
+}
+
+#[cfg(test)]
+#[path = "tests_resolve_batch.rs"]
+mod tests;

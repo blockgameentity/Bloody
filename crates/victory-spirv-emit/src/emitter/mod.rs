@@ -156,6 +156,8 @@ pub(crate) mod switch;
 mod bounds_unswitch;
 mod known_range;
 mod zero_redirect;
+mod resolve_batch;
+mod resolve_batch_flat;
 mod read_load_cse;
 pub(crate) mod scalar_opt;
 pub(crate) mod flag_pack;

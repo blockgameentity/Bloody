@@ -420,6 +420,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **A counter many workgroups add to must be in video memory (2026-12-25, gate G27, `VICTORY_SHARED_COUNTERS`, default on, runtime): 28 ns an add in system memory, one after the other.**
   91 kernels of a frame did that. New prices, the first valid paired A/B inside one load (`--ab-variants`, with `VICTORY_WARM_RUNS`) and its verdicts (legacy multiply, cheap bounds: not worth more work):
   `docs/status/shared-counters-2026-12-25.md`.
+- **`VICTORY_RESOLVE_BATCH=1` (2026-12-26, off, keyed, mesh programs; CPU-proved only, never run on a device; `=<n>` = dwords a group, default 40):** the view records a mesh program needs
+  are fetched side by side, as on the console, not one after another behind branches. Skinned depth draws are that chain: 15520833 147 -> 87 serial load rounds on its longest path, 8b5761c2 40 -> 19.
+  Needs a warm; read the `mesh` column of `scripts/repeat-probe`. archdiff with the flat guard: `VICTORY_GUARD_FLAT=1 VICTORY_GUARD_TABLE_REGS=1`, `ARCHDIFF_FLAT_HOLES=<n>` refuses pages,
+  `ARCHDIFF_SWITCH_ON=<value>` is the A/B of a switch that is off by default.
 - **Refused loads read a zero page, and compares with a known answer are gone (2026-12-25, `VICTORY_ZERO_REDIRECT`, `VICTORY_KNOWN_RANGE`, default on, keyed;
   `VICTORY_SPILL_LANES` and `VICTORY_IMAGE_QUERY_NESTED` are on now too).** ~7 % less machine code in the heavy kernels; frame time not proved (one load, void). Which other
   switches were priced and left off: `docs/status/zero-redirect-known-range-2026-12-25.md`.

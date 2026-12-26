@@ -81,7 +81,7 @@ fn rewrite(bytes: &[u8], pass: impl FnOnce(&mut Main) -> bool) -> Option<Vec<u8>
 }
 
 /// `main` of a module, one word vector an instruction, and what the passes ask about it.
-struct Main {
+pub(super) struct Main {
     head: Vec<u32>,
     tail: Vec<u32>,
     body: Vec<Vec<u32>>,
@@ -110,7 +110,7 @@ fn result(i: &[u32]) -> Option<u32> {
 }
 
 impl Main {
-    fn read(bytes: &[u8]) -> Option<Main> {
+    pub(super) fn read(bytes: &[u8]) -> Option<Main> {
         let (w, insts) = to_words(bytes)?;
         let meta = scan_meta(&w, &insts);
         let entry = insts.iter().find(|i| i.op == OP_ENTRY_POINT).map(|&i| ops_of(&w, i)[1])?;
@@ -156,10 +156,29 @@ impl Main {
         })
     }
 
-    fn write(mut self) -> Vec<u8> {
+    pub(super) fn write(mut self) -> Vec<u8> {
         self.head[3] = self.bound;
         let words: Vec<u32> = [self.head, self.consts.concat(), self.body.concat(), self.tail].concat();
         to_bytes(&words)
+    }
+
+    /// The next free id, for a pass that makes its own ([`super::resolve_batch`]).
+    pub(super) fn bound(&self) -> u32 {
+        self.bound
+    }
+
+    pub(super) fn set_bound(&mut self, bound: u32) {
+        self.bound = bound;
+    }
+
+    /// Drops the instruction at `at` of the body; indices stay.
+    pub(super) fn clear(&mut self, at: usize) {
+        self.body[at].clear();
+    }
+
+    /// Puts `words` before the instruction at `at`.
+    pub(super) fn put(&mut self, at: usize, words: Vec<u32>) {
+        self.body[at].splice(0..0, words);
     }
 
     fn id(&mut self) -> u32 {
@@ -168,7 +187,7 @@ impl Main {
     }
 
     /// The address of the zeros: `header + ZEROS_AT`, beside the header's load.
-    fn page(&mut self) -> u32 {
+    pub(super) fn page(&mut self) -> u32 {
         if let Some(page) = self.page {
             return page;
         }
@@ -343,7 +362,7 @@ impl Main {
     }
 
     /// Uses of `values`' keys become their values, and phis name the block a label went into.
-    fn rename(&mut self, values: &HashMap<u32, u32>, moved: &HashMap<u32, u32>) {
+    pub(super) fn rename(&mut self, values: &HashMap<u32, u32>, moved: &HashMap<u32, u32>) {
         fn follow(map: &HashMap<u32, u32>, mut id: u32) -> u32 {
             while let Some(&to) = map.get(&id) {
                 id = to;
