@@ -216,7 +216,7 @@ impl Budget {
     fn take(&self, frame: u64, cap: u32) -> bool {
         let frame = frame << 32;
         self.0
-            .fetch_update(Relaxed, Relaxed, |v| {
+            .try_update(Relaxed, Relaxed, |v| {
                 let used = if v & !0xffff_ffff == frame { v & 0xffff_ffff } else { 0 };
                 (used < u64::from(cap)).then_some(frame | (used + 1))
             })
@@ -401,7 +401,7 @@ fn one(
     for &(i, off) in &fresh {
         shared.keep(&r.t[i], area.device(idx, off));
         // SAFETY: `table` found the source readable.
-        audit::sample(samples, || unsafe { audit::Sample::of(r.t[i].src, r.t[i].len) });
+        audit::sample(samples, || unsafe { audit::Sample::of(r.t[i].src, r.t[i].len, &|at, len| src.holds(at, len)) });
     }
     if moved != 0 {
         add(&tally::slices, 1);
@@ -476,6 +476,6 @@ fn constants(area: &Area, idx: u32, at: u32, rec: usize, buf: &mut [u8], src: &i
 #[path = "table_mirror_issue_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[path = "table_mirror_issue_bench.rs"]
 mod bench;

@@ -3,7 +3,6 @@
 //! all --no-capture`.
 
 use std::hint::black_box;
-use std::time::Instant;
 
 use super::*;
 
@@ -42,6 +41,14 @@ impl Source for Mem {
     }
 }
 
+/// CPU time of this thread: the machine is busy and the bench runs at nice 19.
+fn cpu_ns() -> u64 {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `t` is writable.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
 #[test]
 #[ignore = "a bench"]
 fn bench_table_issue() {
@@ -68,26 +75,27 @@ fn bench_table_issue() {
     for (name, per_table, cold) in [("own table, warm", 1, false), ("own table, cold", 1, true), ("8 slices a table, cold", 8, true)] {
         let (mut noted, mut copied) = (Vec::new(), Vec::new());
         for round in 0..9u64 {
-            let t = Instant::now();
+            let t = cpu_ns();
             for i in 0..SLICES {
                 let table = lo + (i / per_table * STEP) as u64;
                 note(1024, &recs, (i as u32, 1), &[(0, table)], true, &mem);
             }
-            noted.push(t.elapsed().as_nanos() as f64 / SLICES as f64);
+            noted.push((cpu_ns() - t) as f64 / SLICES as f64);
             if cold {
                 sweep.iter_mut().step_by(64).for_each(|b| *b = b.wrapping_add(1));
             }
             let run = Run { serial: round + 1, again: false, budget: &|| BUDGET.take(round, 10_000) };
-            let t = Instant::now();
+            let t = cpu_ns();
             black_box(copy_with(&area, &recs, &slices, &mem, &run, |_, w| !black_box(w).is_empty()));
-            copied.push(t.elapsed().as_nanos() as f64 / SLICES as f64);
+            copied.push((cpu_ns() - t) as f64 / SLICES as f64);
         }
         noted.sort_by(f64::total_cmp);
         copied.sort_by(f64::total_cmp);
         println!(
-            "{name}: note {:.0} ns a slice, copy {:.0} ns a slice (median of 9), {:.2} ms for {SLICES}",
+            "{name}: note {:.0} ns a slice, copy {:.0} ns a slice (median of 9; best {:.0}), {:.2} ms for {SLICES}",
             noted[4],
             copied[4],
+            copied[0],
             copied[4] * SLICES as f64 / 1e6
         );
     }

@@ -12,6 +12,8 @@ use parking_lot::Mutex;
 use crate::record::QueueLane;
 use xxhash_rust::xxh3::Xxh3;
 
+use super::{Live, Source};
+
 const EVERY: u64 = 64;
 const KEPT: usize = 64;
 
@@ -44,8 +46,8 @@ pub(super) enum Change {
 
 impl Sample {
     /// # Safety
-    /// `src..src + len` is readable.
-    pub(super) unsafe fn of(src: u64, len: u32) -> Self {
+    /// `src..src + len` is readable, and so is what `holds` says yes to (constants it refuses were not copied).
+    pub(super) unsafe fn of(src: u64, len: u32, holds: &dyn Fn(u64, u32) -> bool) -> Self {
         let (mut title, mut stamp) = (Xxh3::new(), Xxh3::new());
         for at in (src..src + u64::from(len)).step_by(32) {
             // SAFETY: the caller's.
@@ -54,7 +56,7 @@ impl Sample {
             stamp.update(&rec[12..]);
             if let Some((from, size)) = crate::descriptor::constant_view(super::title_words(&rec))
                 && (1..=super::MAX_CONST).contains(&size)
-                && crate::resource::readable_end(from).is_some_and(|e| e >= from + u64::from(size))
+                && holds(from, size)
             {
                 let mut bytes = [0u8; super::MAX_CONST as usize];
                 // SAFETY: just found readable; `size <= MAX_CONST`.
@@ -69,9 +71,9 @@ impl Sample {
     ///
     /// # Safety
     /// As [`Self::of`].
-    pub(super) unsafe fn change(&self) -> Change {
+    pub(super) unsafe fn change(&self, holds: &dyn Fn(u64, u32) -> bool) -> Change {
         // SAFETY: the caller's.
-        let now = unsafe { Self::of(self.src, self.len) };
+        let now = unsafe { Self::of(self.src, self.len, holds) };
         if now.title != self.title {
             Change::Title
         } else if now.stamp != self.stamp {
@@ -106,16 +108,20 @@ pub(super) fn keep(samples: &mut Vec<Sample>, lane: QueueLane, value: u64) {
 /// Looks at every sample whose submission still runs.
 pub(super) fn check() {
     let Some(shared) = crate::record::shared_if_open() else { return };
-    check_with(&mut RUNNING.lock(), |lane| shared.completed_for(lane));
+    let mut running = RUNNING.lock();
+    if !running.is_empty() {
+        let live = Live::now();
+        check_with(&mut running, &|at, len| live.holds(at, len), |lane| shared.completed_for(lane));
+    }
 }
 
-fn check_with(running: &mut Vec<(Sample, QueueLane, u64)>, completed: impl Fn(QueueLane) -> Option<u64>) {
+fn check_with(running: &mut Vec<(Sample, QueueLane, u64)>, holds: &dyn Fn(u64, u32) -> bool, completed: impl Fn(QueueLane) -> Option<u64>) {
     running.retain(|(s, lane, value)| {
-        if crate::resource::readable_end(s.src).is_none_or(|e| e < s.src + u64::from(s.len)) {
+        if !holds(s.src, s.len) {
             return false;
         }
         // SAFETY: just found readable.
-        let change = unsafe { s.change() };
+        let change = unsafe { s.change(holds) };
         // Asked after the read: still running now means it was running then.
         if completed(*lane).is_none_or(|done| done >= *value) {
             return false;
@@ -150,22 +156,22 @@ mod tests {
         let src = mem.as_mut_ptr() as u64;
         crate::descriptor::create_cbv(std::ptr::null_mut(), &[from as u32, (from >> 32) as u32, 64, 0], src);
         // SAFETY: `mem` holds two records.
-        let s = unsafe { Sample::of(src, 64) };
-        assert_eq!(unsafe { s.change() }, Change::None);
+        let s = unsafe { Sample::of(src, 64, &|_, _| true) };
+        assert_eq!(unsafe { s.change(&|_, _| true) }, Change::None);
         let looked = || (LOOKED.load(Relaxed), LATE_WRITE.load(Relaxed), LATE_STAMP.load(Relaxed));
         let before = looked();
         let mut running = vec![(s, QueueLane::Graphics, 5)];
-        check_with(&mut running, |_| Some(4));
+        check_with(&mut running, &|_, _| true, |_| Some(4));
         assert_eq!((running.len(), looked().0), (1, before.0 + 1), "unchanged: looked at again later");
         mem[2] = 0x1234;
         std::hint::black_box(&mem);
-        assert_eq!(unsafe { s.change() }, Change::Stamp);
+        assert_eq!(unsafe { s.change(&|_, _| true) }, Change::Stamp);
         mem[5] = 9;
         std::hint::black_box(&mem);
-        assert_eq!(unsafe { s.change() }, Change::Title);
-        check_with(&mut running, |_| Some(5));
+        assert_eq!(unsafe { s.change(&|_, _| true) }, Change::Title);
+        check_with(&mut running, &|_, _| true, |_| Some(5));
         assert!(running.is_empty() && looked().1 == before.1, "it had completed: the memory is the title's again");
-        check_with(&mut vec![(s, QueueLane::Graphics, 5)], |_| Some(4));
+        check_with(&mut vec![(s, QueueLane::Graphics, 5)], &|_, _| true, |_| Some(4));
         assert_eq!(looked(), (before.0 + 2, before.1 + 1, before.2));
     }
 }
