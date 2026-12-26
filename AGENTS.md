@@ -32,6 +32,10 @@ Notes for anyone — human or agent — working in this repository.
   and exact byte sizes (for both Linux and Windows) live in
   `crates/victory-settings/src/constants.rs`. Never ship zero-placeholder
   SHA-256 digests or byte sizes.
+- **Blood and Rust (user, 2026-12-26).** Consider Blood for CPU and memory
+  work. It is pre-alpha and the faster implementation depends on the kernel.
+  Measure the Rust baseline and compare identical inputs, results, runtime and
+  memory use before adopting a port. Record build times separately.
 
 ## RAM: 31 GB shared with the desktop, never OOM it
 
@@ -720,6 +724,11 @@ the commands. It also samples `nvidia-smi dmon` once a second (`<out>/gpu-dmon.t
 overlaps and its GPU ms/frame is an upper bound. `scripts/load <name> VICTORY_GPU_TIMESTAMPS=submit` marks only list ends: the real
 GPU ms/frame and fps, no per-pipeline table. Use `submit` for fps claims and `1` to find what is expensive.
 **When you change victory-soak, `scripts/load` or `scripts/gpu`, update this file in the same commit** (user, 2026-12-22).
+
+`perf memory   cgroup pressure` reports the child's own cgroup in the steady window. Linux PSI `some` measures
+time when at least one task stalled on memory. `full` measures time when all active tasks stalled. The report
+includes the worst interval between valid adjacent samples (usually 5 s). Missing or rotated samples make the
+window total unavailable. Compare with the machine-wide reclaim line separately. The speed validity limits still apply.
 
 ### Soak flags
 

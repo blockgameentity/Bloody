@@ -6,6 +6,12 @@
 //! direct-reclaim and compaction stalls, page migrations) and the child's `VmSwap` and major faults.
 //! Migrations and compaction stalls are kept apart from swap: they can come from our own `MADV_HUGEPAGE`
 //! (`VICTORY_HUGEPAGES=0` turns the title-memory advice off), swap cannot.
+//!
+//! Those stalls are counted, not timed, and over the whole machine. The child's cgroup says how long its own tasks
+//! stood still for memory (`memory.pressure`: `some` = at least one task, `full` = all that wanted to run), printed on
+//! a line of its own. Under `scripts/heavy` that cgroup is the job's scope (this soak and the child); without a scope
+//! it holds whatever else shares it. The kernel brings the totals up to date about every 2 s, so one 5 s interval is
+//! that coarse. A total that cannot be trusted over the whole window prints as `unavailable`, never as 0.
 
 /// The memory figures at one moment. Counters are since boot (`/proc/vmstat`) or child start.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -19,6 +25,17 @@ pub struct MemStat {
     pub migrated_pages: u64,
     pub child_swap_kib: u64,
     pub child_major_faults: u64,
+    /// The child's cgroup; `None` where it has no readable `memory.pressure`.
+    pub pressure: Option<Pressure>,
+}
+
+/// Time lost to memory in one cgroup since that cgroup was made.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pressure {
+    /// Inode of the `memory.pressure` file read: another one is another cgroup, whose totals do not continue these.
+    pub file_id: u64,
+    pub some_us: u64,
+    pub full_us: u64,
 }
 
 /// Bytes per page of the `/proc/vmstat` counters on the hosts this runs on (x86-64).
@@ -52,6 +69,36 @@ pub fn parse_major_faults(stat: &str) -> Option<u64> {
     stat.get(stat.rfind(')')? + 1..)?.split_whitespace().nth(9)?.parse().ok()
 }
 
+/// The cgroup v2 path in a `/proc/<pid>/cgroup` text.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_cgroup(text: &str) -> Option<&str> {
+    text.lines().find_map(|l| l.strip_prefix("0::"))
+}
+
+/// `(some, full)` `total=` of a `memory.pressure` text, us. `None` unless both are there: a missing one is not 0.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_pressure(text: &str) -> Option<(u64, u64)> {
+    let total = |kind: &str| {
+        let line = text.lines().find(|l| l.split_whitespace().next() == Some(kind))?;
+        line.split_whitespace().find_map(|w| w.strip_prefix("total="))?.parse::<u64>().ok()
+    };
+    Some((total("some")?, total("full")?))
+}
+
+/// The pressure totals of `pid`'s own cgroup now. The id comes from the open file, so it belongs to the totals read.
+#[cfg(target_os = "linux")]
+fn read_pressure(pid: u32) -> Option<Pressure> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let mut file = std::fs::File::open(format!("/sys/fs/cgroup{}/memory.pressure", parse_cgroup(&cgroup)?)).ok()?;
+    let file_id = file.metadata().ok()?.ino();
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    let (some_us, full_us) = parse_pressure(&text)?;
+    Some(Pressure { file_id, some_us, full_us })
+}
+
 impl MemStat {
     pub fn read(pid: u32) -> MemStat {
         #[cfg(target_os = "linux")]
@@ -60,6 +107,7 @@ impl MemStat {
             MemStat {
                 child_swap_kib: parse_vm_swap(&text(format!("/proc/{pid}/status"))).unwrap_or(0),
                 child_major_faults: parse_major_faults(&text(format!("/proc/{pid}/stat"))).unwrap_or(0),
+                pressure: read_pressure(pid),
                 ..parse_vmstat(&text("/proc/vmstat".to_owned()))
             }
         }
@@ -71,8 +119,106 @@ impl MemStat {
     }
 }
 
+/// Why the window has no pressure total.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gap {
+    /// A snapshot could not read the file (no cgroup v2, no PSI, or the cgroup is gone).
+    Missing,
+    /// The child's cgroup was replaced, or its totals went back.
+    Rotated,
+}
+
+impl Gap {
+    fn why(self) -> &'static str {
+        match self {
+            Gap::Missing => "missing",
+            Gap::Rotated => "rotated",
+        }
+    }
+}
+
+/// Time lost to memory between two snapshots of one cgroup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Lost {
+    /// Seconds from the start of the steady window to the first of the two.
+    pub at: f64,
+    pub seconds: f64,
+    pub some_ms: f64,
+    pub full_ms: f64,
+}
+
+impl Lost {
+    fn between(start: f64, a: &(f64, MemStat), b: &(f64, MemStat)) -> Result<Lost, Gap> {
+        let (Some(p), Some(q)) = (a.1.pressure, b.1.pressure) else { return Err(Gap::Missing) };
+        if p.file_id != q.file_id {
+            return Err(Gap::Rotated);
+        }
+        let ms = |from: u64, to: u64| to.checked_sub(from).map(|us| us as f64 / 1000.0).ok_or(Gap::Rotated);
+        Ok(Lost { at: a.0 - start, seconds: b.0 - a.0, some_ms: ms(p.some_us, q.some_us)?, full_ms: ms(p.full_us, q.full_us)? })
+    }
+
+    fn text(&self) -> String {
+        let pct = |ms: f64| ms / (self.seconds * 10.0);
+        format!("some {:.0} ms ({:.1} %), full {:.0} ms ({:.1} %)", self.some_ms, pct(self.some_ms), self.full_ms, pct(self.full_ms))
+    }
+
+    fn json(&self) -> String {
+        format!("{{\"at_s\":{:.1},\"seconds\":{:.1},\"some_ms\":{:.1},\"full_ms\":{:.1}}}", self.at, self.seconds, self.some_ms, self.full_ms)
+    }
+}
+
+/// The cgroup's memory pressure over the steady window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PressureWindow {
+    /// First to last snapshot; only when every snapshot between them read the same cgroup.
+    pub total: Result<Lost, Gap>,
+    /// The interval between neighbouring snapshots with the highest share of `full` (then `some`) time. Taken over the
+    /// clean intervals only, so it can be there when `total` is not.
+    pub peak: Option<Lost>,
+}
+
+fn pressure_window(window: &[(f64, MemStat)]) -> PressureWindow {
+    let (Some(first), Some(last)) = (window.first(), window.last()) else {
+        return PressureWindow { total: Err(Gap::Missing), peak: None };
+    };
+    let (mut gap, mut peak) = (None, None::<Lost>);
+    let share = |l: &Lost| (l.full_ms / l.seconds, l.some_ms / l.seconds);
+    for w in window.windows(2).filter(|w| w[1].0 > w[0].0) {
+        match Lost::between(first.0, &w[0], &w[1]) {
+            Ok(l) if peak.as_ref().is_none_or(|p| share(&l) > share(p)) => peak = Some(l),
+            Ok(_) => {}
+            // A replaced cgroup says more than the missing read that may come with it.
+            Err(g) => gap = if gap == Some(Gap::Rotated) { gap } else { Some(g) },
+        }
+    }
+    PressureWindow { total: gap.map_or_else(|| Lost::between(first.0, first, last), Err), peak }
+}
+
+impl PressureWindow {
+    fn line(&self) -> String {
+        let total = match &self.total {
+            Ok(l) => format!("{} of {:.0} s", l.text(), l.seconds),
+            Err(g) => format!("unavailable ({})", g.why()),
+        };
+        let peak = self.peak.as_ref().map_or_else(
+            || "unavailable".to_owned(),
+            |l| format!("{} of the {:.0} s from +{:.0} s", l.text(), l.seconds, l.at),
+        );
+        format!("perf memory   cgroup pressure: {total} | worst clean interval: {peak}")
+    }
+
+    fn json(&self) -> String {
+        let (total, why) = match &self.total {
+            Ok(l) => (l.json(), "null".to_owned()),
+            Err(g) => ("null".to_owned(), format!("\"{}\"", g.why())),
+        };
+        let peak = self.peak.as_ref().map_or_else(|| "null".to_owned(), Lost::json);
+        format!("{{\"total\":{total},\"unavailable\":{why},\"peak\":{peak}}}")
+    }
+}
+
 /// What happened between the first and the last snapshot of the steady window.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Memory {
     pub seconds: f64,
     /// The most of the child's anonymous memory that was in swap at any snapshot, MiB.
@@ -83,6 +229,7 @@ pub struct Memory {
     pub reclaim_stalls: u64,
     pub compact_stalls: u64,
     pub migrated_mib: f64,
+    pub pressure: PressureWindow,
 }
 
 /// `window` is `(unix, stat)` in time order, the steady window only.
@@ -103,10 +250,16 @@ pub fn window(window: &[(f64, MemStat)]) -> Option<Memory> {
         reclaim_stalls: grown(|m| m.reclaim_stalls),
         compact_stalls: grown(|m| m.compact_stalls),
         migrated_mib: grown(|m| m.migrated_pages) as f64 * PAGE_MIB,
+        pressure: pressure_window(window),
     })
 }
 
 impl Memory {
+    /// The counters line (`scripts/load` reads its reclaim stalls), then the cgroup's time.
+    pub fn lines(&self) -> [String; 2] {
+        [self.line(), self.pressure.line()]
+    }
+
     pub fn line(&self) -> String {
         format!(
             "perf memory   the child: {:.0} MiB in swap at most, {} major faults | whole machine over {:.0} s: swap in {:.0} MiB, out {:.0} MiB | stalls: {} reclaim, {} compaction | {:.0} MiB of pages migrated",
@@ -123,7 +276,7 @@ impl Memory {
 
     pub fn json(&self) -> String {
         format!(
-            "{{\"seconds\":{:.1},\"child_swap_peak_mib\":{:.1},\"child_major_faults\":{},\"swap_in_mib\":{:.1},\"swap_out_mib\":{:.1},\"reclaim_stalls\":{},\"compact_stalls\":{},\"migrated_mib\":{:.1}}}",
+            "{{\"seconds\":{:.1},\"child_swap_peak_mib\":{:.1},\"child_major_faults\":{},\"swap_in_mib\":{:.1},\"swap_out_mib\":{:.1},\"reclaim_stalls\":{},\"compact_stalls\":{},\"migrated_mib\":{:.1},\"cgroup_pressure\":{}}}",
             self.seconds,
             self.child_swap_peak_mib,
             self.child_major_faults,
@@ -132,6 +285,7 @@ impl Memory {
             self.reclaim_stalls,
             self.compact_stalls,
             self.migrated_mib,
+            self.pressure.json(),
         )
     }
 }
@@ -162,5 +316,54 @@ mod tests {
         assert_eq!((m.child_swap_peak_mib, m.child_major_faults, m.swap_out_mib), (2000.0, 50, 2.0));
         assert!(m.line().contains("2000 MiB in swap at most, 50 major faults"), "{}", m.line());
         assert_eq!(window(&[(0.0, MemStat::default()), (1.0, MemStat::default())]), None);
+    }
+
+    fn psi(file_id: u64, some_ms: u64, full_ms: u64) -> MemStat {
+        MemStat { known: true, reclaim_stalls: full_ms, pressure: Some(Pressure { file_id, some_us: some_ms * 1000, full_us: full_ms * 1000 }), ..MemStat::default() }
+    }
+
+    #[test]
+    fn pressure_needs_both_totals() {
+        let some = "some avg10=3.97 avg60=3.20 avg300=2.60 total=5833\n";
+        let full = "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        assert_eq!(parse_pressure(&format!("{some}{full}")), Some((5833, 0)));
+        assert_eq!(parse_pressure(some), None);
+        assert_eq!(parse_pressure(""), None);
+        assert_eq!(parse_cgroup("1:name=systemd:/x\n0::/a.slice/run-1.scope\n"), Some("/a.slice/run-1.scope"));
+        assert_eq!(parse_cgroup("1:memory:/x\n"), None);
+    }
+
+    #[test]
+    fn pressure_is_the_growth_over_the_window_and_its_worst_interval() {
+        // Time lost before the window (900 / 800 ms) is not the window's.
+        let m = window(&[(100.0, psi(7, 900, 800)), (105.0, psi(7, 1000, 850)), (110.0, psi(7, 2000, 1350)), (120.0, psi(7, 3000, 1950))]).unwrap();
+        assert_eq!(m.pressure.total, Ok(Lost { at: 0.0, seconds: 20.0, some_ms: 2100.0, full_ms: 1150.0 }));
+        // 500 ms in 5 s is worse than 600 ms in 10 s.
+        assert_eq!(m.pressure.peak, Some(Lost { at: 5.0, seconds: 5.0, some_ms: 1000.0, full_ms: 500.0 }));
+        let [counters, pressure] = m.lines();
+        assert!(counters.contains("stalls: 1150 reclaim, 0 compaction"), "{counters}");
+        assert_eq!(pressure, "perf memory   cgroup pressure: some 2100 ms (10.5 %), full 1150 ms (5.8 %) of 20 s | worst clean interval: some 1000 ms (20.0 %), full 500 ms (10.0 %) of the 5 s from +5 s");
+        assert!(m.json().ends_with("\"cgroup_pressure\":{\"total\":{\"at_s\":0.0,\"seconds\":20.0,\"some_ms\":2100.0,\"full_ms\":1150.0},\"unavailable\":null,\"peak\":{\"at_s\":5.0,\"seconds\":5.0,\"some_ms\":1000.0,\"full_ms\":500.0}}}"), "{}", m.json());
+    }
+
+    #[test]
+    fn a_missing_or_replaced_cgroup_is_unavailable_not_zero() {
+        let none = MemStat { known: true, reclaim_stalls: 9, ..MemStat::default() };
+        let m = window(&[(0.0, none), (5.0, none)]).unwrap();
+        assert_eq!(m.pressure, PressureWindow { total: Err(Gap::Missing), peak: None });
+        assert_eq!(m.lines()[1], "perf memory   cgroup pressure: unavailable (missing) | worst clean interval: unavailable");
+        assert!(m.json().ends_with("\"cgroup_pressure\":{\"total\":null,\"unavailable\":\"missing\",\"peak\":null}}"), "{}", m.json());
+
+        // One unread snapshot in the middle, the same cgroup at both ends: no total, the clean interval still counts.
+        let m = window(&[(0.0, psi(7, 0, 0)), (5.0, psi(7, 20, 10)), (10.0, none), (15.0, psi(7, 90, 80))]).unwrap();
+        assert_eq!(m.pressure.total, Err(Gap::Missing));
+        assert_eq!(m.pressure.peak.map(|p| p.full_ms), Some(10.0));
+
+        // Another cgroup with higher totals, and the same one with lower totals.
+        let m = window(&[(0.0, psi(7, 5, 5)), (5.0, psi(8, 90, 90)), (10.0, psi(8, 91, 91)), (15.0, none)]).unwrap();
+        assert_eq!((m.pressure.total, m.pressure.peak.map(|p| p.full_ms)), (Err(Gap::Rotated), Some(1.0)));
+        assert!(m.lines()[1].contains("unavailable (rotated)"));
+        let m = window(&[(0.0, psi(7, 50, 50)), (5.0, psi(7, 60, 10))]).unwrap();
+        assert_eq!(m.pressure, PressureWindow { total: Err(Gap::Rotated), peak: None });
     }
 }

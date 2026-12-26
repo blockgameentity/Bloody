@@ -402,7 +402,7 @@ impl Perf {
         if let Some(h) = &self.host {
             out.push(h.line());
         }
-        out.extend(self.memory.iter().map(crate::perf_memory::Memory::line));
+        out.extend(self.memory.iter().flat_map(crate::perf_memory::Memory::lines));
         if let Some(q) = &self.queue {
             out.extend(q.lines());
         }
