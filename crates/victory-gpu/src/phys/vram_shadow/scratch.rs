@@ -164,12 +164,14 @@ pub(crate) fn note(list: usize, ranges: &[(u64, u64)]) {
         return;
     }
     let cfg = super::range_cfg();
-    note_with(list, ranges, cfg.min_bytes, cfg.max_bytes);
+    note_with(list, ranges, cfg.min_bytes, cfg.max_bytes, None);
 }
 
-/// [`note`] with caller-loaded `enabled` check and `(lo, hi)` bounds. `true`: it did nothing, and would not for these ranges and this
-/// program however often it is asked (marks are never taken back). An answer of [`OTHER`] is `false`: it names the list, not the program.
-pub(super) fn note_with(list: usize, ranges: &[(u64, u64)], lo: u64, hi: u64) -> bool {
+/// [`note`] with caller-loaded `enabled` check, `(lo, hi)` bounds, and optional pre-fetched bound program
+/// (`Some(bound)` skips re-reading the list's shader; `None` looks it up when needed). `true`: it did nothing, and would not for these
+/// ranges and this program however often it is asked (marks are never taken back). An answer of [`OTHER`] is `false`: it names the list, not
+/// the program.
+pub(super) fn note_with(list: usize, ranges: &[(u64, u64)], lo: u64, hi: u64, program: Option<Option<&std::sync::Arc<str>>>) -> bool {
     if ranges.is_empty() || !enabled() {
         return true;
     }
@@ -212,7 +214,11 @@ pub(super) fn note_with(list: usize, ranges: &[(u64, u64)], lo: u64, hi: u64) ->
     if OTHER.with(|r| r.seen(key, epoch)) {
         return false;
     }
-    if crate::indirect_audit::matching_compute(list, filter, false).is_none() {
+    let matched = match program {
+        Some(bound) => bound.is_some_and(|h| filter.iter().any(|k| h.starts_with(k))),
+        None => crate::indirect_audit::matching_compute(list, filter, false).is_some(),
+    };
+    if !matched {
         OTHER.with(|r| r.remember(key, epoch));
         return true;
     }
@@ -294,11 +300,31 @@ mod tests_note {
         crate::indirect_audit::note_compute_pipeline(list, "fa264909039d99a6", true);
         crate::indirect_audit::note_compute_pipeline(other, "151fe94a551b2bbe", true);
         let r = [(0x7e30_0000_0000u64, 5_990_400u64)];
-        let note = |l| note_with(l, &r, 256 << 10, 64 << 20);
+        let note = |l| note_with(l, &r, 256 << 10, 64 << 20, None);
         assert!(note(other), "the program was asked");
         assert!(!note(other), "the memo was: it would say the same after a rebind of the list");
         assert!(!note(list), "it marked");
         assert!(note(list) && note(other), "marked for good");
+    }
+
+    #[test]
+    fn note_with_uses_prefetched_program_instead_of_rereading_list() {
+        if !enabled() {
+            return;
+        }
+        let list = LIST_SCRATCH + 24;
+        let r1 = [(0x7e31_0000_0000u64, 5_990_400u64)];
+        let r2 = [(0x7e31_0100_0000u64, 5_990_400u64)];
+        let scratch_prog: std::sync::Arc<str> = std::sync::Arc::from("fa264909039d99a6");
+        let other_prog: std::sync::Arc<str> = std::sync::Arc::from("151fe94a551b2bbe");
+
+        // List is bound to an unlisted program, but caller passes the scratch program: must treat as scratch (not quiet).
+        crate::indirect_audit::note_compute_pipeline(list, "151fe94a551b2bbe", true);
+        assert!(!note_with(list, &r1, 256 << 10, 64 << 20, Some(Some(&scratch_prog))));
+
+        // List is bound to the scratch program, but caller passes an unlisted program: must treat as unlisted (quiet).
+        crate::indirect_audit::note_compute_pipeline(list, "fa264909039d99a6", true);
+        assert!(note_with(list, &r2, 256 << 10, 64 << 20, Some(Some(&other_prog))));
     }
 
     #[test]

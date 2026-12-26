@@ -61,11 +61,12 @@ fn a_ring_range_is_kept_by_every_promoter_question_and_its_neighbours_are_not() 
     assert!(overlaps(ring + 3 * G, 8 * G) && !overlaps(ring + 4 * G, G), "a shadow candidate over it is refused");
     // The second view of the ring touches the first: one range, and a repeat adds none.
     let before = RANGES.read().len();
+    let v_before_grow = version();
     note(ring + 4 * G, G);
     let grown = version();
     note(ring + 0x8000, 3 * G);
     assert_eq!(version(), grown, "a repeat changes nothing");
-    assert_ne!(grown, v0 + 1, "the range that grew did");
+    assert_ne!(grown, v_before_grow, "the range that grew did");
     assert_eq!(RANGES.read().len(), before);
     assert!(contains(ring + 4 * G));
     RANGES.write().retain(|&(a, _)| a != ring);

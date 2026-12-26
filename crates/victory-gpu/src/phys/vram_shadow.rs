@@ -515,14 +515,15 @@ pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
     // The pre-skinning output ring takes no tiles; a shadow only unless `VICTORY_SKIN_RING_HOST=host` (`vram_tiles_ring.rs`).
     crate::skin_alloc::keep_ring_host(list);
     if quiet::enabled() {
-        quiet::through(list, ranges, || note_dispatch_now(list, ranges));
+        quiet::through(list, ranges, |program| note_dispatch_now(list, ranges, Some(program)));
     } else {
-        note_dispatch_now(list, ranges);
+        note_dispatch_now(list, ranges, None);
     }
 }
 
 /// The note itself, and how long its answer holds when it did nothing (`quiet.rs`).
-fn note_dispatch_now(list: usize, ranges: &[(u64, u64)]) -> quiet::Quiet {
+/// `program` is `Some(bound)` when [`quiet::through`] already read the list's bound shader, or `None` to look it up lazily.
+fn note_dispatch_now(list: usize, ranges: &[(u64, u64)], program: Option<Option<&std::sync::Arc<str>>>) -> quiet::Quiet {
     use crate::phys::vram_tiles::written::ring;
     let mut quiet = quiet::Quiet::Always;
     let kept: smallvec::SmallVec<[(u64, u64); 8]>;
@@ -540,20 +541,20 @@ fn note_dispatch_now(list: usize, ranges: &[(u64, u64)]) -> quiet::Quiet {
         }
     }
     let cfg = range_cfg();
-    if !scratch::note_with(list, ranges, cfg.min_bytes, cfg.max_bytes) {
+    if !scratch::note_with(list, ranges, cfg.min_bytes, cfg.max_bytes, program) {
         quiet = quiet::Quiet::No;
     }
-    quiet.min(note_ranges_with(list, ranges, cfg))
+    quiet.min(note_ranges_with(list, ranges, cfg, program))
 }
 
 /// What the kernel lists say of the program bound on `list`: small ranges, medium ranges, read back by the CPU.
-fn kernel_kind(list: usize) -> [bool; 3] {
+fn kernel_kind(list: usize, program: Option<Option<&std::sync::Arc<str>>>) -> [bool; 3] {
     let (small, medium) = (small_kernels(), medium_kernels());
     let of = |h: &str| [kernel_allowed(small, h), kernel_allowed(medium, h), steady::reads_back(h)];
-    let found = if crate::placement_kernels::audit_label_cache_on() {
-        crate::indirect_audit::with_compute_shader(list, |h, _| of(h))
-    } else {
-        crate::indirect_audit::current_compute_shader(list).map(|(h, _, _)| of(&h))
+    let found = match program {
+        Some(bound) => bound.map(|h| of(h)),
+        None if crate::placement_kernels::audit_label_cache_on() => crate::indirect_audit::with_compute_shader(list, |h, _| of(h)),
+        None => crate::indirect_audit::current_compute_shader(list).map(|(h, _, _)| of(&h)),
     };
     found.unwrap_or([small.is_empty(), medium.is_empty(), false])
 }
@@ -580,7 +581,7 @@ fn note_steady(ranges: &mut smallvec::SmallVec<[(u64, u64); 8]>, frame: u64, rea
     false
 }
 
-fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) -> quiet::Quiet {
+fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program: Option<Option<&std::sync::Arc<str>>>) -> quiet::Quiet {
     if ranges.is_empty() || !ranges.iter().any(|&(s, l)| s >= 0x10000 && cfg.is_candidate_len(l)) {
         return quiet::Quiet::Always;
     }
@@ -611,7 +612,7 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) -> quiet
             if (!medium && counters::enabled() || cfg.steady) && serves(start, len) {
                 continue;
             }
-            let of = *kernel.get_or_insert_with(|| kernel_kind(list));
+            let of = *kernel.get_or_insert_with(|| kernel_kind(list, program));
             if !(listed && of[usize::from(medium)]) {
                 if cfg.steady {
                     steady_buf.push((start, len));

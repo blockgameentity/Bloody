@@ -147,13 +147,15 @@ fn program_word(hash: &str) -> u64 {
 }
 
 /// Runs `note` for a dispatch of `list` that writes `ranges`, unless it is known to do nothing.
-pub(super) fn through(list: usize, ranges: &[(u64, u64)], note: impl FnOnce() -> Quiet) {
-    let key = key_of(ranges, crate::indirect_audit::with_compute_shader(list, |h, _| program_word(h)));
+/// The bound program is read once and passed to `note`, so key and body always see the same program.
+pub(super) fn through(list: usize, ranges: &[(u64, u64)], note: impl FnOnce(Option<&std::sync::Arc<str>>) -> Quiet) {
+    let program = crate::indirect_audit::with_compute_shader_arc(list, |h, _| std::sync::Arc::clone(h));
+    let key = key_of(ranges, program.as_deref().map(program_word));
     let before = State::now();
     if MEMO.with(|m| m.known(key, &before)) {
         return;
     }
-    let quiet = note();
+    let quiet = note(program.as_ref());
     MEMO.with(|m| m.learn(key, &before, &State::now(), quiet));
 }
 
@@ -233,9 +235,9 @@ mod tests {
     /// The whole note, through the memo: runs it and says whether it ran.
     fn noted(list: usize, ranges: &[(u64, u64)]) -> bool {
         let mut ran = false;
-        through(list, ranges, || {
+        through(list, ranges, |program| {
             ran = true;
-            super::super::note_dispatch_now(list, ranges)
+            super::super::note_dispatch_now(list, ranges, Some(program))
         });
         ran
     }
@@ -265,5 +267,47 @@ mod tests {
         crate::frame::test_advance();
         assert!(noted(list, &r), "a candidate's hits are frames");
         assert_eq!(proposed(), 2);
+    }
+
+    #[test]
+    fn a_program_change_between_lookup_and_note_cannot_be_cached() {
+        let cfg = super::super::range_cfg();
+        if !super::super::counters::enabled() || cfg.steady || !cfg.hits_by_frame || !super::super::scratch::enabled() {
+            return; // switches of the environment
+        }
+        let list = 0x5c4a_9102;
+        let r1 = [(0x7e50_0000_1000u64, 64u64)];
+        let r2 = [(0x7e50_0000_2000u64, 64u64)];
+        let proposed = |r: (u64, u64)| super::super::CANDS.lock().seen.get(&r).map_or(0, |c| c.hits);
+
+        // Lookup sees the listed program, then the list is rebound to an unlisted one before the note runs.
+        // Without threading the fetched program, the note would see the unlisted program, return Quiet::Always,
+        // and cache it under the listed program's key.
+        crate::indirect_audit::note_compute_pipeline(list, "151fe94a551b2bbe", true);
+        let mut saw_listed = false;
+        through(list, &r1, |program| {
+            saw_listed = program.map(std::sync::Arc::as_ref) == Some("151fe94a551b2bbe");
+            crate::indirect_audit::note_compute_pipeline(list, "0000000000000001", true);
+            super::super::note_dispatch_now(list, &r1, Some(program))
+        });
+        assert!(saw_listed);
+        assert_eq!(proposed(r1[0]), 1, "note must use the program fetched for the key");
+
+        crate::indirect_audit::note_compute_pipeline(list, "151fe94a551b2bbe", true);
+        assert!(noted(list, &r1), "the listed program must not be cached as quiet");
+
+        // Reverse: lookup sees the unlisted program, then the list is rebound to the listed one before the note runs.
+        // The unlisted program's memo entry must not suppress the listed program afterwards.
+        crate::indirect_audit::note_compute_pipeline(list, "0000000000000001", true);
+        let mut saw_unlisted = false;
+        through(list, &r2, |program| {
+            saw_unlisted = program.map(std::sync::Arc::as_ref) == Some("0000000000000001");
+            crate::indirect_audit::note_compute_pipeline(list, "151fe94a551b2bbe", true);
+            super::super::note_dispatch_now(list, &r2, Some(program))
+        });
+        assert!(saw_unlisted);
+        assert_eq!(proposed(r2[0]), 0, "note must use the unlisted program fetched for the key");
+        assert!(noted(list, &r2), "rebound listed program must still run and propose");
+        assert_eq!(proposed(r2[0]), 1);
     }
 }
