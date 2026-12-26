@@ -174,6 +174,10 @@ impl EdgePool {
         }
     }
 
+    pub(super) fn has_deferred(&self) -> bool {
+        !self.deferred_free.lock().is_empty()
+    }
+
     pub(super) fn drain_deferred(&self, completed: Option<Mark>) {
         let Some(c) = completed else { return };
         let ready: Vec<Vec<EdgeTileSlot>> = {

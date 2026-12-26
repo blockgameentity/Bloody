@@ -69,6 +69,11 @@ impl Unbinds {
         Some(self.list.remove(i).1)
     }
 
+    /// Whether a release of `owner` is pending.
+    pub fn holds(&self, owner: u64) -> bool {
+        self.list.iter().any(|(o, _)| *o == owner)
+    }
+
     /// Forgets `owner` (its memory is being freed: a handle may be reused).
     pub fn forget(&mut self, owner: u64) {
         self.list.retain(|(o, _)| *o != owner);

@@ -12,6 +12,7 @@
 //! timeline semaphore, and chained before title `vkQueueSubmit` via
 //! [`flush_for_submit`]. `plan::type_ok` unconditionally rejects `memory_type = None`.
 
+mod ahead;
 mod bind;
 mod books;
 mod edge;
@@ -25,7 +26,7 @@ mod slabs_async;
 mod slabs_copy;
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use ash::vk;
 use parking_lot::Mutex;
@@ -144,6 +145,8 @@ struct Window {
     last_signal: AtomicU64,
     completed_signal: AtomicU64,
     pending_hint: AtomicBool,
+    /// Submissions since `sparse-ahead` last looked ([`ahead`]).
+    since_pass: AtomicU32,
     raw: ash::Device,
     /// Lock ordering: ALWAYS `queue_lock` -> `inner`, never reverse; never hold either across `timeline.wait`.
     queue_lock: Mutex<()>,
@@ -216,6 +219,7 @@ pub fn counts() -> impl Iterator<Item = (&'static str, u64)> {
     ]
     .into_iter()
     .zip(COUNT.iter().map(|c| c.load(Relaxed)))
+    .chain(ahead::counts())
 }
 
 fn gib(var: &str) -> Option<u64> {
@@ -327,6 +331,7 @@ fn create(device: &Device) -> Option<Window> {
         last_signal: AtomicU64::new(0),
         completed_signal: AtomicU64::new(0),
         pending_hint: AtomicBool::new(false),
+        since_pass: AtomicU32::new(0),
         raw: raw.clone(),
         queue_lock: Mutex::new(()),
         inner: Mutex::new(PendingQueue::default()),
@@ -335,7 +340,11 @@ fn create(device: &Device) -> Option<Window> {
 }
 
 fn window(device: &Device) -> Option<&'static Window> {
-    WINDOW.get_or_init(|| create(device)).as_ref()
+    let w = WINDOW.get_or_init(|| create(device)).as_ref()?;
+    if ahead::on() {
+        ahead::start(|| ahead::pass(w));
+    }
+    Some(w)
 }
 
 /// Makes the window now and answers its device address (the shaders' fold base).

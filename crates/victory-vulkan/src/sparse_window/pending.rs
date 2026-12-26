@@ -23,6 +23,10 @@ pub struct PendingBind {
     pub typed: bool,
 }
 
+/// [`DeferredRange::owner`] of a range to unbind whoever holds it: a queued bind there was dropped, and it had cancelled the
+/// unbind of what lay below. A later bind of the range takes it out of the list, so nothing newer is ever unbound.
+const ANY: u64 = 0;
+
 /// One queued range unbind waiting for GPU timeline `mark` to complete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeferredRange {
@@ -66,6 +70,8 @@ pub struct PendingQueue {
     pub deferred_ranges: Vec<DeferredRange>,
     pub queued_binds: Vec<PendingBind>,
     pub queued_unbinds: Vec<(u64, u64, u64)>,
+    /// A flush that holds binds is with the driver and not booked yet.
+    pub sending: bool,
 }
 
 impl PendingQueue {
@@ -74,6 +80,25 @@ impl PendingQueue {
             && self.queued_unbinds.is_empty()
             && self.deferred_mem.is_empty()
             && self.deferred_ranges.is_empty()
+    }
+
+    /// Whether work is queued that a submission must not pass.
+    pub fn has_queued(&self) -> bool {
+        !self.queued_binds.is_empty() || !self.queued_unbinds.is_empty()
+    }
+
+    /// [`Self::prepare_flush`] for a thread that submits nothing: the plan holds no bind that needs an order. If a queued bind
+    /// replaces a live page, or its memory has a release pending, all queued binds stay (`true`).
+    pub fn prepare_ahead(&mut self, completed: Option<Mark>) -> (FlushPlan, bool) {
+        let (books, deferred) = (&self.books, &self.deferred_mem);
+        let ordered = self.queued_binds.iter().any(|b| deferred.holds(b.owner) || books.would_replace(b.off, b.len, b.owner, b.memory_offset));
+        if !ordered {
+            return (self.prepare_flush(completed, None), false);
+        }
+        let queued = std::mem::take(&mut self.queued_binds);
+        let plan = self.prepare_flush(completed, None);
+        self.queued_binds = queued;
+        (plan, true)
     }
 
     pub fn has_ready_work(&self, completed: Option<Mark>) -> bool {
@@ -113,16 +138,19 @@ impl PendingQueue {
         }
     }
 
-    pub(super) fn cancel_bind_range(&mut self, off: u64, len: u64, owner: u64) {
+    /// Answers the ranges whose bind was dropped.
+    pub(super) fn cancel_bind_range(&mut self, off: u64, len: u64, owner: u64) -> Vec<Range<u64>> {
         let (lo, hi) = (off, off + len);
         // Remove matching-owner slices from unsubmitted `queued_binds`.
         let mut next_binds = Vec::with_capacity(self.queued_binds.len());
+        let mut dropped = Vec::new();
         for b in self.queued_binds.drain(..) {
             let (bs, be) = (b.off, b.off + b.len);
             if b.owner != owner || be <= lo || bs >= hi {
                 next_binds.push(b);
                 continue;
             }
+            dropped.push(bs.max(lo)..be.min(hi));
             if bs < lo {
                 next_binds.push(PendingBind { len: lo - bs, ..b });
             }
@@ -137,6 +165,32 @@ impl PendingQueue {
             }
         }
         self.queued_binds = next_binds;
+        dropped
+    }
+
+    /// Drops every queued bind of `owner`. What lay below goes after `mark`; a host import the window
+    /// still keeps there comes back.
+    pub(super) fn drop_binds_of(&mut self, owner: u64, mark: Option<Mark>) {
+        let dropped: Vec<Range<u64>> = self.queued_binds.iter().filter(|b| b.owner == owner).map(|b| b.off..b.off + b.len).collect();
+        self.queued_binds.retain(|b| b.owner != owner);
+        let Some(mark) = mark else { return };
+        for range in dropped {
+            for gap in self.overlay.hosts.gaps(range.clone()) {
+                self.defer(gap, ANY, mark);
+            }
+            for (span, host, memory_offset) in self.overlay.hosts.bindings(range) {
+                self.push_bind(PendingBind { off: span.start, len: span.end - span.start, owner: host, memory_offset, typed: true });
+            }
+        }
+    }
+
+    /// Replaces what `owner` has pending there. Another owner's entry stays: its page may be the one that is mapped.
+    fn defer(&mut self, range: Range<u64>, owner: u64, mark: Mark) {
+        let (mut mine, others): (Vec<_>, Vec<_>) = self.deferred_ranges.drain(..).partition(|d| d.owner == owner);
+        self.deferred_ranges = others;
+        split_ranges_out(&mut mine, range.start, range.end, |d| (d.off, d.off + d.len), |d, s, e| DeferredRange { off: s, len: e - s, ..d });
+        self.deferred_ranges.append(&mut mine);
+        self.deferred_ranges.push(DeferredRange { off: range.start, len: range.end - range.start, owner, mark });
     }
 
     /// Queues a range unbind for `(off, len, owner)` after `mark` completes.
@@ -146,13 +200,11 @@ impl PendingQueue {
         if len == 0 {
             return;
         }
-        let (lo, hi) = (off, off + len);
-        self.cancel_bind_range(off, len, owner);
-        // Replace/merge into deferred_ranges if the exact same slice is already pending.
-        split_ranges_out(&mut self.deferred_ranges, lo, hi, |d| (d.off, d.off + d.len), |d, s, e| {
-            DeferredRange { off: s, len: e - s, ..d }
-        });
-        self.deferred_ranges.push(DeferredRange { off, len, owner, mark });
+        let dropped = self.cancel_bind_range(off, len, owner);
+        self.defer(off..off + len, owner, mark);
+        for range in dropped {
+            self.defer(range, ANY, mark);
+        }
     }
 
     /// Builds a [`FlushPlan`] by draining queued work and ready deferred unbinds without mutating `self.books`.
@@ -264,6 +316,9 @@ fn peek_owner_ranges(books: &Books, owner: u64) -> Vec<Range<u64>> {
 }
 
 fn peek_slice_ranges(books: &Books, off: u64, len: u64, owner: u64) -> Vec<Range<u64>> {
+    if owner == ANY {
+        return books.bindings(off..off + len).into_iter().map(|(r, ..)| r).collect();
+    }
     books.ranges_in(off, len, owner)
 }
 

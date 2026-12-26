@@ -32,6 +32,8 @@ fn end_tile(va: u64, len: u64, memory: vk::DeviceMemory, mark: Mark, restore: bo
         }
         w.pending_hint.store(true, Release);
     }
+    // A demotion may have queued the import below it.
+    super::ahead::queued(restore);
     COUNT[DEFERRED].fetch_add(1, Relaxed);
 }
 

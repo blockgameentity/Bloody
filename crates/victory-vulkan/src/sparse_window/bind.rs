@@ -13,6 +13,7 @@ use std::time::Instant;
 use ash::vk;
 use ash::vk::Handle;
 
+use super::ahead::{self, Gate, Take};
 use super::order::{self, Mark};
 use super::pending::{self, FlushPlan, PendingBind};
 use super::{
@@ -128,23 +129,20 @@ impl Window {
         Some((self.timeline.handle(), last))
     }
 
-    fn flush_nonblocking(&self) -> Result<Option<(vk::Semaphore, u64)>, vk::Result> {
-        let order_snap = super::ORDER.get().map(|o| ((o.completed)(), (o.mark)()));
-        let plan: FlushPlan = {
-            let mut st = self.inner.lock();
-            let completed = order_snap.map(|s| s.0);
-            let cur_mark = order_snap.map(|s| s.1);
-            let plan = st.prepare_flush(completed, cur_mark);
-            if plan.is_empty() {
-                if st.is_idle() {
-                    self.pending_hint.store(false, Release);
-                }
-                COUNT[REPEAT].fetch_add(plan.repeats, Relaxed);
-                return Ok(None);
-            }
-            plan
-        };
+    pub(super) fn gate(&self) -> Gate<'_> {
+        Gate { queue: &self.queue_lock, inner: &self.inner, hint: &self.pending_hint, since: &self.since_pass }
+    }
 
+    /// `queue_lock` is held by the caller.
+    pub(super) fn flush_nonblocking(&self, take: Take) -> Result<Option<(vk::Semaphore, u64)>, vk::Result> {
+        let (completed, issued) = super::ORDER.get().map(|o| ((o.completed)(), (o.mark)())).unzip();
+        self.gate().flush(take, completed, issued, |plan| self.send(plan), |n| {
+            COUNT[REPEAT].fetch_add(n, Relaxed);
+        })
+    }
+
+    /// Hands `plan` to the driver.
+    fn send(&self, plan: &FlushPlan) -> Result<Option<(vk::Semaphore, u64)>, vk::Result> {
         let mut steps = Vec::with_capacity(plan.ordered_unbinds.len() + 1);
         for o in &plan.ordered_unbinds {
             let binds = o
@@ -184,10 +182,6 @@ impl Window {
 
         match self.submit_steps(&steps) {
             Ok(sig) => {
-                let mut st = self.inner.lock();
-                st.commit_flush(&plan);
-                self.pending_hint.store(!st.is_idle(), Release);
-                COUNT[REPEAT].fetch_add(plan.repeats, Relaxed);
                 COUNT[BOUND].fetch_add(merged.len() as u64, Relaxed);
                 COUNT[UNBOUND].fetch_add(plan.unbind_ranges.len() as u64, Relaxed);
                 if !plan.unbind_ranges.is_empty() {
@@ -206,7 +200,7 @@ impl Window {
     fn flush_sync(&self) -> Result<(), vk::Result> {
         let sig = {
             let _q = self.queue_lock.lock();
-            self.flush_nonblocking()?
+            self.flush_nonblocking(Take::All)?
         };
         if let Some((_, val)) = sig {
             if let Err(why) = self.timeline.wait(val) {
@@ -319,6 +313,7 @@ pub fn enqueue_bind(
         if super::tiles_requested() { st.push_tile(req); } else { st.push_bind(req); }
         w.pending_hint.store(true, Release);
     }
+    ahead::queued(true);
     Some(w.geometry.address(w.base, va))
 }
 
@@ -345,6 +340,8 @@ pub fn enqueue_binds(
             if super::tiles_requested() { st.push_tile(req); } else { st.push_bind(req); }
         }
         w.pending_hint.store(true, Release);
+        drop(st);
+        ahead::queued(true);
     }
     count
 }
@@ -353,10 +350,13 @@ pub fn enqueue_binds(
 /// Returns `Some((timeline_semaphore, value))` that the upcoming `vkQueueSubmit` must wait on.
 pub fn flush_for_submit(_device: &Device) -> Option<(vk::Semaphore, u64)> {
     let Some(Some(w)) = super::WINDOW.get() else { return None };
+    if ahead::on() {
+        return w.gate().before_submit(|take| w.flush_nonblocking(take).ok().flatten()).or_else(|| w.in_flight_signal());
+    }
     let completed = super::ORDER.get().map(|o| (o.completed)());
     let sig = if w.pending_hint.load(Acquire) {
         let _q = w.queue_lock.lock();
-        w.flush_nonblocking().ok().flatten()
+        w.flush_nonblocking(Take::All).ok().flatten()
     } else {
         None
     };
@@ -503,7 +503,7 @@ pub fn release_memory(memory: vk::DeviceMemory) {
             st.overlay.hosts.release_all(owner);
             st.deferred_mem.forget(owner);
             st.deferred_ranges.retain(|d| d.owner != owner);
-            st.queued_binds.retain(|b| b.owner != owner);
+            st.drop_binds_of(owner, mark);
             st.queued_unbinds.retain(|u| u.2 != owner);
             let mut ranges = st.books.release_all(owner);
             for e in &edge_slots {
@@ -567,7 +567,7 @@ pub fn release_memory_after_gpu(memory: vk::DeviceMemory) {
     {
         let mut st = w.inner.lock();
         st.overlay.hosts.release_all(owner);
-        st.queued_binds.retain(|b| b.owner != owner);
+        st.drop_binds_of(owner, Some(mark));
         st.deferred_mem.push(owner, mark);
         for e in &edge_slots {
             st.push_unbind_after(e.off, super::slabs::TILE_SIZE, e.slot.memory.as_raw(), mark);
@@ -575,17 +575,21 @@ pub fn release_memory_after_gpu(memory: vk::DeviceMemory) {
         w.pending_hint.store(true, Release);
     }
     w.edge.defer_free(mark, edge_slots);
+    ahead::queued(false);
     COUNT[DEFERRED].fetch_add(1, Relaxed);
 }
 
 /// Applies ready deferred unbinds without stalling the caller.
 pub fn drain() {
     let Some(Some(w)) = super::WINDOW.get() else { return };
+    if ahead::on() {
+        ahead::pass(w);
+        return;
+    }
     let completed = super::ORDER.get().map(|o| (o.completed)());
     if w.pending_hint.load(Acquire) {
         let _q = w.queue_lock.lock();
-        let _ = w.flush_nonblocking();
+        let _ = w.flush_nonblocking(Take::All);
     }
     w.edge.drain_deferred(completed);
 }
-

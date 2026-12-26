@@ -155,6 +155,8 @@ pub fn enqueue_host_pages(device: &Device, pages: &[(u64, &HostPage)], force_typ
             st.push_import(req, true);
         }
         w.pending_hint.store(true, Release);
+        drop(st);
+        super::ahead::queued(true);
     }
     n
 }
