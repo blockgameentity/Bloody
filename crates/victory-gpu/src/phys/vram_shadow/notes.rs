@@ -6,6 +6,8 @@ use super::*;
 pub(super) struct Cands {
     /// `(start, len)` -> hits, first sighting, frame of the last hit (`hits_by_frame`), whether an unripe one was logged.
     pub(super) seen: HashMap<(u64, u64), Cand>,
+    /// Large ranges an edge write sent home (`cands::went_home`): taken even by a full table.
+    pub(super) home: std::collections::HashSet<(u64, u64)>,
 }
 
 pub(super) struct Cand {

@@ -18,20 +18,33 @@
 //! is ripe, and only if a creation would not be refused at once ([`watch_starts`]). One that is not sighted cannot move
 //! (`counters::begin`): it leaves when it is ripe, and is asked about again at its next hits.
 //!
-//! Counters `vram_shadow.cands.{turned_away,expired,obstructed}` (the first counts with the switch off too).
+//! **`=home`: only the way back, at no cost to the recording threads.** With `=1` the trace was still armed at the end of w345 (6.2 us a
+//! `flush_bind` against 1.3 in w355). So this value changes nothing for a range seen for the first time: a *large* range that an edge
+//! write sent home ([`Cands::went_home`]) is taken by a full table, every other one is turned away as before. Large ranges are never watched
+//! (`counters::watches_medium`), so nothing is armed for them. w355, w361 and w362 lost `0x734e651550` twice and then for the run,
+//! turned away by the full table; its bans (4 s, 16 s, 64 s, then for good) hold as before. A range the CPU stored into is not
+//! kept: that is no luck. Best with `VICTORY_SHADOW_WINDOW_HOLD=1`, which removes the cause of these homes.
+//!
+//! Counters `vram_shadow.cands.{turned_away,expired,obstructed,home_kept,home_taken}` (the first counts with the switch off too; `home_taken` =
+//! sightings a full table took for `=home`).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
+use super::coherence::Cause;
 use super::{Cand, Cands};
 
 /// Candidates kept at once.
 const MAX: usize = 4096;
+/// Ranges kept by [`Cands::went_home`]; a run has tens of large shadows.
+const MAX_HOME: usize = 256;
 
 static TURNED_AWAY: AtomicU64 = AtomicU64::new(0);
 static EXPIRED: AtomicU64 = AtomicU64::new(0);
 static OBSTRUCTED: AtomicU64 = AtomicU64::new(0);
+static HOME_KEPT: AtomicU64 = AtomicU64::new(0);
+static HOME_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// Whether this sighting of a candidate is the one to look at tables from: its first, with the switch the first one that finds it ripe.
 pub(super) fn watch_due(first: bool, e: &mut Cand) -> bool {
@@ -64,23 +77,68 @@ thread_local! {
     pub(super) static TEST_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    /// Only large ranges that an edge write sent home.
+    Home,
+    All,
+}
+
+fn parse(v: Option<&str>) -> Mode {
+    match v.map(str::trim) {
+        Some("1") => Mode::All,
+        Some("home") => Mode::Home,
+        _ => Mode::Off,
+    }
+}
+
+fn mode() -> Mode {
+    static M: OnceLock<Mode> = OnceLock::new();
+    *M.get_or_init(|| parse(std::env::var("VICTORY_SHADOW_CANDS_EXPIRE").ok().as_deref()))
+}
+
+/// The whole rule (`=1`).
 pub(super) fn on() -> bool {
     #[cfg(test)]
     if TEST_ON.with(std::cell::Cell::get) {
         return true;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_CANDS_EXPIRE").is_some_and(|v| v == "1"))
+    mode() == Mode::All
+}
+
+/// Whether a shadow of `len` bytes that goes home for `cause` keeps its way back: large (no table is looked at for it), and not the CPU's memory.
+fn keeps_way_back(len: u64, cause: Cause) -> bool {
+    cause == Cause::EdgeWrite && len >= super::min_bytes() && len >= super::counters::LONGEST
+}
+
+/// A shadow over `[start, start + len)` went home for `cause`. No lock is held.
+pub(super) fn went_home(start: u64, len: u64, cause: Cause) {
+    if mode() == Mode::Home && keeps_way_back(len, cause) {
+        super::CANDS.lock().went_home((start, len));
+    }
 }
 
 impl Cands {
     /// Whether a sighting of `range` is taken.
     pub(super) fn takes(&self, range: (u64, u64)) -> bool {
-        let takes = self.takes_with(range, on());
+        let mut takes = self.takes_with(range, on());
+        // Empty unless `=home`: a full table costs a turned-away sighting one more look.
+        if !takes && self.home.contains(&range) {
+            HOME_TAKEN.fetch_add(1, Relaxed);
+            takes = true;
+        }
         if !takes {
             TURNED_AWAY.fetch_add(1, Relaxed);
         }
         takes
+    }
+
+    /// `range` is taken from now on, however full the table is.
+    fn went_home(&mut self, range: (u64, u64)) {
+        if self.home.len() < MAX_HOME && self.home.insert(range) {
+            HOME_KEPT.fetch_add(1, Relaxed);
+        }
     }
 
     fn takes_with(&self, range: (u64, u64), on: bool) -> bool {
@@ -109,6 +167,8 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     ));
     out.push(("vram_shadow.cands.expired".into(), EXPIRED.load(Relaxed)));
     out.push(("vram_shadow.cands.obstructed".into(), OBSTRUCTED.load(Relaxed)));
+    out.push(("vram_shadow.cands.home_kept".into(), HOME_KEPT.load(Relaxed)));
+    out.push(("vram_shadow.cands.home_taken".into(), HOME_TAKEN.load(Relaxed)));
 }
 
 #[cfg(test)]
@@ -237,5 +297,70 @@ mod tests {
             blocked,
             "full budget must obstruct so ripe candidates do not re-arm the trace"
         );
+    }
+
+    #[test]
+    fn a_range_an_edge_write_sent_home_gets_through_a_full_table_and_no_other_does() {
+        let mut c = full();
+        let other = (R.0 + 0x100_0000, R.1);
+        // Stuck at one hit as in w360, or not there at all as after a second home.
+        for there in [true, false] {
+            c.seen.remove(&R);
+            c.home.clear();
+            if there {
+                let mut e = Cand::new(false);
+                e.hit(7);
+                c.seen.insert(R, e);
+            }
+            assert!(!c.takes(R));
+            c.went_home(R);
+            assert!(c.takes(R) && !c.takes(other));
+        }
+        for i in 0..2 * MAX_HOME as u64 {
+            c.went_home((i << 24, R.1));
+        }
+        assert_eq!(c.home.len(), MAX_HOME);
+    }
+
+    /// The whole way through the recording hook: hits count, the worker finds it ripe, and no table is looked at for it.
+    #[test]
+    fn the_way_back_ripens_in_a_full_table_and_arms_nothing() {
+        let cfg = super::super::range_cfg();
+        if mode() != Mode::Off || cfg.small_only || !cfg.is_candidate_len(R.1) || !cfg.hits_by_frame {
+            return; // switches of the environment
+        }
+        super::super::life::TEST_NO_TICKS.store(true, Relaxed);
+        super::super::CANDS.lock().seen = full().seen;
+        let program = std::sync::Arc::<str>::from("993228c80de75c41");
+        let frames = |n: u32| {
+            for _ in 0..n {
+                crate::frame::test_advance();
+                super::super::note_dispatch_now(0x5c4a_9336, &[R], Some(Some(&program)));
+            }
+            super::super::CANDS.lock().seen.get(&R).map_or(0, |e| e.hits)
+        };
+        assert_eq!(frames(3), 0, "turned away");
+        super::super::CANDS.lock().went_home(R);
+        assert!(frames(3) >= super::super::min_hits());
+        assert!(!super::super::counters::armed(), "a large range is not watched");
+        std::thread::sleep(Duration::from_millis(super::super::delay_ms() + 50));
+        assert!(super::super::ripe().contains(&(R.0, R.1, false)));
+        // Tried while its ban lasts (it left the table): the next frames bring it back.
+        assert_eq!(super::super::CANDS.lock().seen.get(&R).map(|e| e.hits), None);
+        assert!(frames(3) >= super::super::min_hits());
+    }
+
+    #[test]
+    fn only_a_large_range_and_only_an_edge_write_keeps_the_way_back() {
+        assert!(keeps_way_back(R.1, Cause::EdgeWrite));
+        assert!(!keeps_way_back(32_768, Cause::EdgeWrite), "watched: its sightings would arm the trace");
+        for cause in [Cause::Cpu { write: true, ours: false }, Cause::Cpu { write: false, ours: false }, Cause::Straddle, Cause::Remap] {
+            assert!(!keeps_way_back(R.1, cause));
+        }
+    }
+
+    #[test]
+    fn the_values_of_the_switch() {
+        assert_eq!([None, Some("0"), Some("home"), Some("1"), Some("x")].map(parse), [Mode::Off, Mode::Off, Mode::Home, Mode::All, Mode::Off]);
     }
 }
