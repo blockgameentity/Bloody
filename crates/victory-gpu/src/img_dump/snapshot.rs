@@ -414,6 +414,13 @@ mod tests {
     }
 
     #[test]
+    fn an_ultrawide_rgba32f_image_is_under_the_cap() {
+        let fmt = texels::classify(109).unwrap();
+        let e = image_entries("x", "d", &info(109, 3440, 1440, 1), fmt, &mut 0, (true, true), MAX_IMAGE_BYTES);
+        assert_eq!((e.len(), e[0].bytes), (1, 3440 * 1440 * 16));
+    }
+
+    #[test]
     fn an_image_over_the_cap_is_skipped_and_a_cap_cuts_slices() {
         let fmt = texels::classify(98).unwrap();
         assert!(image_entries("x", "d", &info(98, 8192, 8192, 1), fmt, &mut 0, (true, true), 64 << 20).is_empty());

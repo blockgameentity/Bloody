@@ -41,7 +41,7 @@
 //! that would cross the soak's PSS ceiling (`VICTORY_PSS_CEILING_MIB`) is skipped and logged. The old
 //! `VICTORY_SNAPSHOT_BUDGET_MIB` no longer applies here.
 //!
-//! Caps: `VICTORY_DUMP_IMAGES_MAX` images per round (160), 64 MiB each, `VICTORY_DUMP_IMAGES_CELL` texels
+//! Caps: `VICTORY_DUMP_IMAGES_MAX` images per round (160), 128 MiB each, `VICTORY_DUMP_IMAGES_CELL` texels
 //! per cell side (0/unset: 20 columns), `VICTORY_DUMP_IMAGES_FRAMES` frames a round stays open (3: a round
 //! opens mid-frame at the first matching work, so a shader earlier in that frame would be missed).
 //! Off, and free, when unset.
@@ -74,7 +74,8 @@ use crate::object::This;
 
 /// Set in a tagged copy's `note` (`args_snap` uses bit 62).
 const NOTE: u64 = 1 << 61;
-const MAX_IMAGE_BYTES: u64 = 64 << 20;
+/// A 3440x1440 RGBA32F image is 76 MiB.
+const MAX_IMAGE_BYTES: u64 = 128 << 20;
 const MAX_TABLE_SLOTS: u64 = 256;
 /// Jobs recorded and never issued (a reset list) are dropped past this.
 const KEPT: usize = 256;
