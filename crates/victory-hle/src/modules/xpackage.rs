@@ -137,6 +137,7 @@ extern "win64" fn register_progress(
 }
 
 /// The completed installation has no pending progress callbacks to wait for.
+#[inline(never)] // One address: the test compares it with the table.
 extern "win64" fn unregister_progress(
     _: This,
     _monitor: *const c_void,

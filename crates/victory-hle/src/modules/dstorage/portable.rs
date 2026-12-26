@@ -97,6 +97,7 @@ fn factory() -> &'static Factory {
 
 static REFS: AtomicU32 = AtomicU32::new(1);
 
+#[inline(never)] // One address: the test compares it with the table.
 extern "win64" fn query_interface(_: *mut c_void, iid: *const u8, out: *mut *mut c_void) -> i32 {
     if out.is_null() {
         return E_POINTER;
@@ -108,14 +109,17 @@ extern "win64" fn query_interface(_: *mut c_void, iid: *const u8, out: *mut *mut
     S_OK
 }
 
+#[inline(never)] // One address: the test compares it with the table.
 extern "win64" fn add_ref(_: *mut c_void) -> u32 {
     REFS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+#[inline(never)] // One address: the test compares it with the table.
 extern "win64" fn release(_: *mut c_void) -> u32 {
     REFS.fetch_sub(1, Ordering::AcqRel).saturating_sub(1).max(1)
 }
 
+#[inline(never)] // One address: the test compares it with the table.
 extern "win64" fn open_file(
     _: *mut c_void,
     path: *const u16,
