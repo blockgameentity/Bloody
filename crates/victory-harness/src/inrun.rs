@@ -46,6 +46,19 @@ fn hashes(spec: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// A side can only turn the table mirror off, and only where the run itself copies at the submission; anything else
+/// would compare two equal arms.
+fn mirror_base(sides: &[Arm], base: Option<&str>) -> Result<()> {
+    let named = |v: &(String, String)| v.0 == "VICTORY_TABLE_MIRROR";
+    if sides.iter().flatten().any(|v| named(v) && !matches!(v.1.as_str(), "0" | "off")) {
+        bail!("--ab-switches: VICTORY_TABLE_MIRROR can only be turned off in a side (=0)");
+    }
+    if sides.iter().flatten().any(named) && !matches!(base.map(str::trim), Some("issue" | "issue-all")) {
+        bail!("--ab-switches: VICTORY_TABLE_MIRROR=0 needs a run with VICTORY_TABLE_MIRROR=issue or =issue-all in its environment");
+    }
+    Ok(())
+}
+
 impl Flags {
     pub fn enabled(&self) -> bool {
         !self.variants.is_empty() || !self.switches.is_empty()
@@ -86,6 +99,7 @@ impl Flags {
         }
         if !self.switches.is_empty() {
             live::parse_all(&self.switches).map_err(|e| anyhow::anyhow!("--ab-switches: {e}"))?;
+            mirror_base(&self.switches, std::env::var("VICTORY_TABLE_MIRROR").ok().as_deref())?;
         }
         Ok(())
     }
@@ -172,6 +186,20 @@ mod tests {
         assert_eq!(get(ab::SWITCHES_ENV), Some("VICTORY_BIND_FACTS=0"));
         assert_eq!(get("VICTORY_GPU_TIMESTAMPS"), Some("1"));
         assert!(Flags::default().env(Path::new("x")).is_empty());
+    }
+
+    #[test]
+    fn the_table_mirror_is_only_turned_off_and_only_over_a_run_that_has_it() {
+        let side = |v| flags(&[("--ab-switches", v)]).switches;
+        let off = side("VICTORY_TABLE_MIRROR=0");
+        for base in ["issue", "issue-all"] {
+            mirror_base(&off, Some(base)).unwrap();
+        }
+        for base in [None, Some("0"), Some("1")] {
+            assert!(mirror_base(&off, base).is_err(), "{base:?}");
+        }
+        assert!(mirror_base(&side("VICTORY_TABLE_MIRROR=1"), Some("issue")).is_err());
+        mirror_base(&side("VICTORY_BIND_FACTS=0"), None).unwrap();
     }
 
     #[test]

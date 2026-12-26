@@ -24,6 +24,7 @@ pub enum Live {
     RootWordReuse,
     PreciseDeep,
     Breadcrumbs,
+    TableMirror,
 }
 
 /// Every flippable switch, by its variable.
@@ -43,6 +44,8 @@ pub const SWITCHES: &[(&str, Live)] = &[
     ("VICTORY_ROOT_WORD_REUSE", Live::RootWordReuse),
     ("VICTORY_PRECISE_DEEP", Live::PreciseDeep),
     ("VICTORY_BREADCRUMBS", Live::Breadcrumbs),
+    // Only off: over a run whose own value is `issue` or `issue-all`.
+    ("VICTORY_TABLE_MIRROR", Live::TableMirror),
 ];
 
 /// Named refusals with their reason (others: "not in the list").
@@ -129,6 +132,7 @@ mod tests {
         assert_eq!(parse("VICTORY_BIND_FACTS", "0"), Ok((Live::BindFacts, false)));
         assert_eq!(parse("VICTORY_SPAN_MEMO_PAGE", "0"), Ok((Live::SpanMemoPage, false)));
         assert_eq!(parse("VICTORY_TAINT_BIND_SHARDS", "1"), Ok((Live::TaintBindShards, true)));
+        assert_eq!(parse("VICTORY_TABLE_MIRROR", "0"), Ok((Live::TableMirror, false)));
         assert!(parse("VICTORY_CH_BOOK_FX", "0").unwrap_err().contains("hasher"));
         assert!(parse("VICTORY_NOPE", "0").unwrap_err().contains("VICTORY_NOPE"));
         assert!(parse("VICTORY_BIND_FACTS", "7").is_err());

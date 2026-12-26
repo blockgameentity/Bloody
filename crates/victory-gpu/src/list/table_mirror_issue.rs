@@ -177,7 +177,14 @@ pub(super) fn noted((idx, lap): (u32, u64), tables: &[(u32, u64)], draw: bool) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let Some(area) = vk::area() else { return };
     ONCE.call_once(|| crate::counters::register_provider(fields));
-    note(area.area(), &RECS, (idx, lap), tables, draw, &Live { whole: false });
+    note(area.area(), &RECS, (idx, lap), wanted(tables), draw, &Live { whole: false });
+}
+
+/// `tables`, or none while an in-run A/B (`--ab-switches VICTORY_TABLE_MIRROR=0`) has the mirror off: the slice keeps the
+/// title's addresses. What was noted before the flip is still copied, so an arm is clean once the frames in flight are out.
+fn wanted(tables: &[(u32, u64)]) -> &[(u32, u64)] {
+    use victory_core::ab::live::{Live as Switch, get};
+    if get(Switch::TableMirror) == Some(false) { &[] } else { tables }
 }
 
 fn note(area: u32, recs: &Recs, (idx, lap): (u32, u64), tables: &[(u32, u64)], draw: bool, src: &impl Source) {

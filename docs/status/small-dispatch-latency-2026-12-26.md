@@ -82,6 +82,8 @@ record looks like a null view.
 
 Load: `scripts/load w340-issue-all VICTORY_TABLE_MIRROR=issue-all -- --vs target/loop/w331-base`, best beside one with `=issue`. Read
 `table_mirror.issue.{slices,draws,tables,shared,no_count,grown,gpu_written,owed,over_budget,rerun,resettled}` and `issue.revalidate`.
+Inside one load, which this machine's noise asks for: the same with `-- --ab-switches VICTORY_TABLE_MIRROR=0 --ab-switch-block 20 --for 240`.
+Both arms keep the marks, the empty walk over the slices and `stamp_defer` off: the A/B shows the copy and its gain, not those.
 A high `gpu_written` with few `tables` = the GPU writes into the heap's pages and the switch does little.
 
 The same cut submissions make `stamp_trace::before_submit` look at all slices with the last segment only, in the default mode too: not changed.

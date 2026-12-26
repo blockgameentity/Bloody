@@ -251,6 +251,31 @@ fn a_table_with_a_texture_still_owed_stays_in_place() {
 }
 
 #[test]
+fn a_slice_noted_with_the_switch_off_is_never_patched() {
+    use victory_core::ab::live::{Live as Switch, latch, set};
+    let _serial = crate::test_serial::lock();
+    let (buf, a) = area(256, 1);
+    let recs = Recs::new(1);
+    let h = Heap::new(512);
+    h.table(0, 1);
+    let tables = [(0, h.addr(0))];
+    let flip = |on| {
+        set(Switch::TableMirror, on);
+        latch();
+    };
+    // Its place holds a table of the same lap already: that must go too.
+    note(256, &recs, (0, 1), wanted(&tables), true, &h);
+    flip(Some(false));
+    note(256, &recs, (0, 1), wanted(&tables), true, &h);
+    flip(None);
+    assert!(issue(&a, &recs, &h, &[(0, 1)]).is_empty(), "though the switch is back on at the issue");
+    assert!(pass(&a, &recs, &h, &[(0, 1)], 1 << 40, true, &|| true).is_empty());
+    assert!(buf.iter().all(|&b| b == 0xEE));
+    note(256, &recs, (0, 2), wanted(&tables), true, &h);
+    assert_eq!(issue(&a, &recs, &h, &[(0, 2)]).len(), 1, "the base arm copies");
+}
+
+#[test]
 fn the_budget_counts_a_frame() {
     let b = Budget(AtomicU64::new(0));
     assert!(b.take(7, 2) && b.take(7, 2) && !b.take(7, 2));
