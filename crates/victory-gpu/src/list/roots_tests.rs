@@ -246,6 +246,17 @@ fn published_words_equal_the_uncached_lookups_through_import_changes() {
     drop(mem);
 }
 
+/// The same draws with `VICTORY_ROOT_WORD_REUSE`: each slice still holds the words of the uncached lookups.
+#[test]
+fn published_words_equal_the_uncached_lookups_with_word_reuse() {
+    use crate::resource::root_memo::{TEST, TEST_REUSED};
+    TEST.with(|t| t.set(Some(true)));
+    published_words_equal_the_uncached_lookups_through_import_changes();
+    TEST.with(|t| t.set(None));
+    let reused = TEST_REUSED.with(std::cell::Cell::get);
+    assert!(reused > 200, "words were reused: {reused}");
+}
+
 #[test]
 fn parameters_of_reads_the_lists_own_roots_not_the_last_thread_to_set_one() {
     let _serial = crate::test_serial::lock();

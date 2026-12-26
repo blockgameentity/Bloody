@@ -15,6 +15,10 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[path = "root_memo.rs"]
+pub(crate) mod root_memo;
+use root_memo::{Found, Memo, Tag};
+
 const TILE_TAG: u64 = 1 << 63;
 const NO_TILES_TAG: u64 = 1 << 62;
 
@@ -507,14 +511,23 @@ fn root_device_address_inner(address: u64) -> (bool, u64) {
 /// Batched root-argument resolver for `device_words_addrs`: loads all global flags, generations,
 /// and `observing` ONCE per flush, holds a single `ROOT_LAST` borrow across consecutive fast-path
 /// hits (dropping it only on a miss), and flushes hit counters once at the end of the batch.
+/// `VICTORY_ROOT_WORD_REUSE=1`: a slot whose address did not change keeps its word ([`root_memo`]).
 pub(crate) fn resolve_roots_into(
     addrs: &[(u32, u64)],
     content_of: impl Fn(u64) -> u64,
     out: &mut smallvec::SmallVec<[(u32, u64); 16]>,
 ) {
-    if addrs.is_empty() {
-        return;
+    if !addrs.is_empty() {
+        root_memo::with(|memo| resolve_roots_with(addrs, content_of, out, memo));
     }
+}
+
+fn resolve_roots_with(
+    addrs: &[(u32, u64)],
+    content_of: impl Fn(u64) -> u64,
+    out: &mut smallvec::SmallVec<[(u32, u64); 16]>,
+    memo: Option<&Memo>,
+) {
     let cache_on = enabled();
     let tiles_on = crate::phys::vram_tiles::enabled();
     let tiles_ro = tiles_on && !crate::phys::vram_tiles::written::allowed();
@@ -522,6 +535,12 @@ pub(crate) fn resolve_roots_into(
     let mut tiles_even = tiles_gen & 1 == 0;
     let (mut mirrors_gen, mut imports_gen) = if cache_on { tables_generation() } else { (0, 0) };
     let observing = crate::phys::vram_tiles::coherent::observing();
+    // An observed run wants every resolution reported; without the range cache nothing is kept at all.
+    let memo = memo.filter(|_| cache_on && !observing);
+    let tag = |mirrors, imports, tiles| Tag { mirrors, imports, tiles, tiles_on, tiles_ro };
+    if let Some(m) = memo {
+        m.settle(tag(mirrors_gen, imports_gen, tiles_gen));
+    }
 
     let mut idx = 0usize;
     let mut fast_hits = 0u32;
@@ -539,6 +558,24 @@ pub(crate) fn resolve_roots_into(
                     let at = content_of(address);
                     if crate::phys::clip::excluded_va(at) {
                         return Some((slot, at, true));
+                    }
+                    if let Some(m) = memo
+                        && let Some((is_tile, device)) = m.find(slot, at)
+                    {
+                        if is_tile {
+                            tile_fast_hits += 1;
+                        } else if tiles_on && !tiles_ro {
+                            // As for a range hit: the page is still wanted this frame.
+                            crate::phys::vram_tiles::maybe_request_promote(at, 1);
+                        }
+                        fast_hits += 1;
+                        total_hits += 1;
+                        m.count(Found::Reused);
+                        #[cfg(test)]
+                        root_memo::TEST_REUSED.with(|c| c.set(c.get() + 1));
+                        out.push((slot, device));
+                        idx += 1;
+                        continue;
                     }
                     if let Some((hit_idx, is_tile, device)) = lookup_root_last_in(
                         ranges,
@@ -561,6 +598,10 @@ pub(crate) fn resolve_roots_into(
                         total_hits += 1;
                         super::note_published(slot, at, Some(0));
                         out.push((slot, device));
+                        if let Some(m) = memo {
+                            m.count(Found::Ranged);
+                            m.keep(slot, at, is_tile, device);
+                        }
                         if observing {
                             crate::phys::vram_tiles::coherent::observe_stamp(at, 1, device);
                         }
@@ -584,9 +625,18 @@ pub(crate) fn resolve_roots_into(
                 total_hits += 1;
             }
             if cache_on {
+                let before = (mirrors_gen, imports_gen, tiles_gen);
                 tiles_gen = if tiles_on { crate::phys::vram_tiles::generation() } else { 0 };
                 tiles_even = tiles_gen & 1 == 0;
                 (mirrors_gen, imports_gen) = tables_generation();
+                if let Some(m) = memo {
+                    m.count(Found::Resolved);
+                    m.settle(tag(mirrors_gen, imports_gen, tiles_gen));
+                    // Only an answer no table changed under: which side of a change it took is not known.
+                    if !excluded && before == (mirrors_gen, imports_gen, tiles_gen) {
+                        m.keep(slot, at, crate::phys::vram_tiles::is_window_bda(device), device);
+                    }
+                }
             }
             super::note_published(slot, at, imported.then_some(0));
             out.push((slot, device));

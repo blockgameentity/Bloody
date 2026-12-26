@@ -352,6 +352,8 @@ pub(crate) fn stamp_device_address(address: u64, byte_size: u64) -> u64 {
 }
 #[cfg(test)]
 pub(crate) use import_cache::ROOT_FAST;
+#[cfg(test)]
+pub(crate) use import_cache::root_memo;
 mod overlay;
 #[path = "resource/title_stamp.rs"]
 pub(crate) mod title_stamp;
