@@ -1,8 +1,17 @@
 //! VICTORY_TRACE_TABLE_BYTES=N samples buffer descriptors of exactly N bytes
 //! on compute root flushes for VICTORY_PLACEMENT_KERNELS. This observes the
 //! source table at record time, before any subsequent writes or GPU execution.
+//!
+//! With the shared counters on (`phys/vram_shadow/counters.rs`) it is also what lets a small range move into VRAM: every slot
+//! stamped with the range's address, by a dispatch or a draw, is noted under its list's parameter slice and repaired when the list
+//! is issued. A sample that cannot be kept (the trace or a slice is full, a stamp is cut) is told to `counters::lost`, which
+//! puts off the moves it could concern; while a move is under way nothing is dropped (`counters::held`).
+//! Counters `vram_shadow.trace.{pending,full,slice_full,cut,raw_root}`; `raw_root` = root pointers into a watched range, which are
+//! in the slice and not in a table: they are counted, not repaired.
 use super::{Root, which, with_list};
+use crate::phys::vram_shadow::counters;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 struct Filter {
     bytes: u64,
@@ -28,7 +37,7 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Option<Filter> {
         return None;
     };
     let watched = !trace && size == "watched";
-    let bytes = if watched { 1024 } else { u64::from(size.parse::<u32>().ok()?) };
+    let bytes = if watched { crate::phys::vram_shadow::steady::SMALL_MAX } else { u64::from(size.parse::<u32>().ok()?) };
     let kernels: Vec<_> = names
         .split(',')
         .map(str::trim)
@@ -60,18 +69,26 @@ pub(crate) fn enabled() -> bool {
     config().is_some()
 }
 
-pub(super) fn after_flush(id: usize, published: bool) {
+/// Whether the trace notes every watched range: not with other sizes asked for, nor where tables are stamped after the flush.
+pub(crate) fn covers() -> bool {
+    config().is_some_and(|f| f.watched && f.repair) && !crate::list::stamp_defer::enabled()
+}
+
+pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
     let Some(filter) = config() else { return };
     let (hash, compiled) = if filter.watched {
-        if !crate::phys::vram_shadow::counters::armed() {
+        if !counters::armed() {
             return;
         }
         (String::new(), true)
     } else {
+        if !compute {
+            return;
+        }
         let Some(found) = crate::indirect_audit::matching_compute(id, &filter.kernels, filter.trace) else { return };
         found
     };
-    let w = which(true);
+    let w = which(compute);
     let Some((roots, mask, offset)) = with_list(id, |lists| {
         lists
             .get(&id)
@@ -79,18 +96,27 @@ pub(super) fn after_flush(id: usize, published: bool) {
     }) else {
         return;
     };
+    let slice = offset.map(super::carry::slice_at);
     for (root, value) in roots.iter().enumerate() {
         let Root::Address(base) = *value else {
             continue;
         };
-        if mask & (1u64 << root) == 0 || base < 0x10000 {
+        if base < 0x10000 {
+            continue;
+        }
+        if mask & (1u64 << root) == 0 {
+            if filter.watched && counters::watches(base, 4) {
+                RAW_ROOT.fetch_add(1, Relaxed);
+            }
             continue;
         }
         let Some(max) = crate::list::table_cache::max_slots_at(base) else {
             continue;
         };
         let count = crate::list::count_at(base);
-        for slot in 0..max.min(count.unwrap_or(128)).min(256) {
+        // A table of unknown length is stamped as far as it can be read.
+        let known = if filter.watched { max } else { 128 };
+        for slot in 0..max.min(count.unwrap_or(known)).min(256) {
             let at = base + slot * 32;
             // SAFETY: max_slots_at limits the scan to complete readable slots.
             let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
@@ -103,14 +129,20 @@ pub(super) fn after_flush(id: usize, published: bool) {
             let (Some(host), Some(len)) = crate::frame_dump::host_and_full(view) else {
                 continue;
             };
-            let wanted = if filter.watched { len == size && crate::phys::vram_shadow::counters::watches(host, len) } else { len == filter.bytes };
+            let wanted = if filter.watched { counters::watches(host, len) } else { len == filter.bytes };
             if !wanted || host < 0x10000 {
                 continue;
             }
+            if filter.watched && (len != size || slice.is_none()) {
+                // `repair` takes whole stamps only, and one without a slice is never looked up.
+                CUT.fetch_add(1, Relaxed);
+                counters::lost(Some((host, len)));
+                continue;
+            }
             let stamped = u64::from(words[4]) | (u64::from(words[5]) << 32);
-            if let Some(offset) = offset {
+            if let Some(slice) = slice {
                 remember(
-                    super::carry::slice_at(offset),
+                    slice,
                     Sample {
                         at,
                         host,
@@ -149,15 +181,73 @@ type Samples = rustc_hash::FxHashMap<Slice, Vec<Sample>>;
 static PENDING: std::sync::LazyLock<parking_lot::Mutex<Samples>> =
     std::sync::LazyLock::new(Default::default);
 
-fn remember(key: Slice, sample: Sample) {
-    let mut pending = PENDING.lock();
-    // Discarded lists need never reach issue. Keep diagnostics bounded.
-    if pending.len() >= 8192 {
+/// Slices kept. Discarded lists never reach issue, so there is a limit; up to 19,616 slices wait for issue at once
+/// (`xqueue.async_max_unissued_slices`, w314..w322).
+const SLICES_MOST: usize = 32_768;
+/// Samples kept of one slice.
+const SAMPLES_MOST: usize = 256;
+
+static FULL: AtomicU64 = AtomicU64::new(0);
+static SLICE_FULL: AtomicU64 = AtomicU64::new(0);
+static CUT: AtomicU64 = AtomicU64::new(0);
+static RAW_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// What [`add`] had to drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dropped {
+    Nothing,
+    /// Every sample so far.
+    All,
+    /// The one given.
+    This,
+}
+
+/// `held`: a move is under way or just happened, so nothing may be dropped (it lasts seconds: the limits may be passed).
+fn add(pending: &mut Samples, key: Slice, sample: Sample, held: bool) -> Dropped {
+    let mut dropped = Dropped::Nothing;
+    if !held && pending.len() >= SLICES_MOST && !pending.contains_key(&key) {
         pending.clear();
+        dropped = Dropped::All;
     }
     let slots = pending.entry(key).or_default();
-    if slots.len() < 64 && !slots.iter().any(|s| s.at == sample.at) {
+    if let Some(s) = slots.iter_mut().find(|s| s.at == sample.at) {
+        // Stamped again since: the GPU reads what the slot holds last.
+        *s = sample;
+    } else if held || slots.len() < SAMPLES_MOST {
         slots.push(sample);
+    } else {
+        dropped = Dropped::This;
+    }
+    dropped
+}
+
+fn remember(key: Slice, sample: Sample) {
+    // `counters::begin` decides under this lock: a drop is either known to it or comes after it and does not happen.
+    let mut pending = PENDING.lock();
+    match add(&mut pending, key, sample, counters::held()) {
+        Dropped::Nothing => {}
+        Dropped::All => {
+            FULL.fetch_add(1, Relaxed);
+            counters::lost(None);
+        }
+        Dropped::This => {
+            SLICE_FULL.fetch_add(1, Relaxed);
+            counters::lost(Some((sample.host, sample.len)));
+        }
+    }
+}
+
+/// `f` with no sample added or dropped meanwhile.
+pub(crate) fn locked<R>(f: impl FnOnce() -> R) -> R {
+    let _pending = PENDING.lock();
+    f()
+}
+
+pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
+    let pending = PENDING.lock().len() as u64;
+    let c = |v: &AtomicU64| v.load(Relaxed);
+    for (n, v) in [("pending", pending), ("full", c(&FULL)), ("slice_full", c(&SLICE_FULL)), ("cut", c(&CUT)), ("raw_root", c(&RAW_ROOT))] {
+        out.push((format!("vram_shadow.trace.{n}"), v));
     }
 }
 
@@ -223,6 +313,10 @@ fn decode(bytes: &[u8; 24], record: [u32; 3]) -> Option<u64> {
     }
     Some(u64::from_ne_bytes(bytes[16..].try_into().ok()?))
 }
+
+#[cfg(test)]
+#[path = "stamp_trace_tests.rs"]
+mod trace_tests;
 
 #[cfg(test)]
 mod tests {

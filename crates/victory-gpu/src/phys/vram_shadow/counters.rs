@@ -11,16 +11,20 @@
 //! **What this adds to the small shadows of `vram_shadow.rs`** (their coherence rules are unchanged): the programs
 //! below propose every range of 4 bytes to 1 KiB they write; ten programs also their 16..256 KiB ranges (as trapped
 //! "medium" shadows). A list recorded before a counter moved holds the old address: `stamp_trace` puts the new one in
-//! when the list is issued, for every compute table that names a watched range. It looks at tables only while a counter may
+//! when the list is issued, for every table of a dispatch or a draw that names a watched range. It looks at tables only while a counter may
 //! move ([`armed`]): from its first sighting (at least `_DELAY_MS` before the move) until [`AFTER_MS`] after it, so a
 //! settled scene pays one load of a word a dispatch.
 //!
-//! **Not covered**, as for tiles and large shadows: a graphics table, a bindless heap record or indirect arguments
-//! recorded before the move and issued after it read the old copy once.
+//! **What the trace loses** ([`lost`]) makes the lists recorded so far as good as not looked at: the ranges concerned wait
+//! [`LOOK_MS`] again. From [`begin`] until [`AFTER_MS`] after a move the trace drops nothing.
 //!
-//! Counters `vram_shadow.shared.{sighted,watched,evicted,early,armed}` (`early` = a move put off because its lists had not been looked at).
+//! **Not covered**, as for tiles and large shadows: a root pointer (`vram_shadow.trace.raw_root`), a bindless heap record or
+//! indirect arguments recorded before the move and issued after it name the old copy once.
+//!
+//! Counters `vram_shadow.shared.{sighted,watched,evicted,early,lost,put_off,armed}` (`early` = a move put off, once a tick, because its lists had
+//! not been looked at; `put_off` = those of them that only a loss put off; `lost` = losses told).
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{LazyLock, OnceLock};
 
 use arc_swap::ArcSwap;
@@ -77,6 +81,13 @@ static SINCE: AtomicU64 = AtomicU64::new(0);
 static SIGHTED: AtomicU64 = AtomicU64::new(0);
 static EVICTED: AtomicU64 = AtomicU64::new(0);
 static EARLY: AtomicU64 = AtomicU64::new(0);
+static LOST: AtomicU64 = AtomicU64::new(0);
+static PUT_OFF: AtomicU64 = AtomicU64::new(0);
+/// When the trace last lost samples of any range (ms).
+static LOST_ALL: AtomicU64 = AtomicU64::new(0);
+/// A move is under way ([`Moving`]; the shadow worker makes one at a time), and until when (ms) the last one's lists may still be issued.
+static MOVING: AtomicBool = AtomicBool::new(false);
+static HELD_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Every range proposed as a small shadow, sorted by start. A range may move again, so one goes only for want of room ([`insert`]).
 static WATCH: LazyLock<ArcSwap<Vec<Watched>>> = LazyLock::new(Default::default);
 static WRITE: Mutex<()> = Mutex::new(());
@@ -88,6 +99,8 @@ struct Watched {
     /// When it was first watched, and proposed last (ms).
     since: u64,
     last: u64,
+    /// When the trace last lost a sample of it (ms; 0 = never).
+    lost: u64,
 }
 
 /// `WRITE` is held.
@@ -102,7 +115,12 @@ fn arm(now: u64, ms: u64) {
 #[inline]
 pub(crate) fn armed() -> bool {
     let until = UNTIL.load(Relaxed);
-    until != 0 && super::bans::now_ms() < until
+    until != 0 && super::bans::now_ms() < until || MOVING.load(Relaxed)
+}
+
+/// Whether a list on its way may still need a repair for a move that was let go ahead: the trace drops nothing now.
+pub(crate) fn held() -> bool {
+    MOVING.load(Relaxed) || super::bans::now_ms() < HELD_UNTIL.load(Relaxed)
 }
 
 /// `all` with `[start, end)` proposed at `now`. A full table gives up its oldest quarter, but no range that is `served` by a shadow or
@@ -126,41 +144,102 @@ fn insert(all: &[Watched], start: u64, end: u64, now: u64, keep_ms: u64, served:
         }
     }
     let at = v.partition_point(|w| (w.start, w.end) < (start, end));
-    v.insert(at, Watched { start, end, since: now, last: now });
+    v.insert(at, Watched { start, end, since: now, last: now, lost: 0 });
     Some(v)
 }
 
 fn contains(all: &[Watched], start: u64, end: u64) -> bool {
-    // Ranges of at most 1 KiB: only those that start within the last KiB can hold `start`.
-    let lo = all.partition_point(|r| r.start + 1024 < start);
+    // No range is longer than this: only those that start within it before `start` can hold `start`.
+    let lo = all.partition_point(|r| r.start + super::steady::SMALL_MAX < start);
     all[lo..].iter().take_while(|r| r.start <= start).any(|r| end <= r.end)
 }
 
-/// Whether every list recorded in the last [`LOOK_MS`] was looked at for `[start, end)`.
-fn looked(all: &[Watched], start: u64, end: u64, armed_since: u64, now: u64) -> bool {
-    all.iter().find(|w| (w.start, w.end) == (start, end)).is_some_and(|w| w.since.max(armed_since).saturating_add(LOOK_MS) <= now)
+/// Whether every list recorded in the last [`LOOK_MS`] was looked at for `[start, end)`, and whether it would be without the losses
+/// (the range's own, and `lost_all`).
+fn looked(all: &[Watched], start: u64, end: u64, armed_since: u64, lost_all: u64, now: u64) -> (bool, bool) {
+    let Some(w) = all.iter().find(|w| (w.start, w.end) == (start, end)) else { return (false, false) };
+    let since = w.since.max(armed_since);
+    let ok = |from: u64| from.saturating_add(LOOK_MS) <= now;
+    (ok(since.max(w.lost).max(lost_all)), ok(since))
+}
+
+/// `all` with a loss at `now` for every range that holds `[start, end)`; `None`: nothing to change.
+fn with_loss(all: &[Watched], start: u64, end: u64, now: u64) -> Option<Vec<Watched>> {
+    let hit = |w: &Watched| w.start <= start && end <= w.end && w.lost < now;
+    all.iter().any(hit).then(|| all.iter().map(|w| if hit(w) { Watched { lost: now, ..*w } } else { *w }).collect())
+}
+
+/// A table slot stamped with an address of this view (`None`: of any range) is not in the trace: the lists recorded so far cannot
+/// be repaired for it.
+pub(crate) fn lost(view: Option<(u64, u64)>) {
+    LOST.fetch_add(1, Relaxed);
+    let _one = WRITE.lock();
+    let now = super::bans::now_ms();
+    match view {
+        None => LOST_ALL.store(now, Relaxed),
+        Some((start, len)) => {
+            if let Some(v) = with_loss(&WATCH.load(), start, start.saturating_add(len), now) {
+                WATCH.store(std::sync::Arc::new(v));
+            }
+        }
+    }
+}
+
+/// The move [`begin`] let go ahead: until it is dropped, and [`AFTER_MS`] longer, tables are looked at and the trace drops nothing.
+pub(super) struct Moving(());
+
+impl Drop for Moving {
+    fn drop(&mut self) {
+        moving();
+        HELD_UNTIL.fetch_max(super::bans::now_ms().saturating_add(AFTER_MS), Relaxed);
+        MOVING.store(false, Relaxed);
+    }
+}
+
+/// Starts the move of a small range, unless a list on its way may name it unseen (`None`: ask again next tick). Asked right before the
+/// move: other moves may have taken a second since [`may_move`].
+pub(super) fn begin(start: u64, len: u64) -> Option<Moving> {
+    crate::list::roots::stamp_trace::locked(|| {
+        may_move(start, len).then(|| {
+            MOVING.store(true, Relaxed);
+            Moving(())
+        })
+    })
 }
 
 /// Whether the small range may move now: a list recorded before the move and issued after it can be repaired only if its tables were
 /// looked at. w303: after a ban the counter of `151fe94a` moved back 0 ms into somebody else's watch, the lists on their way
 /// added to the old copy, and it went home again, for the run: 2.5 ms a frame there and 1.2 in its two neighbours.
-pub(super) fn may_move(start: u64, len: u64) -> bool {
-    let ok = armed() && looked(&WATCH.load(), start, start + len, SINCE.load(Relaxed), super::bans::now_ms());
-    EARLY.fetch_add(u64::from(!ok), Relaxed);
-    ok
+pub(crate) fn may_move(start: u64, len: u64) -> bool {
+    let ready = armed() && crate::list::roots::stamp_trace::covers();
+    let (ok, but_for_losses) = looked(&WATCH.load(), start, start + len, SINCE.load(Relaxed), LOST_ALL.load(Relaxed), super::bans::now_ms());
+    EARLY.fetch_add(u64::from(!(ready && ok)), Relaxed);
+    PUT_OFF.fetch_add(u64::from(ready && !ok && but_for_losses), Relaxed);
+    ready && ok
 }
 
 /// `[start, start + len)` was proposed as a small shadow; it may be made once `delay_ms` have passed.
-pub(super) fn sighted(start: u64, len: u64, delay_ms: u64) {
+pub(crate) fn sighted(start: u64, len: u64, delay_ms: u64) {
     if !enabled() {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| crate::counters::register_provider(counts));
     SIGHTED.fetch_add(1, Relaxed);
+    watch(start, len, delay_ms);
+}
+
+/// The range still waits for its move: it stays in the table (a full one gives up what was not proposed lately), and looked at.
+pub(super) fn still_waiting(start: u64, len: u64) {
+    if enabled() {
+        watch(start, len, 0);
+    }
+}
+
+fn watch(start: u64, len: u64, delay_ms: u64) {
     let _one = WRITE.lock();
     let now = super::bans::now_ms();
-    if let Some(v) = insert(&WATCH.load(), start, start + len, now, delay_ms + AFTER_MS, super::serves) {
+    if let Some(v) = insert(&WATCH.load(), start, start + len, now, super::delay_ms() + AFTER_MS, super::serves) {
         WATCH.store(std::sync::Arc::new(v));
     }
     // The watch is published first: a table recorded while armed is compared with it.
@@ -182,7 +261,8 @@ pub(crate) fn watches(start: u64, len: u64) -> bool {
 }
 
 fn counts(out: &mut Vec<(String, u64)>) {
-    for (n, v) in [("sighted", SIGHTED.load(Relaxed)), ("watched", WATCH.load().len() as u64), ("evicted", EVICTED.load(Relaxed)), ("early", EARLY.load(Relaxed)), ("armed", u64::from(armed()))] {
+    crate::list::roots::stamp_trace::counts(out);
+    for (n, v) in [("lost", LOST.load(Relaxed)), ("put_off", PUT_OFF.load(Relaxed)), ("sighted", SIGHTED.load(Relaxed)), ("watched", WATCH.load().len() as u64), ("evicted", EVICTED.load(Relaxed)), ("early", EARLY.load(Relaxed)), ("armed", u64::from(armed()))] {
         out.push((format!("vram_shadow.shared.{n}"), v));
     }
 }
@@ -243,9 +323,24 @@ mod tests {
     #[test]
     fn a_range_moves_only_after_its_lists_were_looked_at() {
         let all = insert(&[], 0x5000, 0x5058, 100, 0, |_, _| false).unwrap();
-        assert!(!looked(&all, 0x5000, 0x5058, 50, 100 + LOOK_MS - 1));
-        assert!(looked(&all, 0x5000, 0x5058, 50, 100 + LOOK_MS));
-        assert!(!looked(&all, 0x5000, 0x5058, 60_000, 60_000), "watched long ago, but nobody looked until now (w303)");
-        assert!(!looked(&all, 0x6000, 0x6004, 0, 60_000));
+        let looked = |s, e, armed, now| super::looked(&all, s, e, armed, 0, now).0;
+        assert!(!looked(0x5000, 0x5058, 50, 100 + LOOK_MS - 1));
+        assert!(looked(0x5000, 0x5058, 50, 100 + LOOK_MS));
+        assert!(!looked(0x5000, 0x5058, 60_000, 60_000), "watched long ago, but nobody looked until now (w303)");
+        assert!(!looked(0x6000, 0x6004, 0, 60_000));
+    }
+
+    #[test]
+    fn a_loss_puts_off_the_ranges_that_hold_the_view_and_no_other() {
+        let mut all = insert(&[], 0x5000, 0x5058, 100, 0, |_, _| false).unwrap();
+        all = insert(&all, 0x6000, 0x6004, 100, 0, |_, _| false).unwrap();
+        let v = with_loss(&all, 0x5004, 0x5008, 5_000).unwrap();
+        let at = |s, e, now| looked(&v, s, e, 50, 0, now);
+        assert_eq!(at(0x5000, 0x5058, 5_000 + LOOK_MS - 1), (false, true));
+        assert_eq!(at(0x5000, 0x5058, 5_000 + LOOK_MS), (true, true));
+        assert_eq!(at(0x6000, 0x6004, 5_000), (true, true));
+        assert_eq!(looked(&v, 0x6000, 0x6004, 50, 5_000, 5_001), (false, true), "everything was lost");
+        assert_eq!(with_loss(&v, 0x5004, 0x5008, 5_000), None, "once a millisecond");
+        assert_eq!(with_loss(&v, 0x7000, 0x7004, 9_000), None);
     }
 }

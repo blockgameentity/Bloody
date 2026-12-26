@@ -1,0 +1,113 @@
+//! A small range may move into VRAM only while every table slot stamped with its old address is in the trace.
+use super::*;
+use crate::phys::vram_shadow::counters;
+
+/// Longer than `counters::LOOK_MS`.
+const LOOKED: std::time::Duration = std::time::Duration::from_millis(1_050);
+const RANGE: (u64, u64) = (0x6000_0000, 256);
+
+fn sample(at: u64, (host, len): (u64, u64)) -> Sample {
+    Sample { at, host, len, stamped: 0x1234_0000, record: [0; 3] }
+}
+
+/// `ranges` watched for long enough: they may move.
+fn watched(ranges: &[(u64, u64)]) {
+    for &(start, len) in ranges {
+        counters::sighted(start, len, 3_600_000);
+    }
+    std::thread::sleep(LOOKED);
+    for &(start, len) in ranges {
+        assert!(counters::may_move(start, len));
+    }
+}
+
+#[test]
+fn a_full_trace_stops_every_move_until_new_lists_were_looked_at() {
+    let _serial = crate::test_serial::lock();
+    watched(&[RANGE]);
+    // More slices than the ring has: past any limit of the trace.
+    for i in 0..=65_536u32 {
+        remember((i, 1), sample(0x1000, RANGE));
+    }
+    let whole = PENDING.lock().len() == 65_537;
+    assert!(whole || !counters::may_move(RANGE.0, RANGE.1), "samples were dropped and the range may still move");
+    std::thread::sleep(LOOKED);
+    assert!(counters::may_move(RANGE.0, RANGE.1), "delayed, not refused for good");
+}
+
+#[test]
+fn a_full_slice_stops_the_moves_of_the_ranges_it_dropped() {
+    let _serial = crate::test_serial::lock();
+    let other = (0x6100_0000, 64);
+    watched(&[RANGE, other]);
+    let n = 1_000;
+    for i in 0..n {
+        remember((7, 1), sample(0x1000 + i * 32, RANGE));
+    }
+    let whole = PENDING.lock()[&(7, 1)].len() as u64 == n;
+    assert!(whole || !counters::may_move(RANGE.0, RANGE.1), "samples were dropped and the range may still move");
+    assert!(counters::may_move(other.0, other.1), "nothing of this one was dropped");
+}
+
+#[test]
+fn nothing_is_dropped_while_a_move_is_held() {
+    let mut p = Samples::default();
+    for i in 0..SLICES_MOST as u32 {
+        assert_eq!(add(&mut p, (i, 1), sample(1, RANGE), false), Dropped::Nothing);
+    }
+    assert_eq!(add(&mut p, (0, 2), sample(1, RANGE), true), Dropped::Nothing);
+    assert_eq!(p.len(), SLICES_MOST + 1);
+    for i in 0..=SAMPLES_MOST as u64 {
+        assert_eq!(add(&mut p, (0, 2), sample(1 + i, RANGE), true), Dropped::Nothing);
+    }
+    assert_eq!(p[&(0, 2)].len(), SAMPLES_MOST + 1);
+    assert_eq!(add(&mut p, (0, 2), sample(0, RANGE), false), Dropped::This);
+    // Stamped again: the last stamp counts.
+    assert_eq!(add(&mut p, (0, 2), Sample { stamped: 9, ..sample(1, RANGE) }, false), Dropped::Nothing);
+    assert_eq!(p[&(0, 2)][0].stamped, 9);
+    assert_eq!(add(&mut p, (0, 3), sample(1, RANGE), false), Dropped::All);
+    assert_eq!(p.len(), 1);
+}
+
+#[repr(C, align(64))]
+struct Table([[u32; 8]; 8]);
+
+/// `list` with a one-view table over [`RANGE`], stamped with `size` bytes at the old address, flushed for a draw or a
+/// dispatch. Returns the slot's address.
+fn flush_table(list: usize, compute: bool, size: u32) -> u64 {
+    crate::resource::NO_IMPORT_TEST.with(|n| n.set(true));
+    let list = list as crate::object::This;
+    super::super::clear_list(list);
+    let table: &'static mut Table = Box::leak(Box::new(Table([[0; 8]; 8])));
+    let at = table.0.as_mut_ptr() as u64;
+    crate::descriptor::test_record(at, crate::descriptor::View::Constant(RANGE.0, RANGE.1 as u32));
+    super::super::set_for(list, compute, 1, at, true);
+    // `set_for` stamps the table, or for a dispatch the first flush does (`owed`).
+    super::super::flush_if_dirty(list, compute);
+    // What a stamp over an import leaves (a test has no device).
+    // SAFETY: the leaked table is this test's alone.
+    unsafe { (at as *mut u32).add(3).cast::<[u32; 3]>().write([size, 0x1234_0000, 0]) };
+    super::super::flush_if_dirty(list, compute);
+    at
+}
+
+fn traced(at: u64) -> bool {
+    PENDING.lock().values().flatten().any(|s| s.at == at && s.stamped == 0x1234_0000)
+}
+
+#[test]
+fn a_draws_table_is_in_the_trace_as_a_dispatchs_is() {
+    let _serial = crate::test_serial::lock();
+    counters::sighted(RANGE.0, RANGE.1, 3_600_000);
+    assert!(traced(flush_table(0x5a10, true, RANGE.1 as u32)), "compute");
+    assert!(traced(flush_table(0x5a20, false, RANGE.1 as u32)), "graphics");
+}
+
+#[test]
+fn a_cut_stamp_cannot_be_repaired_and_stops_the_move() {
+    let _serial = crate::test_serial::lock();
+    watched(&[RANGE]);
+    let at = flush_table(0x5a30, true, 128);
+    assert!(!traced(at));
+    assert!(!counters::may_move(RANGE.0, RANGE.1));
+}

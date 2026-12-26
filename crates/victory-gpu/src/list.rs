@@ -2249,6 +2249,8 @@ pub(crate) struct Enhanced {
     memory: EnhancedMemory,
     /// Depth resources whose UAV writes end here, with the planes the barrier names.
     syncs: Vec<(This, u8)>,
+    /// Those whose UAV writes begin here.
+    begun: Vec<This>,
 }
 
 #[derive(Default)]
@@ -2291,7 +2293,7 @@ fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
     }
     if !groups.is_null() && crate::target::has_any_depth_uav_twin() {
         // SAFETY: title passed `count` barrier groups for this call.
-        unsafe { collect_depth_twin_uav_ends(groups, count, &mut read.syncs) };
+        unsafe { collect_depth_twin_uav_ends(groups, count, &mut read.syncs, &mut read.begun) };
     }
     read
 }
@@ -2305,11 +2307,16 @@ fn enhanced_apply(this: This, read: Enhanced) {
     if !read.syncs.is_empty() {
         sync_depth_uav_twins(this, &read.syncs, "barrier_groups");
     }
+    if !read.begun.is_empty()
+        && let Some(mut rec) = vulkan(this)
+    {
+        read.begun.iter().for_each(|&r| rec.stream_mut().open_window(r as usize));
+    }
 }
 
 /// Scans enhanced `D3D12_BARRIER_GROUP` texture barriers (`kind == 1`, 64 B)
 /// for depth resources with a Vulkan UAV twin transitioning out of
-/// `UNORDERED_ACCESS`, appending their `This` handles to `out`.
+/// `UNORDERED_ACCESS`, appending their `This` handles to `out`, and those going into it to `begun`.
 ///
 /// # Safety
 /// `groups` must point to `count` valid title `Group` headers whose texture
@@ -2318,6 +2325,7 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
     groups: *const u8,
     count: u32,
     out: &mut Vec<(This, u8)>,
+    begun: &mut Vec<This>,
 ) {
     const TEXTURE_KIND: u32 = 1;
     const TEXTURE_SIZE: usize = 64;
@@ -2362,6 +2370,9 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
             let range = unsafe { base.add(32).cast::<[u32; 6]>().read_unaligned() };
             crate::target::note_twin_barrier(resource, "enhanced", header, range, ended_uav);
             if !ended_uav {
+                if is_uav_layout(layout_after) && !is_uav_layout(layout_before) {
+                    begun.push(resource);
+                }
                 continue;
             }
             let planes = crate::target::barrier_planes(range);
@@ -2377,6 +2388,9 @@ pub(super) unsafe fn collect_depth_twin_uav_ends(
 /// UAV writes just ended at a barrier.
 pub(super) fn sync_depth_uav_twins(this: This, resources: &[(This, u8)], via: &'static str) {
     for &(resource, planes) in resources {
+        // Writers that touch depth alone leave the stencil twin as it was synced last (`twin_window.rs`).
+        let depth_only = vulkan(this).is_some_and(|mut r| crate::target::twin_window::stencil_untouched(r.stream_mut().close_window(resource as usize)));
+        let planes = if depth_only { crate::target::without_stencil(planes) } else { planes };
         for copy in crate::target::depth_uav_twin_copy(resource, planes) {
         {
             static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2408,7 +2422,7 @@ extern "win64" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         return;
     }
     let read = enhanced_read(count, groups);
-    if matches!(read.memory, EnhancedMemory::None) && read.syncs.is_empty() {
+    if matches!(read.memory, EnhancedMemory::None) && read.syncs.is_empty() && read.begun.is_empty() {
         return;
     }
     if defer::enabled() && !defer::replaying() {

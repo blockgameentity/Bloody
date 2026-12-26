@@ -87,6 +87,7 @@ pub(crate) mod audit;
 pub(crate) mod scratch;
 mod screen;
 mod standing;
+pub(crate) mod steady;
 mod table;
 mod verdict;
 mod watch;
@@ -224,7 +225,7 @@ pub(super) fn small_max() -> u64 {
 /// Most small shadows alive at once.
 pub(super) fn small_cap() -> usize {
     static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_SMALL_CAP", 64) as usize)
+    *V.get_or_init(|| if steady::enabled() { steady::SMALL_CAP } else { knob("VICTORY_VRAM_SHADOW_SMALL_CAP", 64) as usize })
 }
 
 /// Ticks (250 ms each) between refreshes of a small shadow's host copy.
@@ -261,7 +262,7 @@ fn kernel_allowed(filter: &[String], hash: &str) -> bool {
     filter.is_empty() || (i > 0 && hash.starts_with(filter[i - 1].as_str()))
 }
 
-/// Whether a range of `len` bytes is proposed as a small shadow.
+/// Whether a range of `len` bytes is proposed as a small shadow (by the lists of programs; any program's: `steady.rs`).
 fn is_small_len(len: u64) -> bool {
     small_enabled() && len >= small_min() && len <= small_max() && len < min_bytes()
 }
@@ -401,6 +402,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     watch::counts(out);
     gpu_wait::counts(out);
     standing::counts(out);
+    steady::counts(out);
     recent::counts(out);
     out.push(("vram_shadow.trap_redundant_releases".into(), hold::C_REDUNDANT.load(Relaxed)));
 }
@@ -461,6 +463,8 @@ pub(super) struct RangeCfg {
     pub(super) small_max: u64,
     pub(super) medium_enabled: bool,
     pub(super) small_kernels_empty: bool,
+    /// Ranges under `min_bytes` of any program are looked at (`steady.rs`).
+    pub(super) steady: bool,
 }
 
 impl RangeCfg {
@@ -472,12 +476,12 @@ impl RangeCfg {
 
     #[inline]
     fn is_candidate_len(&self, len: u64) -> bool {
-        len <= self.max_bytes && (self.is_small_or_medium(len) || (len >= self.min_bytes && !self.small_only))
+        len <= self.max_bytes && (self.steady && len >= 4 || self.is_small_or_medium(len) || (len >= self.min_bytes && !self.small_only))
     }
 
     #[inline]
     fn kernel_filter_matters(&self, ranges: &[(u64, u64)]) -> bool {
-        !self.small_kernels_empty && ranges.iter().any(|&(_, len)| self.is_small_or_medium(len))
+        !self.small_kernels_empty && ranges.iter().any(|&(_, len)| self.is_small_or_medium(len) || self.steady && len >= 4 && len < self.min_bytes)
     }
 }
 
@@ -496,6 +500,7 @@ pub(super) fn range_cfg() -> &'static RangeCfg {
             small_max: small_max(),
             medium_enabled: small_enabled && !small_kernels_empty && raybin::var("VICTORY_VRAM_SHADOW_MEDIUM").is_none_or(|v| v != "0"),
             small_kernels_empty,
+            steady: steady::enabled(),
         }
     })
 }
@@ -526,11 +531,43 @@ pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
     note_ranges_with(list, ranges, cfg);
 }
 
+/// What the kernel lists say of the program bound on `list`: small ranges, medium ranges, read back by the CPU.
+fn kernel_kind(list: usize) -> [bool; 3] {
+    let (small, medium) = (small_kernels(), medium_kernels());
+    let of = |h: &str| [kernel_allowed(small, h), kernel_allowed(medium, h), steady::reads_back(h)];
+    let found = if crate::placement_kernels::audit_label_cache_on() {
+        crate::indirect_audit::with_compute_shader(list, |h, _| of(h))
+    } else {
+        crate::indirect_audit::current_compute_shader(list).map(|(h, _, _)| of(&h))
+    };
+    found.unwrap_or([small.is_empty(), medium.is_empty(), false])
+}
+
+/// `ranges` were written in `frame`: into the steady book, once a thread and frame (what a read-back program writes, always).
+fn note_steady(ranges: &mut smallvec::SmallVec<[(u64, u64); 8]>, frame: u64, read_back: bool) {
+    const MARK: u64 = 1 << 63;
+    if !read_back {
+        SEEN.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() > 1 << 14 {
+                s.clear();
+                SEEN_CLEARS.with(|c| c.set(c.get() + 1));
+            }
+            ranges.retain(|r| s.insert((r.0, r.1 | MARK), frame) != Some(frame));
+        });
+    }
+    if !ranges.is_empty() {
+        life::start_worker();
+        steady::note(ranges, frame, read_back);
+    }
+}
+
 fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
     if ranges.is_empty() || !ranges.iter().any(|&(s, l)| s >= 0x10000 && cfg.is_candidate_len(l)) {
         return;
     }
-    let mut kernel_ok = [None; 2];
+    // Whether the program is on the list of small and of medium ranges, and whether the CPU reads what it writes.
+    let mut kernel: Option<[bool; 3]> = None;
     let frame = if cfg.hits_by_frame { crate::frame::current() } else { u64::MAX };
     // A list this thread already noted in this frame, every range of it known: nothing to do (`VICTORY_NOTE_REPEAT`; the
     // kernel filter reads the list's shader, which the list of ranges does not say).
@@ -544,26 +581,23 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
     }
     let mut pure = true;
     let mut fresh_buf: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
+    let mut steady_buf: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
     let mut any_cand = false;
     for &(start, len) in ranges {
         if start < 0x10000 || len > cfg.max_bytes {
             continue;
         }
-        if cfg.is_small_or_medium(len) {
+        let listed = cfg.is_small_or_medium(len);
+        if listed || cfg.steady && len >= 4 && len < cfg.min_bytes {
             let medium = len > cfg.small_max;
-            if !medium && counters::enabled() && serves(start, len) {
+            if (!medium && counters::enabled() || cfg.steady) && serves(start, len) {
                 continue;
             }
-            let ok = *kernel_ok[usize::from(medium)].get_or_insert_with(|| {
-                let filter = if medium { medium_kernels() } else { small_kernels() };
-                filter.is_empty()
-                    || if crate::placement_kernels::audit_label_cache_on() {
-                        crate::indirect_audit::with_compute_shader(list, |h, _| kernel_allowed(filter, h)).unwrap_or(false)
-                    } else {
-                        crate::indirect_audit::current_compute_shader(list).is_some_and(|(h, _, _)| kernel_allowed(filter, &h))
-                    }
-            });
-            if !ok {
+            let of = *kernel.get_or_insert_with(|| kernel_kind(list));
+            if !(listed && of[usize::from(medium)]) {
+                if cfg.steady {
+                    steady_buf.push((start, len));
+                }
                 continue;
             }
         } else if len < cfg.min_bytes || cfg.small_only {
@@ -616,6 +650,9 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
                 }
             }
         });
+    }
+    if !steady_buf.is_empty() && frame != u64::MAX {
+        note_steady(&mut steady_buf, frame, kernel.is_some_and(|k| k[2]));
     }
     if pure
         && let Some((key, _)) = repeat

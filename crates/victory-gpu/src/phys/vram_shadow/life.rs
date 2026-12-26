@@ -137,9 +137,11 @@ fn bail(sh: &Arc<Shadow>, gate: &mut State, why: Why) -> Result<(), Why> {
     Err(why)
 }
 
-pub(super) fn create(start: u64, len: u64) -> Result<(), Why> {
+pub(super) fn create(start: u64, len: u64, steady: bool) -> Result<(), Why> {
     register_counters();
-    let plan = if super::is_small_len(len) {
+    let plan = if steady {
+        super::steady::plan(start, len).ok_or(super::plan::Refuse::NoWholePage)
+    } else if super::is_small_len(len) {
         Plan::small(start, len, super::small_min(), super::small_max())
     } else if super::is_medium_len(len) {
         // Between the small maximum and the large minimum (`VICTORY_VRAM_SHADOW_MEDIUM`): trapped pages, edge checks, as a large one.
@@ -364,6 +366,26 @@ pub(super) fn lock_gate(sh: &Shadow) -> Option<parking_lot::MutexGuard<'_, State
 
 // ---- the tick: edges and dead backings ----
 
+/// The steady ranges (`steady.rs`) that are due.
+fn make_steady() {
+    for (start, len) in super::steady::ripe(crate::frame::current()) {
+        // A small one only while every list on its way can be repaired; asked again next tick (`steady::ripe` keeps it).
+        let small = super::steady::plan(start, len).is_some_and(|p| p.is_small());
+        let held = if small { super::counters::begin(start, len) } else { None };
+        if small && held.is_none() {
+            super::counters::still_waiting(start, len);
+            continue;
+        }
+        let result = create(start, len, true);
+        drop(held);
+        super::steady::tried(start, len, result.is_ok());
+        super::verdict::attempt(start, len, &result);
+        if result.is_ok() {
+            super::counters::moving();
+        }
+    }
+}
+
 fn tick() {
     static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n_tick = TICKS.fetch_add(1, Relaxed);
@@ -392,15 +414,17 @@ fn tick() {
     }
     super::refresh::all(&due);
     for (start, len) in ripe() {
+        let mut held = None;
         if super::is_small_len(len) && super::counters::enabled() {
             // Lists recorded while nobody looked (or a range the full table does not hold) could not be repaired: the next
             // sighting starts the watch again.
-            if !super::counters::may_move(start, len) {
+            held = super::counters::begin(start, len);
+            if held.is_none() {
                 continue;
             }
-            super::counters::moving();
         }
-        let result = create(start, len);
+        let result = create(start, len, false);
+        drop(held);
         super::verdict::attempt(start, len, &result);
         match result {
             Ok(()) => super::counters::moving(),
@@ -412,6 +436,7 @@ fn tick() {
             }
         }
     }
+    make_steady();
 }
 
 pub(super) fn start_worker() {

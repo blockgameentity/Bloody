@@ -314,6 +314,11 @@ pub(crate) const BOTH_PLANES: u8 = 3;
 const DEPTH_PLANE: u8 = 1;
 const STENCIL_PLANE: u8 = 2;
 
+/// `planes` but the stencil.
+pub(crate) fn without_stencil(planes: u8) -> u8 {
+    planes & !STENCIL_PLANE
+}
+
 /// The planes a `D3D12_BARRIER_SUBRESOURCE_RANGE` names (first mip or index, mips, first slice, slices, first plane,
 /// planes). Writes to a plane it leaves out are not ended by the barrier, so its twin has nothing to sync:
 /// `CS_MaterialTilesInitial` writes only depth, and copying the stencil twin again cost 0.25 ms a frame (w301).
