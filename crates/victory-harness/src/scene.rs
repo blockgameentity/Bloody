@@ -169,7 +169,7 @@ impl Track {
             .map(|w| HostSample {
                 from: w[0].unix,
                 to: w[1].unix,
-                others_pct: crate::perf_host::window(&w[0], &w[1], 0.0, p_cores, &[]).map(|h| (h.p_busy_pct - h.child_p_pct).max(0.0)),
+                others_pct: crate::perf_host::window(w, 0.0, p_cores, &[]).map(|h| (h.p_busy_pct - h.child_p_pct).max(0.0)),
                 reclaims: (w[0].mem.known && w[1].mem.known).then(|| w[1].mem.reclaim_stalls.saturating_sub(w[0].mem.reclaim_stalls)),
             })
             .collect();
@@ -209,6 +209,11 @@ impl Track {
         }
         let seen: f64 = touching.iter().filter(|s| s.others_pct.is_some() && s.reclaims.is_some()).map(|s| shared(s)).sum();
         if seen >= KNOWN * (to - from) { Health::Clean } else { Health::Unchecked }
+    }
+
+    /// Whether the machine was watched during the run at all (not so before 2026-12-26).
+    fn watched(&self) -> bool {
+        self.host.iter().any(|s| s.others_pct.is_some() && s.reclaims.is_some())
     }
 
     /// Start of every whole window, seconds on the scene's clock.

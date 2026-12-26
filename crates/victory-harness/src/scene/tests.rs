@@ -151,6 +151,29 @@ fn a_disturbed_window_is_void_and_the_others_still_compare() {
 }
 
 #[test]
+fn unchecked_windows_are_left_out_of_a_run_that_was_watched() {
+    // The samples end before the scene does.
+    let watched = || {
+        let mut t = PLAIN.track();
+        quiet(&mut t);
+        t.host.truncate(9);
+        t
+    };
+    let (old, now) = (PLAIN.track(), watched());
+    let total = old.starts().len();
+    for (base, other) in [(&now, &watched()), (&now, &old), (&old, &now)] {
+        let lines = align::lines(base, other);
+        let used = lines[2].matches(" -> ").count();
+        assert_eq!(used, 9, "{lines:?}");
+        assert!(lines[1].contains(&format!("0 void, {} without host samples, ", total - 9)), "{lines:?}");
+        assert!(lines[2].contains("+40 s") && !lines[2].contains("+45 s"), "{lines:?}");
+    }
+    // Neither run was watched: all of it is used, and the line says so.
+    let lines = align::lines(&old, &PLAIN.track());
+    assert!(lines[1].contains("left out: 0 void, 0 without a match") && lines[1].contains(&format!("{total} used unchecked")), "{lines:?}");
+}
+
+#[test]
 fn a_host_sample_splits_the_child_from_the_rest_and_counts_reclaim() {
     let snap = |unix: f64, busy: u64, total: u64, ticks: u64, stalls: u64| Snap {
         unix,

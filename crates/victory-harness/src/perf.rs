@@ -303,11 +303,12 @@ fn threads(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
 fn host(p: &mut Perf, i: &Inputs, frames: &Counts, steady: f64) {
     let mem: Vec<_> = i.snaps.iter().filter(|s| s.unix >= steady).map(|s| (s.unix, s.mem)).collect();
     p.memory = crate::perf_memory::window(&mem);
-    let Some(last) = i.snaps.last() else { return };
-    let Some(first) = i.snaps.iter().find(|s| s.unix >= steady && !s.sys.cpus.is_empty()).filter(|s| s.unix < last.unix) else { return };
+    let Some(from) = i.snaps.iter().position(|s| s.unix >= steady && !s.sys.cpus.is_empty()) else { return };
+    let snaps = &i.snaps[from..];
+    let [first, .., last] = snaps else { return };
     let Some(f) = frames.between(first.unix, last.unix) else { return };
     let topo = victory_core::topology::host();
-    p.host = crate::perf_host::window(first, last, f, &topo.p_cores, &topo.e_cores);
+    p.host = crate::perf_host::window(snaps, f, &topo.p_cores, &topo.e_cores);
 }
 
 /// The frame budget: stage timers between the first snapshot of the steady window and the last.

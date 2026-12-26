@@ -60,7 +60,8 @@ impl SysStat {
 pub struct Host {
     pub p_busy_pct: f64,
     pub e_busy_pct: Option<f64>,
-    /// Of the P-core busy time, the part the child's own threads used, percent of the P-core capacity.
+    /// Of the P-core busy time, the part the child's own threads used, percent of the P-core capacity: per 5 s sample
+    /// the threads it found on a P core (reports before 2026-12-26 counted those on the E cores too).
     pub child_p_pct: f64,
     pub load1: (Option<f64>, Option<f64>),
     /// Run-queue wait of the child's five busiest `guest-*` threads, ms per frame, summed.
@@ -69,8 +70,20 @@ pub struct Host {
     pub on_e_samples: (usize, usize),
 }
 
-/// The host's view of the window between two snapshots.
-pub fn window(first: &Snap, last: &Snap, frames: f64, p_cpus: &[usize], e_cpus: &[usize]) -> Option<Host> {
+/// CPU ticks the child spent on the P cores. A thread's ticks between two snapshots go where the later one saw it;
+/// where that is not known they count as P-core time, as all of them once did.
+fn child_p_ticks(snaps: &[Snap], p_cpus: &[usize]) -> u64 {
+    let on_p = |cpu: Option<u32>| cpu.is_none_or(|c| p_cpus.contains(&(c as usize)));
+    snaps
+        .windows(2)
+        .flat_map(|w| w[1].threads.iter().filter(|t| on_p(t.cpu)).map(move |t| (&w[0], t)))
+        .filter_map(|(was, t)| Some(t.ticks.saturating_sub(was.threads.iter().find(|o| o.tid == t.tid)?.ticks)))
+        .sum()
+}
+
+/// The host's view of the window from the first of `snaps` to the last.
+pub fn window(snaps: &[Snap], frames: f64, p_cpus: &[usize], e_cpus: &[usize]) -> Option<Host> {
+    let (first, last) = (snaps.first()?, snaps.last()?);
     let dt = last.unix - first.unix;
     if dt <= 0.0 || first.sys.cpus.is_empty() || last.sys.cpus.len() != first.sys.cpus.len() {
         return None;
@@ -86,11 +99,7 @@ pub fn window(first: &Snap, last: &Snap, frames: f64, p_cpus: &[usize], e_cpus: 
     };
     let p_busy_pct = share(p_cpus)?;
     let e_busy_pct = share(e_cpus);
-    let child_ticks: u64 = last
-        .threads
-        .iter()
-        .filter_map(|t| Some(t.ticks.saturating_sub(first.threads.iter().find(|o| o.tid == t.tid)?.ticks)))
-        .sum();
+    let child_ticks = child_p_ticks(snaps, p_cpus);
     let capacity_s = p_cpus.len() as f64 * dt;
     let child_p_pct = if capacity_s > 0.0 { 100.0 * child_ticks as f64 * TICK_S / capacity_s } else { 0.0 };
     let mut jobs: Vec<(f64, u64)> = last
@@ -184,14 +193,32 @@ mod tests {
     fn a_window_splits_the_child_from_the_rest() {
         // CPU 0 is a P core, CPU 1 an E core; 10 s window of 100 ticks/s: P busy 60 of 100 ticks.
         let a = snap(0.0, (0, 0), (0, 0), 0, 0, 0);
-        let b = snap(10.0, (60, 100), (10, 100), 400, 5_000_000_000, 1);
-        let h = window(&a, &b, 100.0, &[0], &[1]).unwrap();
+        let b = snap(10.0, (60, 100), (10, 100), 400, 5_000_000_000, 0);
+        let h = window(&[a, b.clone()], 100.0, &[0], &[1]).unwrap();
         assert!((h.p_busy_pct - 60.0).abs() < 1e-9);
         assert!((h.child_p_pct - 40.0).abs() < 1e-9);
         assert_eq!(h.e_busy_pct, Some(10.0));
         assert_eq!(h.job_wait_ms_frame, Some(50.0));
-        assert_eq!(h.on_e_samples, (1, 1));
+        assert_eq!(h.on_e_samples, (0, 1));
         assert!(h.line().contains("P cores 60% busy (the child 40%, others 20%)"), "{}", h.line());
-        assert!(window(&Snap::default(), &b, 1.0, &[0], &[1]).is_none());
+        assert!(window(&[Snap::default(), b], 1.0, &[0], &[1]).is_none());
+        assert!(window(&[], 1.0, &[0], &[1]).is_none());
+    }
+
+    #[test]
+    fn work_of_the_child_on_e_cores_hides_no_other_program() {
+        // 5 s samples; the thread runs 2 s on the P core, then 4 s on the E core, then 1 s on the P core again.
+        let run = |cpus: [u32; 3]| {
+            let at = |k: u64, ticks, cpu| snap(k as f64 * 5.0, (k * 300, k * 500), (k * 400, k * 500), ticks, 0, cpu);
+            window(&[at(0, 0, 0), at(1, 200, cpus[0]), at(2, 600, cpus[1]), at(3, 700, cpus[2])], 1.0, &[0], &[1]).unwrap()
+        };
+        let h = run([0, 1, 0]);
+        assert!((h.child_p_pct - 20.0).abs() < 1e-9, "{h:?}");
+        assert!(h.line().contains("P cores 60% busy (the child 20%, others 40%)"), "{}", h.line());
+        assert_eq!(run([1, 1, 1]).child_p_pct, 0.0);
+        // Snapshots that do not say where a thread ran keep the old sum.
+        let mut old = [snap(0.0, (0, 0), (0, 0), 0, 0, 0), snap(10.0, (600, 1000), (0, 1000), 400, 0, 1)];
+        old[1].threads[0].cpu = None;
+        assert!((window(&old, 1.0, &[0], &[1]).unwrap().child_p_pct - 40.0).abs() < 1e-9);
     }
 }

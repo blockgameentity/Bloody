@@ -61,6 +61,8 @@ struct Row {
 struct Matched {
     rows: Vec<Row>,
     void: usize,
+    /// Windows without host samples in a run that has some elsewhere: they may be disturbed ones.
+    unwatched: usize,
     unmatched: usize,
     /// Smallest and largest offset used, s.
     offsets: Option<(f64, f64)>,
@@ -86,6 +88,10 @@ fn matched(base: &Track, now: &Track, clock: &Clock) -> Matched {
         };
         if health.iter().any(|h| matches!(h, Health::Void(_))) {
             out.void += 1;
+            continue;
+        }
+        if [base, now].iter().zip(&health).any(|(t, h)| *h == Health::Unchecked && t.watched()) {
+            out.unwatched += 1;
             continue;
         }
         let (lo, hi) = out.offsets.unwrap_or((o0, o0));
@@ -122,7 +128,8 @@ pub(super) fn lines(base: &Track, now: &Track) -> Vec<String> {
         (n, None) => format!("by {n} shared first binds"),
     };
     let unchecked = m.rows.iter().filter(|r| r.unchecked).count();
-    let counts = format!("{} windows of {WINDOW_S:.0} s matched {by}; left out: {} void, {} without a match", m.rows.len(), m.void, m.unmatched);
+    let unwatched = if m.unwatched > 0 { format!("{} without host samples, ", m.unwatched) } else { String::new() };
+    let counts = format!("{} windows of {WINDOW_S:.0} s matched {by}; left out: {} void, {}{} without a match", m.rows.len(), m.void, unwatched, m.unmatched);
     let counts = if unchecked > 0 { format!("{counts}; {unchecked} used unchecked (no host samples)") } else { counts };
     let terms: Vec<String> = [term("frame", &m.rows, |c| Some(c.frame_ms)), term("GPU", &m.rows, |c| c.gpu_ms), term("critical path CPU", &m.rows, Cost::cpu_ms)]
         .into_iter()
