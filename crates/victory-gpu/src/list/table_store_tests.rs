@@ -449,3 +449,44 @@ fn bench_table_store_lookup() {
     }
     clear();
 }
+
+/// `VICTORY_TABLE_STORE_SMALL`: 35,000 tables the big array holds without a loss lose about 2 % of themselves in the
+/// small one in this layout (random addresses: 0.4 %, one row: none); both keep what they hold whole.
+#[test]
+fn the_small_array_keeps_the_tables_the_big_one_held() {
+    const TABLES: u64 = 35_000;
+    let at = |n: u64| 0xf4_7000_0000 + n * 0x2_0000 % 0x260_0000 + n / 0x130 * 0x160;
+    let left = [DEFAULT_LOG2, SMALL_LOG2].map(|log2| {
+        let arr = zeroed_slots(1 << log2);
+        for n in 0..TABLES {
+            let (e, fill) = entry_of(at(n), n, 3);
+            put_slot_aged(&arr, at(n), &e, fill, false, false);
+        }
+        (0..TABLES)
+            .filter(|&n| get_slot(&arr, at(n), false).inspect(|(e, fill, _)| assert_whole(at(n), e, *fill)).is_some())
+            .count() as u64
+    });
+    assert!(TABLES - left[0] <= 5 && TABLES - left[1] < TABLES * 3 / 100, "{left:?}");
+}
+
+/// `table_store.used` counts the slots that hold a table.
+#[test]
+fn used_counts_the_slots_that_hold_a_table() {
+    let arr = zeroed_slots(1 << 8);
+    let used = || FILLED.get() - EMPTIED.get();
+    let before = used();
+    for n in 0..2000u64 {
+        let table = 0x1_0000 + n % 700 * 0x20;
+        let (e, fill) = entry_of(table, n, 1);
+        match n % 5 {
+            0 => forget_slots(&arr, table, false),
+            1 => {
+                if let Some((_, _, Home::Slot(i, s1))) = get_slot(&arr, table, false) {
+                    remove_slot(&arr, i, s1, false);
+                }
+            }
+            _ => put_slot_aged(&arr, table, &e, fill, false, false),
+        }
+        assert_eq!(used() - before, arr.iter().filter(|s| s.table.load(Relaxed) != 0).count() as u64, "{n}");
+    }
+}

@@ -19,43 +19,23 @@ mod maps;
 use maps::{MAP_MOST, SHARDS, shard};
 #[path = "table_store_tags.rs"]
 mod tags;
+use tags::{ahead, tagged};
+#[path = "table_store_ghost.rs"]
+mod ghosts;
+#[cfg(test)]
+use ghosts::Ghost;
+use ghosts::{GHOST_HIT, GHOST_SET, ghost};
 #[path = "table_store_recent.rs"]
 pub(super) mod recent;
-
-/// `VICTORY_TABLE_STORE_AHEAD=1` (runtime, off by default; turns the tag probe on too): a look-up that misses asks
-/// for the way the put after its stamp will take, and that put finds the oldest way in way 0's line ([`Slot::ages`]).
-/// Without it an evicting put reads the first lines of all four ways, cold unless the look-up just read them.
-///
-/// Neither changes a stamped byte: the prefetch is a hint, and which entry a put replaces only decides whether a
-/// later look-up is a hit (checked as before) or a miss (stamped again).
-#[inline]
-fn ahead() -> bool {
-    #[cfg(test)]
-    if let Some(on) = tags_tests::TEST_AHEAD.with(std::cell::Cell::get) {
-        return on;
-    }
-    static STATE: AtomicU8 = AtomicU8::new(0);
-    match STATE.load(Relaxed) {
-        0 => init_ahead(&STATE),
-        s => s == 2,
-    }
-}
-
-#[cold]
-fn init_ahead(state: &AtomicU8) -> bool {
-    let on = std::env::var("VICTORY_TABLE_STORE_AHEAD").is_ok_and(|v| v.trim() == "1");
-    state.store(1 + u8::from(on), Relaxed);
-    on
-}
-
-#[inline]
-fn tagged() -> bool {
-    ahead() || tags::enabled()
-}
 
 /// 4-way set associativity over `2^19` total slots (131,072 sets).
 const WAYS: usize = 4;
 const DEFAULT_LOG2: u32 = 19;
+/// `VICTORY_TABLE_STORE_SMALL=1` (runtime, off, no warm; part of `VICTORY_HOST_SLIM=1`): 24 MiB instead of 96 while
+/// [`recent`] holds the filled tables. With them gone from here no run evicted one entry (w347, w348, w352). How
+/// many it held is not known (evenly spread, 0 evictions mean under ~35,000; regular layouts allow more): judge it by
+/// `table_store.used` and `.evicted`. A lost entry is stamped again, never answered wrongly.
+const SMALL_LOG2: u32 = 17;
 
 #[inline]
 fn log2_slots() -> u32 {
@@ -72,13 +52,19 @@ fn init_log2_slots(slot: &AtomicU32) -> u32 {
     let v = std::env::var("VICTORY_TABLE_STORE_LOG2")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .map_or(DEFAULT_LOG2, |n: u32| n.clamp(8, 22));
+        .map_or_else(
+            || if victory_core::slim::wanted("VICTORY_TABLE_STORE_SMALL") && recent_on() { SMALL_LOG2 } else { DEFAULT_LOG2 },
+            |n: u32| n.clamp(8, 22),
+        );
     slot.store(v, Relaxed);
     v
 }
 
 /// Slots replaced by another table, and map shards started over.
 static EVICTED: crate::sharded::Sharded = crate::sharded::Sharded::new();
+/// Slots that went from empty to a table, and back.
+static FILLED: crate::sharded::Sharded = crate::sharded::Sharded::new();
+static EMPTIED: crate::sharded::Sharded = crate::sharded::Sharded::new();
 static MAP_CLEARED: crate::sharded::Sharded = crate::sharded::Sharded::new();
 /// Lookups answered by a map shard (a clone of the entry, a heap copy when it spilled).
 static MAP_HITS: crate::sharded::Sharded = crate::sharded::Sharded::new();
@@ -87,6 +73,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("table_store.slots".to_owned(), 1u64 << log2_slots()));
     out.push(("table_store.tags".to_owned(), u64::from(tagged())));
     out.push(("table_store.ahead".to_owned(), u64::from(ahead())));
+    out.push(("table_store.used".to_owned(), FILLED.get().saturating_sub(EMPTIED.get())));
     out.push(("table_store.evicted".to_owned(), EVICTED.get()));
     out.push(("table_store.map_cleared".to_owned(), MAP_CLEARED.get()));
     out.push(("table_store.map_hit".to_owned(), MAP_HITS.get()));
@@ -98,62 +85,6 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
-/// `VICTORY_TABLE_STORE_GHOST=1` (diagnostic, off): remembers, in a 4 MiB Bloom bit set, every table whose slot
-/// another table took, and counts the misses that ask for one of them again (`ghost_hit`, over `ghost_set` evictions).
-/// A `ghost_hit` near zero says the evicted entries were dead (the address space moved on: more slots would buy
-/// nothing); near `ghost_set` says capacity or the replacement choice costs a restamp each. One false yes per
-/// ~100 misses is the filter's own noise.
-const GHOST_BITS_LOG2: u32 = 25;
-static GHOST_SET: crate::sharded::Sharded = crate::sharded::Sharded::new();
-static GHOST_HIT: crate::sharded::Sharded = crate::sharded::Sharded::new();
-
-struct Ghost(Box<[AtomicU64]>);
-
-impl Ghost {
-    fn new() -> Ghost {
-        Ghost((0..1usize << (GHOST_BITS_LOG2 - 6)).map(|_| AtomicU64::new(0)).collect())
-    }
-
-    fn pos(table: u64) -> (usize, u64) {
-        let bit = ((table >> 5).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) >> (64 - GHOST_BITS_LOG2)) as usize;
-        (bit >> 6, 1u64 << (bit & 63))
-    }
-
-    fn insert(&self, table: u64) {
-        let (w, m) = Ghost::pos(table);
-        self.0[w].fetch_or(m, Relaxed);
-    }
-
-    /// Whether `table` was inserted and not taken since; takes it.
-    fn take(&self, table: u64) -> bool {
-        let (w, m) = Ghost::pos(table);
-        self.0[w].load(Relaxed) & m != 0 && self.0[w].fetch_and(!m, Relaxed) & m != 0
-    }
-}
-
-static GHOST_STATE: AtomicU8 = AtomicU8::new(0);
-static GHOST_DATA: std::sync::OnceLock<Ghost> = std::sync::OnceLock::new();
-
-#[inline]
-fn ghost() -> Option<&'static Ghost> {
-    match GHOST_STATE.load(Acquire) {
-        1 => None,
-        2 => GHOST_DATA.get(),
-        _ => init_ghost(),
-    }
-}
-
-#[cold]
-fn init_ghost() -> Option<&'static Ghost> {
-    if std::env::var("VICTORY_TABLE_STORE_GHOST").is_ok_and(|v| v.trim() == "1") {
-        let g = GHOST_DATA.get_or_init(Ghost::new);
-        GHOST_STATE.store(2, Release);
-        Some(g)
-    } else {
-        GHOST_STATE.store(1, Release);
-        None
-    }
-}
 /// Textures a slot holds.
 pub(super) const INLINE_TEX: usize = 8;
 
@@ -508,7 +439,9 @@ pub(super) fn remove(table: u64, home: Home) {
 fn remove_slot(arr: &[Slot], i: usize, s1: u32, tagged: bool) {
     let s = &arr[i];
     if s.try_lock_at(s1) {
-        s.table.store(0, Relaxed);
+        if s.table.swap(0, Relaxed) != 0 {
+            EMPTIED.add(1);
+        }
         if tagged {
             tag_at(arr, i).store(tags::EMPTY, Relaxed);
         }
@@ -544,6 +477,7 @@ fn forget_slots(arr: &[Slot], table: u64, tagged: bool) {
         {
             if s.table.load(Relaxed) == table {
                 s.table.store(0, Relaxed);
+                EMPTIED.add(1);
                 if tagged {
                     tag_at(arr, i).store(tags::EMPTY, Relaxed);
                 }
@@ -607,7 +541,9 @@ fn put_slot_aged(arr: &[Slot], table: u64, e: &Entry, fill_gen: u64, tagged: boo
     let s = &arr[i];
     if let Some(k) = s.lock() {
         let was = s.table.load(Relaxed);
-        if was != 0 && was != table {
+        if was == 0 {
+            FILLED.add(1);
+        } else if was != table {
             EVICTED.add(1);
             if let Some(g) = ghost() {
                 g.insert(was);
