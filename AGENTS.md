@@ -181,7 +181,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     (`-sf<hex>`, `-il`). A new driver or GPU means a cold warm.
   - **Warming:**
     - **The driver's own disk cache is off for a run with the binary store (2026-12-26, `VICTORY_DRIVER_DISK_CACHE=1` = old).** With it on, every stored
-      pipeline carried a 2 MiB dictionary, on disk and in host memory (~5 GiB a load). `docs/status/driver-dictionary-2026-12-26.md`.
+      pipeline carried a 2 MiB dictionary, on disk and in host memory (~5 GiB a load). The driver also trains one inside a process after 300-400 compiles: the store
+      refuses such entries and the offline warm goes on in a fresh process (`round N done`). `docs/status/driver-dictionary-2026-12-26.md`.
     - **`scripts/warmd` must run with the load's own `VICTORY_CACHE_DIR`, `VICTORY_PIPELINE_STORE` and
       `VICTORY_RAYTRACING`** (2026-12-16: a warm into the config's `~/gta6/cache` left the load on
       `~/.cache/victory/cache` with 788 queued, 114k null binds and a black world). With them it takes 7 min

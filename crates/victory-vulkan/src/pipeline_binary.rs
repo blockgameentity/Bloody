@@ -459,7 +459,10 @@ pub(crate) fn create_in(
             made
         },
         |pipeline| export::entry(device, shared, pipeline, &key),
-        |entry| shared.store.publish(&shared.driver, entry).map_err(|e| format!("{e:#}")),
+        |entry| {
+            driver_cache::refuse(entry)?;
+            shared.store.publish(&shared.driver, entry).map_err(|e| format!("{e:#}"))
+        },
         |pipeline| export::release(device, shared, pipeline),
         make,
         p_next,

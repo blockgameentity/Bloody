@@ -44,7 +44,33 @@ pub fn build(entries: &[Entry], containers: HashMap<String, Vec<u8>>, threads: u
     for line in report.slow_lines() {
         println!("{line}");
     }
+    if report.left > 0 {
+        return again(report.left, report.made);
+    }
     Ok(())
+}
+
+/// The warm goes on in a fresh process with the same arguments: the driver of this one trained its dictionary, and nothing it
+/// compiles is stored any more. Ends the loop when a process stored nothing new.
+fn again(left: usize, made: usize) -> Result<()> {
+    const ROUND: &str = "VICTORY_WARM_ROUND";
+    let round = std::env::var(ROUND).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1);
+    anyhow::ensure!(made > 0 && round < 100, "the warm stopped getting on in round {round}: {left} pipelines left");
+    println!("warm-up      round {round} done, {left} pipelines left: going on in a fresh process");
+    let mut next = std::process::Command::new(std::env::current_exe()?);
+    next.args(std::env::args_os().skip(1)).env(ROUND, (round + 1).to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // The process id stays: `warmd` and the soak wait for it and signal it.
+        Err(next.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        let status = next.status()?;
+        anyhow::ensure!(status.success(), "warm round {}: {status}", round + 1);
+        Ok(())
+    }
 }
 
 /// Prints each entry with a shader that has no container among `kept`.

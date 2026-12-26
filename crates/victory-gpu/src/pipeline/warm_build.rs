@@ -35,6 +35,8 @@ pub struct Report {
     pub compile_seconds: u64,
     /// The slowest compiles: (milliseconds, `compute:HASH` or `stage:HASH+stage:HASH`), slowest first.
     pub slowest: Vec<(u64, String)>,
+    /// Left for another process: the driver trained its dictionary here (`pipeline_binary::driver_cache`).
+    pub left: usize,
     /// How many compile workers ran and why (`warm_memory`); empty when nothing was compiled.
     pub workers: String,
 }
@@ -243,7 +245,12 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
         });
     }
     let keys: Vec<Option<String>> = keys.into_iter().map(Mutex::into_inner).collect();
-    let (todo, unchanged) = if force { ((0..entries.len()).collect(), 0) } else { warm_index::plan(&keys, &done) };
+    use victory_vulkan::pipeline_binary::driver_cache;
+    let (mut todo, unchanged) = if force { ((0..entries.len()).collect(), 0) } else { warm_index::plan(&keys, &done) };
+    if driver_cache::off() {
+        // Big programs last: one that is still compiling when the dictionary appears is lost and made again.
+        todo.sort_by_cached_key(|&i| containers_for(&entries[i], containers).iter().filter(|(h, _)| entries[i].hashes().iter().any(|n| n == h)).map(|(_, c)| c.len()).sum::<usize>());
+    }
     let translate_seconds = began.elapsed().as_secs();
     tracing::info!(entries = entries.len(), unchanged, todo = todo.len(), translate_seconds, "warm: keys computed");
 
@@ -278,6 +285,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
     let compile_began = Instant::now();
     let next = AtomicUsize::new(0);
     let counts = [const { AtomicUsize::new(0) }; 3];
+    let stored = AtomicUsize::new(0);
     let completed: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let timed: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
     let finished = AtomicBool::new(false);
@@ -335,6 +343,9 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
             .map(|_| {
                 s.spawn(|| {
                     while let Some(&i) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        if driver_cache::seen() {
+                            break;
+                        }
                         let entry = &entries[i];
                         let _admitted = gate.enter();
                         let started = Instant::now();
@@ -359,7 +370,9 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
                         timed.lock().push((started.elapsed().as_millis() as u64, entry_label(entry)));
                         // 0 made, 1 refused, 2 missing
                         counts[outcome].fetch_add(1, Ordering::Relaxed);
-                        if let (0, Some(k)) = (outcome, keys[i].as_ref()) {
+                        // Built after the dictionary appeared: perhaps not stored, so the next process looks again.
+                        if let (0, false, Some(k)) = (outcome, driver_cache::seen(), keys[i].as_ref()) {
+                            stored.fetch_add(1, Ordering::Relaxed);
                             completed.lock().push(k.clone());
                         }
                     }
@@ -385,6 +398,7 @@ pub fn build(entries: &[Entry], containers: &HashMap<String, Vec<u8>>, threads: 
         refused,
         missing,
         unchanged,
+        left: if driver_cache::seen() { todo.len().saturating_sub(stored.load(Ordering::Relaxed) + refused + missing) } else { 0 },
         seconds: began.elapsed().as_secs(),
         translate_seconds,
         compile_seconds: compile_began.elapsed().as_secs(),
