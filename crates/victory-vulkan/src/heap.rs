@@ -153,8 +153,11 @@ impl Heap {
         let mapped = if class.is_mapped() {
             // SAFETY: `memory` was just allocated with these properties and
             // is not freed while this heap lives.
-            let p = unsafe { device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }
-                .map_err(|e| format!("vkMapMemory({size} bytes) failed: {e}"))?;
+            let p = unsafe { device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }.map_err(|e| {
+                // SAFETY: allocated above, unmapped and unused.
+                unsafe { device.free_counted(memory) };
+                format!("vkMapMemory({size} bytes) failed: {e}")
+            })?;
             NonNull::new(p.cast::<u8>())
         } else {
             None

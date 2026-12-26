@@ -5,7 +5,7 @@
 //! buffers a host copy when a draw reads them (`shadow`).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::alloc::Layout;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -329,6 +329,11 @@ mod covered_bench;
 mod span_fail;
 #[path = "resource/span_pool.rs"]
 mod span_pool;
+#[path = "resource/own_block.rs"]
+mod own_block;
+#[cfg(test)]
+#[path = "resource/own_block_tests.rs"]
+mod own_block_tests;
 #[path = "resource/stamp_fill.rs"]
 mod stamp_fill;
 #[path = "resource/stamp_fill_window.rs"]
@@ -2934,12 +2939,14 @@ pub(crate) struct Memory {
     /// Set when the memory came from the title's allocator, with these
     /// allocation attributes (it goes back there).
     attributes: Option<u64>,
-    /// The device-side half, for a title heap: a
-    /// [`victory_vulkan::mirror::Mirror`] over the same bytes, so a shader
-    /// reads what the CPU wrote. `None` for the smaller allocations
-    /// (descriptor heaps, staging), which no shader addresses.
+    /// The device mapping `ptr` points into, when the memory is one: a shader
+    /// reads what the CPU wrote, and dropping it frees the bytes. `None` for
+    /// memory of the title's allocator or of ours.
     mirror: Option<victory_vulkan::mirror::Mirror>,
 }
+
+/// Makes a device mapping of so many bytes, or says why not.
+type MakeMirror<'a> = &'a mut dyn FnMut(u64) -> Result<victory_vulkan::mirror::Mirror, String>;
 
 pub type AllocRoutine = extern "win64" fn(usize, u64) -> *mut c_void;
 pub type FreeRoutine = extern "win64" fn(*mut c_void, u64);
@@ -3061,10 +3068,10 @@ impl Memory {
     /// `VK_KHR_buffer_device_address`, or no memory type that is both
     /// host-visible and device-local), and then the caller allocates plain
     /// CPU memory as before.
-    fn try_mirrored(info: AllocationInfo) -> Option<Memory> {
+    fn try_mirrored(info: AllocationInfo, make: MakeMirror<'_>) -> Option<Memory> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static MIRRORED: AtomicU64 = AtomicU64::new(0);
-        match Memory::mirrored(info, false) {
+        match Memory::mirrored_with(info, make) {
             Ok(memory) => {
                 let n = MIRRORED.fetch_add(1, Ordering::Relaxed) + 1;
                 if n <= 8 || n.is_power_of_two() {
@@ -3089,15 +3096,19 @@ impl Memory {
         };
         use victory_vulkan::mirror::Mirror;
         let make = if cached { Mirror::cached } else { Mirror::new };
-        let mirror =
-            make(queue.device(), info.size).map_err(|why| {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
-                    tracing::warn!(size = info.size, why, "a title heap could not be mirrored");
-                }
-                E_OUTOFMEMORY
-            })?;
+        Memory::mirrored_with(info, &mut |bytes| make(queue.device(), bytes))
+    }
+
+    fn mirrored_with(info: AllocationInfo, make: MakeMirror<'_>) -> Result<Memory, HRESULT> {
+        let mirror = make(info.size).map_err(|why| {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            own_block::refused(info.size);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 3 {
+                tracing::warn!(size = info.size, why, "a title heap could not be mirrored");
+            }
+            E_OUTOFMEMORY
+        })?;
         let placement = mirror.placement();
         // The mirror's own mapping is the title's memory; the heap owns it and
         // this `Memory` must not free it, which is what `attributes` being
@@ -3137,74 +3148,47 @@ impl Memory {
     }
 
     fn new(info: AllocationInfo) -> Result<Memory, HRESULT> {
-        // A heap the title places geometry in is the mirror's memory and
-        // nothing else: the pointer it writes through *is* the buffer a shader
-        // reads, which is only true if both are one allocation. A second
-        // CPU allocation beside a device one would leave the title's bytes
-        // invisible to every draw -- which is exactly the bug this replaces.
-        if let Some(memory) = Memory::try_mirrored(info) {
-            return Ok(memory);
+        match crate::record::shared() {
+            Some(queue) => {
+                Memory::new_with(info, &mut |bytes| victory_vulkan::mirror::Mirror::new(queue.device(), bytes))
+            }
+            None => Memory::ours(info),
         }
+    }
+
+    /// A heap the title places geometry in is the mirror's memory and nothing else: the pointer it
+    /// writes through *is* the buffer a shader reads. When the device refuses, the memory is ours alone
+    /// and the device reaches it by importing those pages (`import_at`), like any host memory of the
+    /// title. Never a mirror *beside* it: the title's bytes would not be in it, and `Drop`, which leaves
+    /// a mirror's pointer to the mirror, would leak the block.
+    fn new_with(info: AllocationInfo, make: MakeMirror<'_>) -> Result<Memory, HRESULT> {
+        match Memory::try_mirrored(info, make) {
+            Some(memory) => Ok(memory),
+            None => Memory::ours(info),
+        }
+    }
+
+    /// Zeroed memory from our own allocator.
+    fn ours(info: AllocationInfo) -> Result<Memory, HRESULT> {
         let layout = usize::try_from(info.size)
             .ok()
             .zip(usize::try_from(info.alignment).ok())
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
-        // SAFETY: the size is non-zero.
-        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
+        let ptr = own_block::allocate(layout).ok_or(E_OUTOFMEMORY)?;
         // The big ones are named in the log: the memory line counts our own
         // allocations by size, and these are the title's memory given out
         // of ours (a heap it made through the device, a descriptor heap).
         if info.size >= 32 << 20 {
             tracing::info!(mb = info.size >> 20, at = ?ptr, "memory for the title from our allocator (a heap or a descriptor heap)");
         }
-        // Every allocation this makes is a heap a title places resources in
-        // or a block it addresses, so it is mirrored: a heap is exactly the
-        // memory a vertex view names. The floor keeps the small bookkeeping
-        // blocks (a descriptor heap of a few pages) from spending a
-        // `VkDeviceMemory` each for a reader that does not exist.
-        let mirror = if info.size >= 1 << 20 {
-            // A heap of the title's own memory, mirrored to the device so a
-            // shader reads the bytes the CPU wrote. The cheap allocations
-            // (descriptor heaps, staging) stay CPU-only: nothing addresses
-            // them, and a `VkDeviceMemory` each would defeat the point of
-            // the suballocator.
-            crate::record::shared().and_then(|queue| {
-                victory_vulkan::mirror::Mirror::new(queue.device(), info.size)
-                    .map_err(|why| {
-                        tracing::warn!(
-                            size = info.size,
-                            why,
-                            "a title heap is not mirrored to the device"
-                        );
-                        why
-                    })
-                    .ok()
-            })
-        } else {
-            None
-        };
-        let memory = Memory {
+        Ok(Memory {
             ptr,
             layout,
             attributes: None,
-            mirror,
-        };
-        if let Some(device) = memory.device()
-            && info.size > 0
-        {
-            // Every mirrored heap is registered by its *console* range -- the
-            // CPU pointer a title holds and does arithmetic on -- because that
-            // is the address a title's `D3D12_VERTEX_BUFFER_VIEW` names.
-            let base = ptr.as_ptr() as u64;
-            let end = base.saturating_add(info.size);
-            mirrors_write(base, end).insert(
-                base..end,
-                (device.buffer, device.device_address),
-            );
-        }
-        Ok(memory)
+            mirror: None,
+        })
     }
 }
 
@@ -3224,8 +3208,8 @@ impl Drop for Memory {
         }
         match (self.attributes, ALLOCATOR.get()) {
             (Some(attributes), Some(&(_, free))) => free(self.ptr.as_ptr().cast(), attributes),
-            // SAFETY: allocated in `new` with this layout.
-            _ => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
+            // SAFETY: allocated in `ours` with this layout.
+            _ => unsafe { own_block::free(self.ptr, self.layout) },
         }
     }
 }

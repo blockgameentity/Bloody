@@ -214,3 +214,24 @@ fn differently_aligned_suballocations_do_not_alias() {
         "a size-only advance aliases, so the test is meaningful"
     );
 }
+
+#[path = "fake_driver.rs"]
+mod fake_driver;
+
+#[test]
+fn a_heap_that_cannot_be_mapped_gives_its_memory_back() {
+    let device = fake_driver::device();
+    let make = || {
+        // SAFETY: the fake driver takes any memory type.
+        unsafe { super::heap::Heap::new(&device, 0, Class::Upload, 1 << 20, true) }
+    };
+    fake_driver::refuse_map(true);
+    assert!(make().is_err());
+    assert_eq!(fake_driver::live(), 0, "a full BAR1 must not leak the memory too");
+    fake_driver::refuse_map(false);
+    let mut heap = make().expect("a heap");
+    assert_eq!(fake_driver::live(), 1);
+    // SAFETY: nothing uses the heap.
+    unsafe { heap.destroy(&device) };
+    assert_eq!(fake_driver::live(), 0);
+}

@@ -137,21 +137,26 @@ impl Mirror {
                 crate::accel::input_usage(device),
             )
         }?;
+        Self::over(device.device(), heap)
+    }
+
+    /// A mirror that owns `heap`, which must be mapped and addressable.
+    pub fn over(device: &ash::Device, mut heap: Heap) -> Result<Mirror, String> {
         let placement = heap
             .pointer()
             .zip(heap.buffer())
-            .map(|(pointer, buffer)| Placement {
+            .zip(heap.address().filter(|&a| a != 0))
+            .map(|((pointer, buffer), device_address)| Placement {
                 pointer: pointer.as_ptr() as usize,
                 buffer: ash::vk::Handle::as_raw(buffer),
-                device_address: heap.address().unwrap_or(0),
+                device_address,
                 size: heap.size(),
-            })
-            .ok_or_else(|| {
-                "a title heap must be mapped and addressable, and this one is not".to_owned()
-            })?;
-        if placement.device_address == 0 {
-            return Err("a title heap reports no device address".to_owned());
-        }
+            });
+        let Some(placement) = placement else {
+            // SAFETY: this heap is ours and nothing was told of it.
+            unsafe { heap.destroy(device) };
+            return Err("a title heap must be mapped and addressable, and this one is not".to_owned());
+        };
         // A shader reaches this heap by its device address, so its range is
         // one `VICTORY_PTR_CHECK`'s table must hold (`crate::sanitize`).
         crate::sanitize::imported(placement.device_address, placement.size);
@@ -161,7 +166,7 @@ impl Mirror {
             "a title heap is mirrored to the device"
         );
         Ok(Mirror {
-            device: device.device().clone(),
+            device: device.clone(),
             heap,
         })
     }
