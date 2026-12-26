@@ -271,7 +271,8 @@ fn non_policy_drop_is_counted_immediately_without_batch_flush() {
     assert_eq!(NON_POLICY_DROPPED.load(Relaxed) - before_np, 1, "counted immediately, unbatched");
     drop_fast::flush_local();
     assert_eq!(POLICY_DROPPED.load(Relaxed) - before_p, 0, "pending drop is not a policy drop");
-    assert_eq!(crate::pipeline::compute::slot_state("deadbeef00001234"), "missing");
+    // No slot is made by asking; a process that made no pipeline yet has no map at all.
+    assert!(matches!(crate::pipeline::compute::slot_state("deadbeef00001234"), "missing" | "no_map"));
     crate::list::roots::clear_list(list as crate::object::This);
     FORCE.store(0, Relaxed);
     crate::phys::vram_tiles::written::TEST_TRACKING.store(false, Relaxed);
