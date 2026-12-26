@@ -94,6 +94,16 @@ impl Native<'_> {
         }
     }
 
+    /// Whether a 32-bit scalar op makes a lane mask of the masks it reads, as its `_b64` form does in a wave64 program:
+    /// wave32, a bitwise op or select (`s_cselect_b32 s15, exec_lo, 0`), and no constant but "no lane" and "every lane"
+    /// (with another one the result is a number, which is compared).
+    pub(super) fn mask_word_op(&self, name: &str, srcs: &[Operand]) -> bool {
+        let op = name.strip_prefix("s_").and_then(|n| n.strip_suffix("_b32"));
+        !self.wave64
+            && matches!(op, Some("cselect" | "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor" | "not"))
+            && srcs.iter().all(|s| !matches!(*s, Operand::Const(c) if !matches!(c, 128 | 193)) && !matches!(s, Operand::Literal(_)))
+    }
+
     /// `s_sendmsg`: the allocation request's `m0`.
     pub(super) fn message(&mut self, f: &Fields) {
         if let Fields::Sopp { imm } = f

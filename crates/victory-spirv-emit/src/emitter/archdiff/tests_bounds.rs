@@ -6,6 +6,7 @@
 //! table is the bounded view ([`super::fake::VIEW0`]): the native side reads
 //! the V# D3D12 builds for it, the translated side the host's stamp.
 
+use victory_shader::ir::Reg;
 use victory_shader::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
 
 use super::fake::{PATTERN, VIEW0, View0};
@@ -86,9 +87,12 @@ fn sbuf(op: u32, imm: u32, soff: Option<u32>) -> NativeProgram {
 /// Every lane given, one view: `(cases agreed, failures)`.
 fn check(name: &str, p: &NativeProgram, view: View0, lanes: &[usize], failures: &mut Vec<String>) -> usize {
     VIEW0.with(|v| v.set(Some(view)));
+    // What a scalar load brought. `v[4:7]` are what the program stores: one that only ever gets the 0 it starts with
+    // keeps no store to compare, which differs between builds of the same answer.
+    let live = (16..32).map(Reg::S).collect();
     let mut agreed = 0;
     for &lane in lanes {
-        match run::compare(p, 7, lane) {
+        match run::compare_live(p, 7, lane, Some(&live)) {
             Verdict::Match { stores, .. } if stores > 0 => agreed += 1,
             other => failures.push(format!("{name} {view:?} lane {lane}: {other:?}")),
         }

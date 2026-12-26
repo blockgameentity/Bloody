@@ -501,7 +501,7 @@ impl Native<'_> {
         // Whole-wave: a lane mask read per lane (`v_cndmask`, a carry in) gives values, not a mask.
         let read = if self.full && info.dest == Dest::Vgpr { &srcs[..used] } else { &srcs[..] };
         self.tainting = read.iter().any(|s| self.tainted(s));
-        self.masking = self.full && info.dest == Dest::Sgpr && info.pair && srcs.iter().any(|s| self.is_mask(s));
+        self.masking = self.full && info.dest == Dest::Sgpr && (info.pair || self.mask_word_op(name, &srcs)) && srcs.iter().any(|s| self.is_mask(s));
         if self.tainting && (info.writes_scc || info.dest == Dest::Scc) {
             self.taint.insert(Key::Scc);
         } else if info.writes_scc || info.dest == Dest::Scc {

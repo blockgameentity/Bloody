@@ -81,3 +81,27 @@ fn an_unset_register_counts_when_it_reaches_a_store() {
     let v = wg::compare(&p, 7, 32, None);
     assert!(matches!(&v, WgVerdict::Mismatch(c) if c.iter().all(|c| c.0.starts_with("ub:undefined: %"))), "{v:?}");
 }
+
+/// `CS_TAA2_Resolve` 225f7456a170b50e at 0x174c (wave32): `s15` is EXEC or no lane, a mask the translation holds as one
+/// bit a lane. An op with a number in it stays compared.
+#[test]
+fn a_wave32_select_of_exec_is_a_mask() {
+    let body = |select: u32| {
+        let mut p = program(&[
+            0xBF06_8080, // s_cmp_eq_u32 0, 0
+            select,
+            0x876A_0F7E, // s_and_b32 vcc_lo, exec_lo, s15
+            0x0206_0080, // v_cndmask_b32 v3, 0, v0, vcc_lo
+            0xE070_1000, // buffer_store_dword v3, v2, s[8:11], 0 offen
+            0x8002_0302,
+        ]);
+        p.wave64 = false;
+        p
+    };
+    // s_cselect_b32 s15, exec_lo, 0
+    let v = wg::compare(&body(0x850F_807E), 7, 32, None);
+    assert!(matches!(v, WgVerdict::Match { stores: 64, .. }), "{v:?}");
+    // s_cselect_b32 s15, exec_lo, 5
+    let v = wg::compare(&body(0x850F_857E), 7, 32, None);
+    assert!(matches!(&v, WgVerdict::Mismatch(c) if c[0].0.starts_with("reg:s_cselect_b32")), "{v:?}");
+}
