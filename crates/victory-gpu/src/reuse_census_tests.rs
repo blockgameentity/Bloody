@@ -35,7 +35,8 @@ pub(crate) fn arm_both() {
 
 /// A 32-byte aligned table of `slots` view records of the buffers `res`.
 pub(crate) fn table(slots: usize, res: &[usize]) -> (Vec<u8>, u64) {
-    let mut mem = vec![0u8; (slots + 3) * 32];
+    // Readable past slot 256 whatever lies behind it, as far as a walk looks.
+    let mut mem = vec![0u8; (slots.max(256) + 3) * 32];
     let base = (mem.as_mut_ptr() as u64 + 31) & !31;
     for i in 0..slots {
         test_record(base + i as u64 * 32, View::Unordered(res[i % res.len()], 0, None));
@@ -55,15 +56,15 @@ fn a_sample_is_compared_with_the_next_event_of_its_list_or_given_up() {
         assert_eq!(p.event(2, || unreachable!()), Met::Nothing);
     }
     assert_eq!(p.event(2, || unreachable!()), Met::Abandoned);
-    // One event in ~128 is taken, however the events come.
+    // One event in ~1024 is taken, however the events come.
     let mut made = 0u32;
-    for _ in 0..100_000 {
+    for _ in 0..1_000_000 {
         p.event(1, || {
             made += 1;
             'd'
         });
     }
-    assert!((1_200..2_000).contains(&made), "{made} keys of 100k events (two a sample)");
+    assert!((1_500..2_500).contains(&made), "{made} keys of 1M events (two a sample)");
 }
 
 #[test]
@@ -104,6 +105,34 @@ fn a_walk_is_the_same_only_while_all_it_reads_is() {
     crate::list::root_kinds::note(true, 5, false);
     let srv = walk_key(&params);
     assert!(uav.roots == srv.roots && uav.all != srv.all);
+}
+
+/// The readable end moves when memory next to a table is mapped: only what it means for the 256 slots counts.
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_that_grows_past_a_table_leaves_its_walk_the_same() {
+    let _serial = crate::test_serial::lock();
+    const PAGE: usize = 4096;
+    let rw = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: a fresh private mapping of six pages, unmapped below; only its readable pages are read.
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), 6 * PAGE, libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+    assert_ne!(base, libc::MAP_FAILED);
+    let keys: Vec<_> = [1, 3, 5]
+        .map(|pages| {
+            // SAFETY: inside the mapping.
+            assert_eq!(unsafe { libc::mprotect(base, pages * PAGE, rw) }, 0);
+            // Past the life of a snapshot of the process's mappings (`maps`).
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let end = crate::maps::readable_end(base as u64).expect("readable");
+            assert_eq!(end, base as u64 + (pages * PAGE) as u64);
+            test_record(base as u64, View::Constant(0x6000_0000, 256));
+            walk_key(&[(0, base as u64)])
+        })
+        .to_vec();
+    // SAFETY: the mapping made above, read no more.
+    unsafe { libc::munmap(base, 6 * PAGE) };
+    assert_eq!(keys[1], keys[2], "three pages hold all 256 slots");
+    assert_ne!(keys[0], keys[1], "one page holds 128");
 }
 
 #[test]
@@ -165,7 +194,17 @@ fn the_counters_tell_repeats_from_changes() {
     }
 }
 
+/// This thread's CPU time: the machine may be busy.
+#[cfg(target_os = "linux")]
+fn cpu_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid out-pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
 /// ns a dispatch and a bind, census on less census off, for four tables of 20-120 records.
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "timing: prints ns per event"]
 fn bench_census() {
@@ -175,11 +214,11 @@ fn bench_census() {
     let params: Vec<(u32, u64)> = tables.iter().enumerate().map(|(i, t)| (i as u32, t.1)).collect();
     const N: u32 = 2_000_000;
     let ns = |f: &dyn Fn()| {
-        let t = std::time::Instant::now();
+        let t = cpu_ns();
         (0..N).for_each(|_| f());
-        t.elapsed().as_nanos() as f64 / f64::from(N)
+        (cpu_ns() - t) as f64 / f64::from(N)
     };
-    for round in 0..3 {
+    for round in 0..7 {
         for (name, force) in [("off", 2), ("on", 1)] {
             CENSUS.force.store(force, Relaxed);
             let w = ns(&|| walk(std::hint::black_box(0x9300), &params));

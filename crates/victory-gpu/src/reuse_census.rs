@@ -8,7 +8,7 @@
 //! - `bind.compute.same`: a compute bind of the pipeline (and answer: ready, pending, skipped) the list has bound,
 //!   with no reset, graphics bind or null bind between.
 //!
-//! **Sampled.** Each thread takes one event in ~128 (a random step, so no pattern of the frame is met in phase),
+//! **Sampled.** Each thread takes one event in ~1024 (a random step, so no pattern of the frame is met in phase),
 //! remembers it, and compares it with the next event of the same list. An event with no next one within
 //! [`PATIENCE`] events of the thread is `*.abandoned` (the last of its list, or the list went to another thread).
 //! Every event but a list's last has a next one and every one but its first has one before it, so the rate over all
@@ -24,8 +24,9 @@ use crate::pipeline::hook_switch::Switch;
 
 static CENSUS: Switch = Switch::opt_in("VICTORY_REUSE_CENSUS");
 
-/// Mean events between two samples of a thread.
-const EVERY: u64 = 128;
+/// Mean events between two samples of a thread. A walk's key is ~3 us (`bench_census`, four tables): at 128 that was
+/// 41-60 ns a walk, ~0.1 ms a frame over all threads.
+const EVERY: u64 = 1024;
 /// Events of other lists a sample waits through for its list's next one.
 const PATIENCE: u32 = 64;
 
@@ -146,10 +147,10 @@ fn walk_key(params: &[(u32, u64)]) -> WalkKey {
         if addr < 0x10000 {
             continue;
         }
-        let end = crate::maps::readable_end(addr);
-        end.hash(&mut h);
-        let Some(end) = end else { continue };
-        let slots = end.saturating_sub(addr) / 32;
+        // How far it is readable, as far as the walk looks: memory that grows past slot 256 changes no walk.
+        let slots = crate::maps::readable_end(addr).map(|end| (end.saturating_sub(addr) / 32).min(256));
+        slots.hash(&mut h);
+        let Some(slots) = slots else { continue };
         // SAFETY (of every call): `i < slots`, so the slot is readable (`readable_end`).
         let words = |i: u64| unsafe { ((addr + i * 32) as *const [u32; 3]).read_unaligned() };
         let mut views = 0u32;
@@ -169,7 +170,7 @@ fn walk_key(params: &[(u32, u64)]) -> WalkKey {
             }
         }
         if head && slots > 16 {
-            let slots = crate::list::count_at(addr).map_or(slots, |n| slots.min(n)).min(256);
+            let slots = crate::list::count_at(addr).map_or(slots, |n| slots.min(n));
             for i in 16..slots {
                 let w = words(i);
                 if w[0] == VIEW_TAG {
