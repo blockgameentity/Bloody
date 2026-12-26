@@ -96,7 +96,7 @@ pub(crate) fn machine_budget_for_blocks(blocks: usize) -> i32 {
 }
 
 /// Tighter step budget for `Stage::Mesh` state-machine shaders, where every
-/// iteration executes two workgroup barriers (`mesh_sync_step`). Real meshlets
+/// iteration executes at least three workgroup barriers (`mesh_sync_step`). Real meshlets
 /// finish in ~40-200 steps; capping at 2048 (overridable via
 /// `VICTORY_MESH_BUDGET`) prevents a stuck indirect mesh draw from exceeding
 /// NVIDIA's 2 s preemption watchdog (`Xid 109`).
@@ -416,6 +416,13 @@ impl<'a> Emitter<'a> {
         // 3. Uniform OpSetMeshOutputsEXT if any lane recorded GS_ALLOC_REQ.
         let p2 = b.access_chain(ptr_ty, sync, &[two_u]);
         let alloc_state = b.load(u32_, p2);
+        let p4_r = b.access_chain(ptr_ty, sync, &[s4]);
+        let unblocked_cnt = b.load(u32_, p4_r);
+        let p3_r = b.access_chain(ptr_ty, sync, &[s3]);
+        let alive_cnt = b.load(u32_, p3_r);
+        // Everyone must see the same allocation state before lane 0 marks it
+        // done, and must read both counts before the next iteration clears them.
+        b.control_barrier(scope, scope, sem);
         let do_alloc = b.iequal(bool_, alloc_state, one_u);
         let alloc_blk = b.reserve_label();
         let alloc_done = b.reserve_label();
@@ -443,8 +450,6 @@ impl<'a> Emitter<'a> {
         b.label(alloc_done.label);
 
         // 4. Release all barrier-waiting lanes once no unblocked lane remains.
-        let p4_r = b.access_chain(ptr_ty, sync, &[s4]);
-        let unblocked_cnt = b.load(u32_, p4_r);
         let release = b.iequal(bool_, unblocked_cnt, zero_u);
         let rel_blk = b.reserve_label();
         let rel_done = b.reserve_label();
@@ -457,8 +462,6 @@ impl<'a> Emitter<'a> {
         b.label(rel_done.label);
 
         // 5. Uniform loop exit when no alive lane remains.
-        let p3_r = b.access_chain(ptr_ty, sync, &[s3]);
-        let alive_cnt = b.load(u32_, p3_r);
         let all_done = b.iequal(bool_, alive_cnt, zero_u);
         let after_blk = b.at(machine.after);
         let back_blk = b.at(machine.backedge);

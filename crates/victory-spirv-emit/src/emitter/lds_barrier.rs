@@ -613,6 +613,9 @@ impl<'a> Emitter<'a> {
         // 4. Uniform loop exit when no alive lane remains.
         let p0_r = b.access_chain(ptr_ty, sync, &[zero_u]);
         let alive_cnt = b.load(u32_, p0_r);
+        // A fast subgroup can otherwise enter the next step and clear both
+        // words while another subgroup still needs this step's counts.
+        b.control_barrier(scope, scope, sem);
         let all_done = b.iequal(bool_, alive_cnt, zero_u);
         let after_blk = b.at(machine.after);
         let back_blk = b.at(machine.backedge);

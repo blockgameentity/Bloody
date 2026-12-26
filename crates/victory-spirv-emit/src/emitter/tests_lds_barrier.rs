@@ -353,8 +353,8 @@ fn state_machine_compute_s_barrier_and_lds_has_zero_barriers_in_switch_cases() {
         "must emit 0 OpControlBarrier inside OpSwitch cases"
     );
     assert_eq!(
-        barriers_in_plain, 2,
-        "expected exactly the 2 uniform OpControlBarriers in PLAIN (compute_sync_step)"
+        barriers_in_plain, 3,
+        "clear, tally and read must finish before the next phase of compute_sync_step"
     );
 }
 

@@ -165,6 +165,20 @@ fn divergent_barrier_followed_by_lds_keeps_the_machine() {
     assert_eq!(facts(&tr.spirv).switches, 1);
 }
 
+#[test]
+fn mesh_machine_does_not_clear_counts_or_mark_allocation_before_all_subgroups_read() {
+    use super::sim::{group, mem};
+    let p = program(&[MOV_M0_0, SENDMSG_ALLOC, BARRIER, ENDPGM]);
+    let tr = victory_shader::emit::with_host_max_wave(32, || crate::driver::translate_with(&p, true)).unwrap();
+    assert_eq!(facts(&tr.spirv).switches, 1);
+    assert_eq!(super::tests::validate(&tr.spirv), None);
+    let inv: Vec<_> = (0..64).map(|i| group::builtins(i, [64, 1, 1], [0; 3], 32)).collect();
+    let run = group::run_group(&tr.spirv, &inv, 32, 32, &mut mem::NoMemory);
+    assert!(run.notes.is_empty(), "{:?}", run.notes);
+    assert!(run.mesh[0].is_some());
+    assert!(run.mesh.iter().all(|v| *v == run.mesh[0]));
+}
+
 /// The module's CFG facts for the entry function: `OpSetMeshOutputsEXT`
 /// counts, and whether a path reaches a `Return` or an `Output` store without
 /// passing the (single) alloc block. Order in the text proves nothing about

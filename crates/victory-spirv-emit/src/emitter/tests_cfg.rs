@@ -416,6 +416,12 @@ fn compute_shader_with_multiblock_s_barrier_preserves_compute_sync_machine() {
         1,
         "multi-block Stage::Compute with s_barrier must keep compute_sync_step state machine"
     );
+    // Let subgroup zero reach the next step as early as possible. Clearing
+    // the live count before the other three read it used to strand 32 lanes.
+    use super::sim::{group, mem};
+    let inv: Vec<_> = (0..128).map(|i| group::builtins(i, [128, 1, 1], [0; 3], 32)).collect();
+    let run = group::run_group(&tr.spirv, &inv, 32, 32, &mut mem::NoMemory);
+    assert!(run.notes.is_empty(), "{:?}", run.notes);
 }
 
 #[test]
