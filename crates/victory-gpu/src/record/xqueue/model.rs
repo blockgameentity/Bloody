@@ -33,6 +33,9 @@ use rustc_hash::FxHashMap;
 
 use super::super::submit2::QueueLane;
 
+mod query;
+mod holds;
+
 /// Every hold, `(queue, fence, value)`: inline, the poll thread reads it every 250 us.
 pub type Holds = smallvec::SmallVec<[(QueueId, FenceId, u64); 8]>;
 
@@ -406,76 +409,6 @@ impl<P> Model<P> {
         (f.cpu >= value).then_some(f.floor)
     }
 
-    fn record_point(&mut self, fence: FenceId, value: u64, point: Point) {
-        let f = self.fences.entry(fence).or_default();
-        let at = f.points.entry(value).or_insert([0, 0]);
-        *at = join(*at, point);
-        while f.points.len() > POINTS_PER_FENCE {
-            if let Some((_, p)) = f.points.pop_first() {
-                f.floor = join(f.floor, p);
-            }
-        }
-        let released = self.release_where(|h| h.0 == fence && h.1 <= value, Some(point));
-        self.stats.resolved_by_signal += released;
-    }
-
-    /// The fence reached `value` on the CPU (a CPU signal, a bottom-of-pipe
-    /// write, a told fence, a poll). Answers how many holds it ended.
-    pub fn cpu_reached(&mut self, fence: FenceId, value: u64) -> u64 {
-        let f = self.fences.entry(fence).or_default();
-        f.cpu = f.cpu.max(value);
-        let released = if self.precise {
-            self.release_resolved(fence, value)
-        } else {
-            self.release_where(|h| h.0 == fence && h.1 <= value, None)
-        };
-        self.stats.resolved_by_cpu += released;
-        released
-    }
-
-    /// Ends `queue`'s hold without a point (the fence is gone, or a hold
-    /// outlived its limit). Answers whether there was one.
-    pub fn force_release(&mut self, queue: QueueId) -> bool {
-        let released = self.release_where_queue(queue);
-        self.stats.resolved_by_force += u64::from(released);
-        released
-    }
-
-    fn release_where_queue(&mut self, queue: QueueId) -> bool {
-        let Some(q) = self.queues.get_mut(&queue) else { return false };
-        if q.hold.take().is_none() {
-            return false;
-        }
-        self.held_count -= 1;
-        self.requeue(queue);
-        true
-    }
-
-    fn release_where(&mut self, held: impl Fn((FenceId, u64)) -> bool, point: Option<Point>) -> u64 {
-        if self.held_count == 0 {
-            return 0;
-        }
-        let ids: smallvec::SmallVec<[QueueId; 8]> = self.queues.iter().filter(|(_, q)| q.hold.is_some_and(&held)).map(|(id, _)| *id).collect();
-        self.held_count -= ids.len();
-        for &id in &ids {
-            let q = self.queues.get_mut(&id).expect("listed queue");
-            let fence = q.hold.take().map_or(0, |h| h.0);
-            if let Some(p) = point {
-                labels::follow(q, fence, p, self.precise);
-            }
-            self.requeue(id);
-        }
-        ids.len() as u64
-    }
-
-    fn requeue(&mut self, id: QueueId) {
-        let Some(q) = self.queues.get_mut(&id) else { return };
-        if !q.ready && q.hold.is_none() && !q.issuing && !q.backlog.is_empty() {
-            q.ready = true;
-            self.ready.push_back(id);
-        }
-    }
-
     /// The next thing a released backlog asks for. Waits are settled here (a
     /// wait that cannot be met holds its queue again); `None` = nothing ready.
     pub fn next(&mut self) -> Option<Next<P>> {
@@ -566,103 +499,6 @@ impl<P> Model<P> {
         }
     }
 
-    /// Whether `queue` has a hold, a backlog or a submission being issued.
-    pub fn busy(&self, queue: QueueId) -> bool {
-        self.queues.get(&queue).is_some_and(Queue::busy)
-    }
-
-    /// What makes `queue` busy: `(a hold, a submission being issued, backlog items)`.
-    pub fn busy_kind(&self, queue: QueueId) -> (bool, bool, usize) {
-        self.queues.get(&queue).map_or((false, false, 0), |q| (q.hold.is_some(), q.issuing, q.backlog.len()))
-    }
-
-    /// Where `queue` stands on each lane (what a `Signal` made now would
-    /// follow), or `None` while a submission, a hold or a backlog makes it
-    /// unknown.
-    pub fn position(&self, queue: QueueId) -> Option<Point> {
-        match self.queues.get(&queue) {
-            None => Some([0, 0]),
-            Some(q) if q.busy() => None,
-            Some(q) => Some(q.pos),
-        }
-    }
-
-    /// Whether any queue holds or has a backlog.
-    pub fn any_backlog(&self) -> bool {
-        self.queues.values().any(|q| q.hold.is_some() || !q.backlog.is_empty())
-    }
-
-    /// Whether any queue is ready for [`Model::next`] (zero allocation).
-    pub fn has_ready(&self) -> bool {
-        !self.ready.is_empty()
-    }
-
-    /// Number of queues currently held (O(1), zero allocation).
-    pub fn hold_count(&self) -> usize {
-        debug_assert_eq!(self.held_count, self.queues.values().filter(|q| q.hold.is_some()).count());
-        self.held_count
-    }
-
-    /// Whether any queue is currently held (O(1), zero allocation).
-    pub fn has_holds(&self) -> bool {
-        self.held_count > 0
-    }
-
-    /// Whether `queue` is currently held (zero allocation).
-    pub fn is_held(&self, queue: QueueId) -> bool {
-        self.queues.get(&queue).is_some_and(|q| q.hold.is_some())
-    }
-
-    /// The number of the hold `queue` is in (each hold has its own), `None` when it is not held.
-    pub fn hold_id(&self, queue: QueueId) -> Option<u64> {
-        self.queues.get(&queue).filter(|q| q.hold.is_some()).map(|q| q.hold_id)
-    }
-
-    /// The point `queue`'s next work follows.
-    pub fn pos(&self, queue: QueueId) -> Point {
-        self.queues.get(&queue).map_or([0, 0], |q| q.pos)
-    }
-
-    /// Every hold: `(queue, fence, value)`.
-    pub fn holds(&self) -> Holds {
-        self.queues.iter().filter_map(|(id, q)| q.hold.map(|(f, v)| (*id, f, v))).collect()
-    }
-
-    /// The highest value issued on `lane`.
-    pub fn lane_issued(&self, lane: QueueLane) -> u64 {
-        self.lanes[lane.index()].issued
-    }
-
-    /// A wait of `lane` on the other lane up to `value` was submitted outside a
-    /// ticket (the present's).
-    pub fn note_lane_waited(&mut self, lane: QueueLane, value: u64) {
-        let l = &mut self.lanes[lane.index()];
-        l.after = l.after.max(value);
-    }
-
-    /// The value `lane` would still have to wait on the other lane for, to
-    /// follow `point` (0 = nothing).
-    pub fn wait_needed(&self, lane: QueueLane, point: Point) -> u64 {
-        let need = point[lane.other().index()];
-        if need > self.lanes[lane.index()].after { need } else { 0 }
-    }
-
-    /// The newest backlog epoch, 0 when nothing is queued: what something
-    /// retired now must see [`passed`](Self::passed) before it is freed.
-    pub fn gate(&self) -> u64 {
-        if self.outstanding.is_empty() { 0 } else { self.next_epoch }
-    }
-
-    /// Whether every backlog submission up to `gate` has been issued.
-    pub fn passed(&self, gate: u64) -> bool {
-        self.outstanding.first_key_value().is_none_or(|(&e, _)| e > gate)
-    }
-
-    /// The oldest backlog epoch not yet issued (`u64::MAX` = none).
-    pub fn oldest_outstanding(&self) -> u64 {
-        self.outstanding.first_key_value().map_or(u64::MAX, |(&e, _)| e)
-    }
-
     /// A title queue is gone: its backlog is dropped (nothing of it will run).
     /// Answers how many items went.
     pub fn forget_queue(&mut self, queue: QueueId) -> usize {
@@ -698,42 +534,4 @@ pub use async_issue::Callback;
 mod merge_tests;
 
 #[cfg(test)]
-mod shrink_tests {
-    use super::*;
-
-    #[test]
-    fn shrink_idle_trims_spiked_backlog_and_ready_when_enabled() {
-        let mut m: Model<u64> = Model::new();
-        for i in 0..200u64 {
-            m.submit_deferred(1, QueueLane::Graphics, false, i, 1);
-        }
-        assert!(m.queues[&1].backlog.capacity() > BACKLOG_SHRINK_CAP);
-        m.ready.reserve(200);
-        assert!(m.ready.capacity() > READY_SHRINK_CAP);
-
-        m.queues.get_mut(&1).unwrap().backlog.clear();
-        m.ready.clear();
-
-        m.set_shrink(false);
-        m.shrink_idle();
-        assert!(m.queues[&1].backlog.capacity() > BACKLOG_SHRINK_CAP);
-        assert!(m.ready.capacity() > READY_SHRINK_CAP);
-
-        m.set_shrink(true);
-        m.shrink_idle();
-        assert!(m.queues[&1].backlog.capacity() <= BACKLOG_SHRINK_CAP);
-        assert!(m.ready.capacity() <= READY_SHRINK_CAP);
-    }
-
-    #[test]
-    fn shrink_fences_trims_sparse_table_after_eviction_or_forget() {
-        let mut m: Model<u8> = Model::new();
-        m.set_precise(true);
-        m.fences.reserve(8192);
-        let spiked_cap = m.fences.capacity();
-        assert!(spiked_cap > FENCE_SHRINK_CAP);
-        m.fences.insert(1, Fence::default());
-        m.forget_fence(1);
-        assert!(m.fences.capacity() < spiked_cap, "expected shrink from {spiked_cap}");
-    }
-}
+mod shrink_tests;
