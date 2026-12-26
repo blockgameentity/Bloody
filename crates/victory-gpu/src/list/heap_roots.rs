@@ -461,6 +461,23 @@ pub(super) fn test_range(start: u64, end: u64) {
     RANGE.1.store(end, Ordering::Release);
 }
 
+/// Benches: a heap of `count` slots whose slots from `ring` on are root tables (`0`: none).
+#[cfg(test)]
+pub(crate) fn bench_heap(start: u64, count: u32, ring: u32) {
+    super::heap_transient::reset();
+    test_range(start, start + u64::from(count) * 32);
+    for slot in (ring..count).step_by(256) {
+        super::heap_transient::mark(start + u64::from(slot) * 32, u64::from((count - slot).min(256)));
+    }
+}
+
+/// Benches: takes the noted writes, as a publish does.
+#[cfg(test)]
+pub(crate) fn bench_drain() {
+    FAST_NEEDS_WORK.store(false, Ordering::Release);
+    DIRTY_PENDING.lock().clear();
+}
+
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
 pub(crate) fn wrote(at: u64, count: u32) {
     super::table_cache::bump_range(at, at.saturating_add(u64::from(count.max(1)) * 32));

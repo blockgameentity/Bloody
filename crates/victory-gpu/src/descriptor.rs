@@ -68,6 +68,8 @@ mod entry_cache;
 #[cfg(test)]
 mod hooks_bench;
 #[cfg(test)]
+mod live_bench;
+#[cfg(test)]
 mod hook_cut_tests;
 
 /// The places that take the lock of the queue of textures picked by index
