@@ -71,6 +71,7 @@
 //! `_HOME_MS` (4000, 0 = unbounded), `_FILL_MS` (4000), `_CPU_SCREEN` (1), `_CENSUS_MS` (3000: the thread census of a stuck op).
 
 mod bans;
+mod batch;
 mod cands;
 mod cands_large;
 pub(crate) mod large_move;
@@ -296,6 +297,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     steady::counts(out);
     quiet::counts(out);
     seal::counts(out);
+    batch::counts(out);
     large_move::counts(out);
     args::counts(out);
     wide::counts(out);

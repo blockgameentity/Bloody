@@ -347,6 +347,14 @@ pub(super) fn keep(start: u64, len: u64) {
     (e.due, e.late) = (true, false);
 }
 
+/// [`keep`] for any range: one that was handed out as a wide one stays one.
+pub(super) fn keep_as(start: u64, len: u64, wide: bool) {
+    keep(start, len);
+    if let Some(e) = CANDS.lock().seen.get_mut(&(start, len)) {
+        e.wide |= wide;
+    }
+}
+
 /// The candidates ripe for a shadow now, and whether as a wide one, removed from the list. One that has waited long without the hits is
 /// said once (`verdict::unripe`): the answer to "why was no shadow tried".
 pub(super) fn ripe() -> Vec<(u64, u64, bool)> {

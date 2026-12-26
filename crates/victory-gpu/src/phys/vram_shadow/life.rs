@@ -21,7 +21,6 @@ use super::coherence::{Cause, State, may_create};
 use super::edge::{self, Outcome};
 use super::device::{Buf, Seg, put_bytes, read_seg, segments, with_bytes};
 use super::home::Life;
-use super::large_move::Step;
 use super::making::{bail, settle};
 use super::plan::Plan;
 use super::watch::{self, Phase};
@@ -341,46 +340,7 @@ fn tick() {
         }
     }
     super::refresh::all(&due);
-    for (start, len, wide) in ripe() {
-        let mut held = None;
-        if wide && super::wide::refused(start, len) {
-            continue;
-        }
-        let large = super::large_move::watches(len);
-        if large {
-            held = match super::large_move::step(start, len) {
-                Step::Wait => {
-                    super::notes::keep(start, len);
-                    continue;
-                }
-                Step::Drop => continue,
-                Step::Refuse => None,
-                Step::Move(moving) => Some(moving),
-            };
-        } else if (wide || super::is_small_len(len)) && super::counters::enabled() || super::is_medium_len(len) && super::counters::watches_medium(len) {
-            // Lists recorded while nobody looked (or a range the full table does not hold) could not be repaired: the next
-            // sighting starts the watch again.
-            held = super::counters::begin(start, len);
-            if held.is_none() {
-                continue;
-            }
-        }
-        let result = create(start, len, if wide { By::Wide } else { By::Lists });
-        if large && held.is_some() {
-            super::large_move::ended(start, len, result.is_ok());
-        }
-        drop(held);
-        super::verdict::attempt(start, len, &result);
-        match result {
-            Ok(()) => super::counters::moving(),
-            Err(why) => {
-                static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if SAID.fetch_add(1, Relaxed) < 24 {
-                    tracing::info!(start = format_args!("{start:#x}"), len, ?why, "VICTORY_VRAM_SHADOW: no shadow for this range");
-                }
-            }
-        }
-    }
+    super::batch::take(ripe());
     make_steady();
 }
 
