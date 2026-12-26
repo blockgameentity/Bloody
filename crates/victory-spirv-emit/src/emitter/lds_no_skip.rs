@@ -110,7 +110,7 @@ pub(super) fn uniform_blocks(program: &NativeProgram, p: &Program, st: &Structur
     }
     let (reads, agreed) = exact_plan(program, p, st);
     let waves = tests_at(st, &reads);
-    workgroup_uniform_closed(program, p, st, Exchanged { waves: &waves, reads: &reads, reloads: true, agreed: Some(&agreed) })
+    workgroup_uniform_closed(program, p, st, Exchanged { waves: &waves, reads: &reads, reloads: true, agreed: Some(&agreed), shared: false })
 }
 
 /// Blocks the structured form must emit once: those that may get a barrier of the LDS plan, and those where

@@ -73,6 +73,7 @@ pub(crate) mod bvh_triangle;
 mod cfg_dom;
 mod cfg_graph;
 pub mod barrier_flow;
+mod barrier_shared;
 pub(crate) mod barrier_uniform;
 mod barrier_no_skip;
 mod cfg_norm;
@@ -429,6 +430,8 @@ mod tests_lds_exact;
 mod tests_guard_regs;
 #[cfg(test)]
 mod tests_barrier_flow;
+#[cfg(test)]
+mod tests_barrier_shared;
 #[cfg(test)]
 mod tests_barrier_closed;
 #[cfg(test)]

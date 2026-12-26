@@ -30,6 +30,8 @@ use victory_shader::gfx10::Fields;
 use victory_shader::ir::{EXEC, Inst, Program, Reg, Value};
 use victory_shader::native::{NativeProgram, StageIo};
 
+use super::barrier_shared::saves_exec;
+
 /// `VICTORY_BARRIER_UNIFORM_VALU` (keyed; `=0` restores the old classification).
 pub fn enabled() -> bool {
     std::env::var_os("VICTORY_BARRIER_UNIFORM_VALU").is_none_or(|v| v != "0")
@@ -50,7 +52,9 @@ pub(super) struct Ctx<'a> {
 type Key = (Vec<u32>, i32, usize);
 
 impl<'a> Ctx<'a> {
-    pub(super) fn new(program: &NativeProgram, p: &'a Program, values: usize) -> Self {
+    /// `saves`: the mask a `s_*_saveexec` keeps counts as a copy too (`barrier_shared`).
+    pub(super) fn new(program: &NativeProgram, p: &'a Program, values: usize, saves: bool) -> Self {
+        let copies = |inst: &Inst| is_mov(inst) || saves && saves_exec(inst);
         let wave = if p.wave64 { 64 } else { 32 };
         let whole_waves = matches!(&program.io, StageIo::Cs(cs)
             if cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() % wave == 0);
@@ -74,7 +78,7 @@ impl<'a> Ctx<'a> {
                 full[phi.value.0 as usize] = true;
             }
             for inst in &blk.insts {
-                if is_mov(inst) {
+                if copies(inst) {
                     for w in &inst.writes {
                         full[w.1.0 as usize] = true;
                     }
@@ -92,10 +96,14 @@ impl<'a> Ctx<'a> {
                         moved = true;
                     }
                 }
-                for inst in blk.insts.iter().filter(|i| is_mov(i)) {
+                for inst in blk.insts.iter().filter(|i| copies(i)) {
                     for (i, w) in inst.writes.iter().enumerate() {
-                        let from = inst.reads.get(i).filter(|r| i < inst.src_reads && matches!(r.0, Reg::S(_)));
-                        let ok = from.is_some_and(|r| full[r.1.0 as usize]);
+                        let ok = if is_mov(inst) {
+                            let from = inst.reads.get(i).filter(|r| i < inst.src_reads && matches!(r.0, Reg::S(_)));
+                            from.is_some_and(|r| full[r.1.0 as usize])
+                        } else {
+                            old_exec_full(inst, w.0, &full)
+                        };
                         if full[w.1.0 as usize] && !ok {
                             full[w.1.0 as usize] = false;
                             moved = true;
@@ -138,6 +146,17 @@ impl<'a> Ctx<'a> {
         Some((src, *offset, at))
     }
 
+    pub(super) fn def(&self, v: Value) -> Option<&'a Inst> {
+        self.defs.get(&v).copied()
+    }
+
+    /// Whether the vector instruction `inst` runs in every lane: it leaves no old value anywhere.
+    pub(super) fn every_lane(&self, inst: &Inst) -> bool {
+        let tail = &inst.reads[inst.src_reads.min(inst.reads.len())..];
+        let mut exec = tail.iter().filter(|r| matches!(r.0, Reg::S(_))).peekable();
+        exec.peek().is_some() && exec.all(|r| self.is_full(r.1))
+    }
+
     /// Whether `v` is known to be all ones in every invocation (the entry EXEC of a whole-wave workgroup).
     pub(super) fn is_full(&self, v: Value) -> bool {
         self.full.get(v.0 as usize).copied().unwrap_or(false)
@@ -168,6 +187,26 @@ impl<'a> Ctx<'a> {
             }
             _ => return true,
         }
+        self.operands_hot(inst, tainted)
+    }
+
+    /// Whether an LDS or texel read [`Self::vector_hot`] knows nothing of gives every lane one word
+    /// (`barrier_shared`). `lds`: the read is one where all lanes find the same bytes.
+    pub(super) fn shared_word(&self, inst: &Inst, tainted: &[bool], lds: bool) -> bool {
+        let same = match &inst.fields {
+            Fields::Ds { .. } => lds,
+            Fields::Image { rsrc, .. } => {
+                super::barrier_shared::one_texel(inst)
+                    && !self.stores_unknown
+                    && self.descriptor(inst, rsrc).is_some_and(|k| !self.stores.contains(&k))
+            }
+            _ => false,
+        };
+        same && !self.operands_hot(inst, tainted)
+    }
+
+    /// Whether an operand, EXEC or a kept old value of a vector instruction may differ between lanes.
+    fn operands_hot(&self, inst: &Inst, tainted: &[bool]) -> bool {
         let (src, tail) = inst.reads.split_at(inst.src_reads.min(inst.reads.len()));
         if src.iter().any(|r| tainted[r.1.0 as usize]) {
             return true;
@@ -183,6 +222,13 @@ impl<'a> Ctx<'a> {
         }
         !all_ones && tail.iter().any(|r| matches!(r.0, Reg::V(_)) && tainted[r.1.0 as usize])
     }
+}
+
+/// Whether half `reg` of the mask a `s_*_saveexec_b64` keeps is all ones: the EXEC read is, and `reg` is no part of
+/// the new one.
+fn old_exec_full(inst: &Inst, reg: Reg, full: &[bool]) -> bool {
+    let is_exec = |r: Reg| matches!(r, Reg::S(s) if s == EXEC || s == EXEC + 1);
+    matches!(reg, Reg::S(_)) && !is_exec(reg) && inst.reads.iter().filter(|r| is_exec(r.0)).all(|r| full[r.1.0 as usize])
 }
 
 /// `s_mov_b32` / `s_mov_b64`: a plain copy of a scalar register.

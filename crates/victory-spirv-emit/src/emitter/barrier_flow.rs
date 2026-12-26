@@ -56,7 +56,7 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
     let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
     let ipdom = immediate_post_dominators(n, &succ);
     // No skip counts as the wave's test: that would take programs off the machine, which closing is not about.
-    let closed = closed_for_s_barrier().then(Exchanged::default);
+    let closed = closed_for_s_barrier().then(|| Exchanged { shared: true, ..Exchanged::default() });
     let (ctrl, _) = divergent_control(program, p, st, &succ, &ipdom, closed);
     if barriers.iter().any(|&b| ctrl[b]) {
         return BarrierFlow::Divergent;
@@ -77,11 +77,9 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
 /// `OpControlBarrier` some invocations miss (undefined, a hang at worst). Closed, it is `Divergent` and the
 /// state machine runs it: the lanes at the barrier are let go once no other lane can still run.
 ///
-/// Off, because of the 53 programs with `s_barrier` that a world run binds only three differ
-/// (`CS_BatchCullPreSkinnedMeshlets*`: 7b819595016e6412, d7afc2a74c23ebe0, 68fd7d3094257203). Their outer
-/// tests compare an LDS word and a texel every lane reads at one address, uniform in fact but not to this
-/// analysis, so the structured module is right and the machine would only be slower. Priced live (w362): nine
-/// programs, +1.0 ms a frame, `CS_FormulaOperation` 2b1c348041e3c771 alone 0.04 -> 1.01 ms.
+/// No program of the archive changes its class by it (2,689 looked at with `VICTORY_LDS_NO_SKIP=1`): nine whose
+/// barriers all lanes reach did, until `barrier_shared` proved the words of their outer tests common.
+/// (Before that, w362: nine programs +1.0 ms a frame, `CS_FormulaOperation` 2b1c348041e3c771 alone 0.04 -> 1.01 ms.)
 /// Census: `ARCHDIFF_BARRIER_CENSUS=VICTORY_BARRIER_CLOSED`.
 fn closed_for_s_barrier() -> bool {
     std::env::var_os("VICTORY_BARRIER_CLOSED").is_some_and(|v| v == "1")
@@ -107,6 +105,8 @@ pub(super) struct Exchanged<'a> {
     pub(super) reloads: bool,
     /// Loads whose words every invocation takes from one of them (`lane_agree`).
     pub(super) agreed: Option<&'a super::lane_agree::Agreed>,
+    /// Also what lanes know alike without an exchange (`barrier_shared`).
+    pub(super) shared: bool,
 }
 
 /// [`workgroup_uniform_blocks`] with control dependence closed over nested branches: a block behind a
@@ -262,7 +262,9 @@ fn divergent_control(
         .map_or(0, |m| m as usize + 1);
     let mut tainted = vec![false; max + 1];
     // `VICTORY_BARRIER_UNIFORM_VALU`: vector values that stay workgroup-uniform (`barrier_uniform`).
-    let uniform = super::barrier_uniform::enabled().then(|| super::barrier_uniform::Ctx::new(program, p, max));
+    let shared = closed.is_some_and(|k| k.shared).then(|| super::barrier_shared::Shared::of(program, p));
+    let uniform =
+        super::barrier_uniform::enabled().then(|| super::barrier_uniform::Ctx::new(program, p, max, shared.is_some()));
     // Workgroup-uniform inputs are the user SGPRs and the group ids. The
     // thread-group-info SGPR (wave index in the group), SGPRs the hardware
     // leaves uninitialized, VCC, M0, EXEC (a group's last wave may be
@@ -291,7 +293,10 @@ fn divergent_control(
         Default::default()
     };
     // Each half loads a scalar word itself: a store of the program may fall between the two.
-    let reloads = closed.is_some_and(|k| k.reloads || super::lds_no_skip::strict()).then(|| super::scalar_alias::Reloads::of(p, succ));
+    let reloads = closed
+        .filter(|k| k.reloads || super::lds_no_skip::strict())
+        .filter(|_| !shared.as_ref().is_some_and(|s| s.waves_load_alike()))
+        .map(|_| super::scalar_alias::Reloads::of(p, succ));
     let mut divergent = vec![false; n];
     let mut ctrl = vec![false; n];
     loop {
@@ -318,7 +323,12 @@ fn divergent_control(
                     let hot = match &uniform {
                         _ if agreed => false,
                         _ if point && super::lds_no_skip::exchanged_first(&blk.insts, k, &tainted) => false,
-                        Some(u) if !name.starts_with("s_") => u.vector_hot(inst, &tainted),
+                        Some(u) if !name.starts_with("s_") => {
+                            u.vector_hot(inst, &tainted)
+                                && !shared.as_ref().is_some_and(|s| {
+                                    u.shared_word(inst, &tainted, !ctrl[b] && s.word_of_all(u, p, succ, b, k))
+                                })
+                        }
                         _ => {
                             !scalar
                                 || inst.reads.iter().any(|r| tainted[r.1.0 as usize])
@@ -327,7 +337,9 @@ fn divergent_control(
                     };
                     if hot {
                         for w in &inst.writes {
-                            if !tainted[w.1.0 as usize] {
+                            let kept = shared.is_some()
+                                && super::barrier_shared::kept_mask(inst, w.0, &tainted) == Some(false);
+                            if !kept && !tainted[w.1.0 as usize] {
                                 tainted[w.1.0 as usize] = true;
                                 moved = true;
                             }
