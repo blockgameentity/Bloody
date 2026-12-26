@@ -378,7 +378,7 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
             super::readonly_cap::is_evictable_readonly(
                 true,
                 false,
-                crate::hazard::gpu_written(key) || super::made::copied::must_stay(key),
+                super::made::copied::must_stay(key),
                 is_general,
                 usage_flags,
                 super::mapped::is_mapped(key),
@@ -397,10 +397,7 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
     let mut freed = 0u64;
     let mut count = 0u64;
     for (key, bytes) in pick_victims(candidates, need_free, &|k| super::feedback::pinned(k, current_frame)) {
-        if crate::hazard::gpu_written(key)
-            || DESCRIPTIONS.get(key).is_some_and(|desc| desc.gpu_writable())
-            || !UPLOADED.contains(key)
-        {
+        if !super::readonly_cap::still_evictable(key) {
             continue;
         }
         super::feedback::note_evicted(key, current_frame);

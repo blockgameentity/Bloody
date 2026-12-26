@@ -1,6 +1,8 @@
 use super::*;
 use crate::resource::ResourceDesc;
+use crate::target::copied::begin_with;
 use crate::target::made::{memory_changed, retire, stale, uploaded_with_phys};
+use crate::target::prep;
 
 const LEN: u64 = 0x4000;
 
@@ -92,5 +94,94 @@ fn the_old_order_loses_the_copy_and_says_so() {
         let lost = REMADE_AFTER.load(Relaxed);
         assert!(settled_stale(key));
         assert_eq!(REMADE_AFTER.load(Relaxed), lost + 1);
+    });
+}
+
+/// The image is made again once, before the copy, with the texture held; it counts as copied after that.
+#[test]
+fn a_rebuild_comes_before_the_copy_and_only_once() {
+    let key = 0xC0DE_2007;
+    with_texture(key, |write, make| {
+        write(0);
+        let mut made = 0;
+        let held = begin_with(key, || {
+            assert!(super::super::span_of_made(key).is_none(), "the old image is gone first");
+            assert!(std::thread::scope(|s| s.spawn(|| !prep::quiet(key)).join().unwrap()), "held for the remake");
+            make();
+            made += 1;
+        });
+        assert_eq!(made, 1);
+        assert!(is_copied(key));
+        drop(held);
+        assert!(!settled_stale(key));
+    });
+}
+
+/// Level 0 is copied after a rebuild, the memory changes, level 1 is copied: level 0 stays.
+#[test]
+fn a_rebuilt_texture_keeps_its_first_copy_at_the_second() {
+    let key = 0xC0DE_2008;
+    with_texture(key, |write, make| {
+        write(0);
+        drop(begin_with(key, make));
+        write(7);
+        drop(begin_with(key, || panic!("level 0 is lost")));
+        assert!(!settled_stale(key));
+    });
+}
+
+#[test]
+fn a_write_during_the_rebuild_does_not_undo_the_copy() {
+    let key = 0xC0DE_2009;
+    with_texture(key, |write, make| {
+        write(0);
+        drop(begin_with(key, || {
+            make();
+            write(5);
+        }));
+        assert!(!settled_stale(key));
+        write(6);
+        assert!(settled_stale(key), "one after the copy still counts");
+    });
+}
+
+#[test]
+fn a_copy_waits_for_an_upload_of_another_thread() {
+    use std::sync::atomic::AtomicBool;
+    let key = 0xC0DE_200A;
+    with_texture(key, |_, _| {
+        let uploaded = AtomicBool::new(false);
+        let (started, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let uploaded = &uploaded;
+            s.spawn(move || {
+                let claim = prep::claim(key);
+                assert!(matches!(claim, prep::Claim::Mine(_)));
+                started.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                uploaded.store(true, Relaxed);
+                drop(claim);
+            });
+            wait.recv().unwrap();
+            let held = begin_with(key, || panic!("nothing changed"));
+            assert!(uploaded.load(Relaxed), "the copy came before the upload ended");
+            assert!(s.spawn(|| !prep::quiet(key)).join().unwrap(), "held until the copy is recorded");
+            drop(held);
+            assert!(prep::quiet(key));
+        });
+    });
+}
+
+/// Also between the pick of a victim and its end: both evictions ask `still_evictable` last.
+#[test]
+fn a_copied_texture_is_not_evicted() {
+    use crate::target::{UPLOADED, readonly_cap::still_evictable};
+    let key = 0xC0DE_200B;
+    with_texture(key, |_, _| {
+        UPLOADED.insert(key);
+        assert!(!must_stay(key) && still_evictable(key));
+        drop(begin_with(key, || panic!("nothing changed")));
+        assert!(must_stay(key) && !still_evictable(key));
+        UPLOADED.remove(key);
     });
 }

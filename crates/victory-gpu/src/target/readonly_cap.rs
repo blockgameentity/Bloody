@@ -160,6 +160,11 @@ pub(super) fn is_evictable_readonly(
         && last_used <= min_frame
 }
 
+/// Asked again right before a victim goes: a GPU write or a copy may have come in since it was picked.
+pub(super) fn still_evictable(key: usize) -> bool {
+    UPLOADED.contains(key) && !DESCRIPTIONS.get(key).is_some_and(|d| d.gpu_writable()) && !super::made::copied::must_stay(key)
+}
+
 #[derive(Default)]
 struct SkipCounts {
     not_uploaded: u64,
@@ -405,7 +410,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
                 skips.writable_desc += 1;
                 return None;
             }
-            if crate::hazard::gpu_written(key) || super::made::copied::must_stay(key) {
+            if super::made::copied::must_stay(key) {
                 skips.hazard += 1;
                 return None;
             }
@@ -488,10 +493,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
     let mut evicted_keys = Vec::with_capacity(victims.len());
     let mut reopen_slots = 0u64;
     for key in victims {
-        if crate::hazard::gpu_written(key)
-            || DESCRIPTIONS.get(key).is_some_and(|d| d.gpu_writable())
-            || !UPLOADED.contains(key)
-        {
+        if !still_evictable(key) {
             continue;
         }
         super::feedback::note_evicted(key, current_frame);

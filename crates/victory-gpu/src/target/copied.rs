@@ -117,7 +117,16 @@ pub(crate) struct Held {
 /// makes or judges the image meanwhile, an upload into it that was running is over, and what the texture's memory went through before
 /// the copy cannot undo it later (`made_copied.rs`).
 pub(crate) fn begin(resource: This) -> Option<Held> {
-    let key = resource as usize;
+    begin_with(resource as usize, || {
+        if let Some(recorder) = crate::record::shared() {
+            // Filled from its memory: the levels the copy does not write show it.
+            super::sampled_view(recorder.device(), resource, 0, Plane::Default, 0, ViewShape::PLAIN);
+        }
+    })
+}
+
+/// [`begin`] with the step that makes the image again (`remake`) apart, for the tests.
+pub(super) fn begin_with(key: usize, remake: impl FnOnce()) -> Option<Held> {
     if !super::made::copied::enabled() {
         super::made::copied::note_only(key);
         return None;
@@ -131,16 +140,13 @@ pub(crate) fn begin(resource: This) -> Option<Held> {
     }
     // Checks an image a worker made ahead now, not at the first bind after the copy.
     super::prep::settle(key);
-    if super::made::copied::before(key) {
+    super::made::copied::settle(key, || {
         crate::hazard::retiring(key, crate::hazard::Reason::Stale);
         super::retire(key);
-        if let Some(recorder) = crate::record::shared() {
-            // Filled from its memory: the levels the copy does not write show it.
-            super::sampled_view(recorder.device(), resource, 0, Plane::Default, 0, ViewShape::PLAIN);
-        }
+        remake();
         // Descriptors stamped with the old image are stamped again.
         crate::list::heap_owners::reopen_for(key as u64);
-    }
+    });
     Some(Held { _claim: held })
 }
 

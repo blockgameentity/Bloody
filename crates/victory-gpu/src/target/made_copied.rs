@@ -33,7 +33,7 @@ pub(in crate::target) fn enabled() -> bool {
     })
 }
 
-/// Old order (`=0`): only notes the copy, so `remade_after` and its log line say what that order loses.
+/// Only notes the copy. All the old order (`=0`) does, so `remade_after` and its log line say what that order loses.
 pub(in crate::target) fn note_only(key: usize) {
     let mut shard = BY_KEY[key_shard_idx(key)].map.write();
     if let Some(r) = shard.as_mut().and_then(|m| m.get_mut(&key)).filter(|r| !r.writable) {
@@ -41,9 +41,9 @@ pub(in crate::target) fn note_only(key: usize) {
     }
 }
 
-/// Whether evicting `key`'s image would lose a copy.
+/// Whether `key`'s image holds what its memory does not (GPU writes or a copy): evicting it would lose that.
 pub(in crate::target) fn must_stay(key: usize) -> bool {
-    enabled() && is_copied(key)
+    crate::hazard::gpu_written(key) || (enabled() && is_copied(key))
 }
 
 /// Whether a copy was recorded into the image `key` has now.
@@ -51,9 +51,21 @@ fn is_copied(key: usize) -> bool {
     BY_KEY[key_shard_idx(key)].map.read().as_ref().and_then(|m| m.get(&key)).is_some_and(|r| r.copied)
 }
 
+/// Settles what `key`'s memory went through before the copy that is about to be recorded; `remake` makes the image again from memory.
+/// Either way the image counts as holding a copy from here on.
+pub(in crate::target) fn settle(key: usize, remake: impl FnOnce()) {
+    if before(key) {
+        remake();
+        // The new record knows of no copy. Without this the next one would count as the first and undo this one.
+        note_only(key);
+        // A write during the remake is older than the copy too.
+        before(key);
+    }
+}
+
 /// A copy into `key`'s image is about to be recorded. `true`: the image is older than its memory and holds no copy yet, make it again first.
 /// The caller holds the texture's claim, so no upload is running.
-pub(in crate::target) fn before(key: usize) -> bool {
+fn before(key: usize) -> bool {
     // A texture the GPU draws or stores into has no memory to be older than.
     let record = BY_KEY[key_shard_idx(key)].map.read().as_ref().and_then(|m| m.get(&key)).filter(|r| !r.writable).map(|r| (r.start, r.end, r.hash, r.copied));
     let Some((start, end, then, copied)) = record else { return false };
