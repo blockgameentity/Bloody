@@ -67,11 +67,12 @@
 //! (every shadow that was worth having in w131 was <= 12.6 MiB).
 //!
 //! Counters `vram_shadow.*` (`aborted_creations`, `abandoned`, `refused_cpu_written` are new). Knobs:
-//! `VICTORY_VRAM_SHADOW_MIN_KIB` (256), `_MAX_MIB` (64), `_BUDGET_MIB` (1024), `_MIN_HITS` (2), `_DELAY_MS` (1500),
+//! `VICTORY_VRAM_SHADOW_MIN_KIB` (256), `_MAX_MIB` (64), `_BUDGET_MIB` (a 16th of the card's memory, at most 1024: `budget.rs`), `_MIN_HITS` (2), `_DELAY_MS` (1500),
 //! `_HOME_MS` (4000, 0 = unbounded), `_FILL_MS` (4000), `_CPU_SCREEN` (1), `_CENSUS_MS` (3000: the thread census of a stuck op).
 
 mod bans;
 mod cands;
+mod budget;
 mod coherence;
 pub(crate) mod counters;
 mod edge;
@@ -129,6 +130,7 @@ use victory_devmem::GRANULE;
 use victory_devmem::park::Fault;
 
 use admit::{Kernel, Made, kernel_kind};
+use budget::budget;
 use coherence::Cause;
 use life::Shadow;
 use plan::Cover;
@@ -177,11 +179,6 @@ fn min_bytes() -> u64 {
 fn max_bytes() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
     *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_MAX_MIB", 64) << 20)
-}
-
-fn budget() -> u64 {
-    static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| knob("VICTORY_VRAM_SHADOW_BUDGET_MIB", 1024) << 20)
 }
 
 pub(super) fn min_hits() -> u32 {
