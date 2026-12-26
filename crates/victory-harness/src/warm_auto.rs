@@ -15,11 +15,10 @@
 //! replaced or purged invalidates the index; a grown one keeps it.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
@@ -29,6 +28,18 @@ use crate::cli::Options;
 #[path = "warm_auto_binary.rs"]
 mod binary;
 pub use binary::{binary_store, seed_binaries};
+#[path = "warm_auto_index.rs"]
+mod index;
+pub use index::{
+    identity, identity_holds, load_index, load_index_named, save_index, save_index_named, translator_id, translator_id_env,
+};
+#[path = "warm_auto_summary.rs"]
+mod summary;
+pub use summary::{Summary, line_or_none};
+#[path = "warm_auto_translate.rs"]
+mod translate;
+use translate::run_translate;
+pub use translate::{Built, parse_build_line, parse_slow_line};
 
 const INDEX: &str = "warm-built.idx";
 /// Sibling dirs scanned for `hot-pipelines.txt`, newest first.
@@ -37,85 +48,6 @@ const MAX_SIBLINGS: usize = 40;
 const CACHE_FILES: [&str; 2] = ["pipeline.cache", "compute/pipeline.cache"];
 /// Files of the shared cache copied into a private cache dir.
 const SEED_FILES: [&str; 3] = ["pipeline.cache", "compute/pipeline.cache", "compute/too-big.txt"];
-
-/// What the warm did, for `report.txt` / `report.json`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Summary {
-    pub built: usize,
-    pub cached: usize,
-    pub refused: usize,
-    pub missing: usize,
-    pub seconds: f64,
-    pub note: Option<String>,
-    /// The slowest compiles of the warm: (ms, `compute:HASH` / `stage:HASH+...`).
-    pub slowest: Vec<(u64, String)>,
-}
-
-impl Summary {
-    /// Why this warm did not serve its side, if so: stalled, crashed, exited non-zero, printed no summary,
-    /// or more than a tenth of what was asked was refused (or something was refused and nothing built).
-    /// b26c: a warm run outside the dev shell had no Vulkan device and refused 1487 and 3144 pipelines
-    /// with exit 0, so both live sides ran cold.
-    pub fn failure(&self) -> Option<String> {
-        if let Some(note) = self.note.as_deref() {
-            if note.starts_with("failed:") || note.starts_with("translate printed no pipeline summary") {
-                return Some(note.to_owned());
-            }
-        }
-        let asked = self.built + self.refused + self.missing;
-        // A handful of refusals (b37: 1 of 3, the same one known refusal on every warm) is not a broken warm:
-        // only a large share of a real batch, or nothing built at all out of a batch, is.
-        if self.refused > 0 && ((self.built == 0 && asked >= 8) || (self.refused >= 8 && self.refused * 10 > asked)) {
-            return Some(format!(
-                "failed: {} of {asked} pipelines refused ({} built): no Vulkan device (run inside scripts/shell) or a translator/driver refusal, see the warm log",
-                self.refused, self.built
-            ));
-        }
-        None
-    }
-
-    pub fn line(&self) -> String {
-        let miss = if self.missing > 0 { format!(", {} missing a shader", self.missing) } else { String::new() };
-        let note = self.note.as_ref().map_or(String::new(), |n| format!(" ({n})"));
-        format!(
-            "warm          {} built, {} already cached, {} refused{miss}, {:.0} s{note}",
-            self.built, self.cached, self.refused, self.seconds
-        )
-    }
-
-    /// `warm slow` lines: the slowest compiles with the shader names when known.
-    pub fn slow_lines(&self) -> Vec<String> {
-        let mut names = std::collections::HashMap::new();
-        if !self.slowest.is_empty() {
-            crate::blocker_parse::load_names_file(&mut names);
-        }
-        self.slowest
-            .iter()
-            .enumerate()
-            .map(|(i, (ms, what))| format!("warm slow     #{:<2} {ms:>8} ms  {}", i + 1, crate::perf::named(what, what, &names)))
-            .collect()
-    }
-
-    pub fn json(&self) -> String {
-        format!(
-            "{{\"built\":{},\"cached\":{},\"refused\":{},\"missing\":{},\"seconds\":{:.1},\"slowest\":[{}],\"note\":{}}}",
-            self.built,
-            self.cached,
-            self.refused,
-            self.missing,
-            self.seconds,
-            self.slowest.iter().map(|(ms, w)| format!("{{\"ms\":{ms},\"what\":{}}}", format!("\"{}\"", crate::blocker_parse::esc(w)))).collect::<Vec<_>>().join(","),
-            self.note.as_deref().map_or_else(|| "null".to_owned(), |n| format!("\"{}\"", crate::blocker_parse::esc(n)))
-        )
-    }
-}
-
-pub fn line_or_none(s: Option<&Summary>) -> String {
-    s.map_or_else(
-        || "warm          not run (no --warm-auto, not a game load, or an explicit --warm-from)".to_owned(),
-        Summary::line,
-    )
-}
 
 static LAST: OnceLock<Mutex<Option<Summary>>> = OnceLock::new();
 
@@ -173,87 +105,6 @@ pub fn seed_cache(shared: &Path, private: &Path) -> Result<Option<String>> {
             began.elapsed().as_secs_f64()
         )
     }))
-}
-
-/// `header hex : length` of each cache file, `-` when absent. The header's
-/// data-length field is not part of it (`victory_vulkan::cache_identity`): it
-/// moved with every save, so a grown cache used to drop the whole index.
-pub fn identity(dir: &Path) -> String {
-    victory_vulkan::cache_identity::identity(dir)
-}
-
-/// The identity an index file is keyed to: the cache files' for a plain
-/// index, the binary store's `store.id` for a `*.binary.idx` one.
-fn identity_of(dir: &Path, index: &str) -> String {
-    let binary = victory_vulkan::cache_identity::index_is_binary(index);
-    victory_vulkan::cache_identity::identity_in(dir, binary)
-}
-
-/// Same files, same stable headers, and no file shorter than when the index was written.
-pub fn identity_holds(recorded: &str, now: &str) -> bool {
-    victory_vulkan::cache_identity::holds(recorded, now)
-}
-
-/// The cache identity plus the translator build: a token built under another
-/// translator may have different SPIR-V, so the driver cache does not hold it
-/// (the SPIR-V-keyed index inside `translate --warm-pipelines` decides what a
-/// changed translator really needs).
-fn with_translator(identity: &str, translator: &str) -> String {
-    // Run-time quad masks change every pipeline's layout and read a book's twins as others.
-    let quad = if victory_vulkan::command::quad_mask_dynamic() { " quad-mask=dynamic" } else { "" };
-    format!("{identity} translator={translator} {}{quad}", victory_vulkan::cache_identity::STATE_VERSION)
-}
-
-/// The translator build id of `bin` (`translate --translator-id`, static).
-pub fn translator_id(bin: &Path) -> Option<String> {
-    translator_id_env(bin, &[])
-}
-
-/// [`translator_id`] under the environment of one side of an A/B.
-pub fn translator_id_env(bin: &Path, env: &[(String, String)]) -> Option<String> {
-    let out = Command::new(bin).args(["translate", "--translator-id"]).envs(env.iter().map(|(k, v)| (k, v))).output().ok()?;
-    let id = String::from_utf8(out.stdout).ok()?.trim().to_owned();
-    (out.status.success() && !id.is_empty()).then_some(id)
-}
-
-/// The tokens an index remembers, when its identity still holds for `dir`.
-pub fn load_index(dir: &Path, translator: Option<&str>) -> HashSet<String> {
-    load_index_named(dir, translator, INDEX)
-}
-
-/// [`load_index`] of the index file `name` (a side of an A/B has its own).
-pub fn load_index_named(dir: &Path, translator: Option<&str>, name: &str) -> HashSet<String> {
-    let Some(translator) = translator else { return HashSet::new() };
-    let Ok(text) = std::fs::read_to_string(dir.join(name)) else { return HashSet::new() };
-    let mut lines = text.lines();
-    match lines.next().and_then(|l| l.strip_prefix("identity ")) {
-        Some(id) if identity_holds(id, &with_translator(&identity_of(dir, name), translator)) => {
-            lines.map(crate::hot_pipelines::canonical_token).collect()
-        }
-        _ => HashSet::new(),
-    }
-}
-
-/// Writes the index for `dir` with `done` and the cache's identity now.
-pub fn save_index(dir: &Path, done: &HashSet<String>, translator: &str) -> Result<()> {
-    save_index_named(dir, done, translator, INDEX)
-}
-
-/// [`save_index`] to the index file `name`.
-pub fn save_index_named(dir: &Path, done: &HashSet<String>, translator: &str, name: &str) -> Result<()> {
-    let mut tokens: Vec<String> = done.iter().map(|t| crate::hot_pipelines::canonical_token(t)).collect();
-    tokens.sort();
-    tokens.dedup();
-    let mut text = format!("identity {}\n", with_translator(&identity_of(dir, name), translator));
-    for t in tokens {
-        text.push_str(&t);
-        text.push('\n');
-    }
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{name}.{}.new", std::process::id()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, dir.join(name))?;
-    Ok(())
 }
 
 fn tokens_of(text: &str) -> Vec<String> {
@@ -382,29 +233,6 @@ pub fn key_vars(bin: &Path) -> Option<Vec<String>> {
     Some(vars)
 }
 
-/// What a `translate --warm` printed: the counts and the slowest compiles.
-pub struct Built {
-    pub counts: (usize, usize, usize, usize),
-    pub slowest: Vec<(u64, String)>,
-}
-
-/// `pipelines     slow 12345 ms compute:HASH` -> (12345, "compute:HASH").
-pub fn parse_slow_line(line: &str) -> Option<(u64, String)> {
-    let rest = line.trim().strip_prefix("pipelines     slow ")?;
-    let (ms, what) = rest.split_once(" ms ")?;
-    Some((ms.trim().parse().ok()?, what.trim().to_owned()))
-}
-
-/// Counts out of translate's `pipelines     N asked, M built ..., K refused, L missing a shader; T s`.
-pub fn parse_build_line(line: &str) -> Option<(usize, usize, usize, usize)> {
-    let rest = line.split_once("pipelines ")?.1.trim();
-    let n = |key: &str| -> Option<usize> {
-        let at = rest.find(key)?;
-        rest[..at].rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
-    };
-    Some((n(" asked")?, n(" built")?, n(" refused")?, n(" missing")?))
-}
-
 /// The whole step: seed, merge, skip what is built, build the rest.
 pub fn auto(options: &Options) -> Result<Option<Summary>> {
     auto_with_env(options, &[])
@@ -510,103 +338,6 @@ fn finish(mut s: Summary, began: Instant) -> Option<Summary> {
     println!("{}", s.line());
     remember(&s);
     Some(s)
-}
-
-/// Warm threads: every core, but at most one per 768 MiB of the RSS ceiling (was 1.5 GiB: 13 threads
-/// at 20 GiB on 28 cores; `scripts/warmd` runs 28 jobs under 22 GiB, and compiles are gated by
-/// `warm_memory`'s headroom check anyway). Before that:
-/// (a 24-thread warm reached 21 GB anon).
-pub(crate) fn warm_jobs(cores: usize, max_rss_mib: u64) -> usize {
-    if max_rss_mib == 0 {
-        return cores.max(1);
-    }
-    cores.min((max_rss_mib / 768).max(1) as usize).max(1)
-}
-
-/// True when `rss_bytes` is above a ceiling of `max_rss_mib` (0 = off).
-pub(crate) fn over_ceiling(rss_bytes: u64, max_rss_mib: u64) -> bool {
-    max_rss_mib > 0 && rss_bytes > max_rss_mib << 20
-}
-
-/// Runs `victory translate --warm` at nice 19 on every core, echoing its output.
-fn run_translate(options: &Options, shaders: &Path, pipes: &Path, env: &[(String, String)]) -> Result<Option<Built>> {
-    let bin = crate::hot_shaders::resolve_victory_bin(&options.command);
-    let jobs = warm_jobs(std::thread::available_parallelism().map_or(8, |n| n.get()), options.max_rss).to_string();
-    // Windows has no `nice`: the same effect is IDLE_PRIORITY_CLASS, set by `die_with_soak` below.
-    #[cfg(windows)]
-    let mut cmd = Command::new(&bin);
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = Command::new("nice");
-        c.args(["-n", "19"]).arg(&bin);
-        c
-    };
-    cmd.arg("translate").arg("--warm").arg(shaders).arg("--jobs").arg(&jobs);
-    cmd.arg("--warm-pipelines").arg(pipes);
-    if let Some(rpf) = crate::hot_shaders::find_shaders_rpf(&options.command) {
-        cmd.arg(rpf);
-    }
-    for (k, v) in [("VICTORY_HOST_MAX_WAVE", "32"), ("VICTORY_HOST_WAVE", "32")] {
-        if std::env::var_os(k).is_none() {
-            cmd.env(k, v);
-        }
-    }
-    cmd.envs(env.iter().map(|(k, v)| (k, v)));
-    let timings = crate::shader_times::warm_log(&mut cmd, &options.out);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
-    // It must not outlive a soak killed during the warm: it inherits scripts/gpu's flock (fd 9).
-    // (Linux PDEATHSIG; Windows a kill-on-close Job Object, joined right after the spawn.)
-    crate::run::die_with_soak(&mut cmd, true);
-    println!("warm          translate --warm on {jobs} threads at nice 19, ceiling {} MiB, via {}", options.max_rss, bin.display());
-    let mut child = cmd.spawn().with_context(|| format!("running {} translate --warm", bin.display()))?;
-    crate::run::adopt(&child, 0).context("putting translate --warm in its Job Object")?;
-    let stdout = child.stdout.take().context("no stdout")?;
-    let began = Instant::now();
-    let last_line_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let last_text = std::sync::Arc::new(Mutex::new(String::new()));
-    let (seen_ms, seen_text) = (last_line_ms.clone(), last_text.clone());
-    let reader = std::thread::spawn(move || {
-        let mut found = None;
-        let mut slow = Vec::new();
-        for line in BufReader::new(stdout).lines().map_while(std::result::Result::ok) {
-            println!("{line}");
-            seen_ms.store(began.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
-            line.clone_into(&mut seen_text.lock());
-            if let Some(c) = parse_build_line(&line) {
-                found = Some(c);
-            }
-            slow.extend(parse_slow_line(&line));
-        }
-        found.map(|c| Built { counts: c, slowest: slow })
-    });
-    loop {
-        if let Some(status) = child.try_wait()? {
-            let found = reader.join().ok().flatten();
-            crate::shader_times::show_warm(timings.as_deref());
-            anyhow::ensure!(status.success(), "translate --warm exited {status}");
-            return Ok(found);
-        }
-        // The soak's RSS guard only watches the game child; the warm is a child
-        // too (one 21 GB anon run took the cgroup down), so it gets the ceiling.
-        if over_ceiling(crate::procfs::resident_of(child.id()), options.max_rss) {
-            crate::run::end(&mut child);
-            let _ = child.wait();
-            anyhow::bail!("translate --warm passed --max-rss {} MiB and was stopped", options.max_rss);
-        }
-        let silent = began.elapsed().saturating_sub(Duration::from_millis(last_line_ms.load(std::sync::atomic::Ordering::Relaxed)));
-        let stall = crate::warm_stall::limit();
-        if crate::warm_stall::stalled(silent, stall) {
-            crate::run::end(&mut child);
-            let _ = child.wait();
-            anyhow::bail!("{}", crate::warm_stall::message(stall.unwrap_or_default(), &last_text.lock()));
-        }
-        if crate::interrupt::requested().is_some() {
-            crate::run::end(&mut child);
-            let _ = child.wait();
-            anyhow::bail!("interrupted during the warm");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
 }
 
 #[cfg(test)]
