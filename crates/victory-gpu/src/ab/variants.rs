@@ -1,7 +1,8 @@
-//! Variant pipelines of chosen compute shaders: each listed hash gets one pipeline per arm, made from the
+//! Variant pipelines of chosen shaders: each listed compute hash gets one pipeline per arm (a graphics
+//! pipeline that holds a listed one: `pipeline::vulkan::ab_arm`), made from the
 //! module in the arm's own SPIR-V folder (a warm put it there; nothing is translated here), and a bind picks
 //! the arm of the frame being recorded. An arm whose pipeline is not there runs the base and is counted: a
-//! dispatch is never dropped for the A/B. Every pipeline is its own handle, so the GPU timestamps
+//! dispatch or draw is never dropped for the A/B. Every pipeline is its own handle, so the GPU timestamps
 //! (`gpu_time`) charge each interval to an arm with no tagging of their own.
 
 use std::collections::{BTreeMap, HashMap};
@@ -17,10 +18,10 @@ use crate::pipeline::Shader;
 
 /// What a plan and its pipelines record.
 pub(crate) struct Plan {
-    arms: Vec<Arm>,
+    pub(crate) arms: Vec<Arm>,
     hashes: Vec<String>,
     pub(crate) schedule: Schedule,
-    slots: Mutex<Vec<Arc<Slot>>>,
+    slots: Mutex<Vec<Arc<dyn Reported>>>,
     handles: RwLock<HashMap<u64, (Arc<str>, usize)>>,
     samples: Mutex<BTreeMap<(Arc<str>, u64, usize), (f64, u64)>>,
 }
@@ -30,19 +31,29 @@ pub(crate) enum Outcome<P> {
     Ready(P),
     Missing,
     Identical,
-    Refused,
+    /// By the driver or by [`super::interface`], and why.
+    Refused(String),
 }
 
-/// One listed hash: an outcome per arm after the base (unset = still being made) and the fallbacks.
+/// What the run file says of a slot.
+trait Reported: Send + Sync {
+    fn key(&self) -> &str;
+    fn name(&self) -> &str;
+    fn fallbacks(&self, i: usize) -> Fallbacks;
+    fn refusal(&self, i: usize) -> Option<&str>;
+}
+
+/// One listed hash, or one graphics pipeline that holds one: an outcome per arm after the base (unset = still
+/// being made) and the fallbacks.
 pub(crate) struct Slot<P = Arc<Pipeline>> {
-    hash: Arc<str>,
-    name: String,
+    pub(crate) hash: Arc<str>,
+    pub(crate) name: String,
     arms: Vec<OnceLock<Outcome<P>>>,
     fallbacks: Vec<[AtomicU64; 4]>,
 }
 
 impl<P> Slot<P> {
-    fn new(hash: Arc<str>, name: String, arms: usize) -> Self {
+    pub(crate) fn new(hash: Arc<str>, name: String, arms: usize) -> Self {
         Self {
             hash,
             name,
@@ -59,10 +70,43 @@ impl<P> Slot<P> {
             None => 0,
             Some(Outcome::Missing) => 1,
             Some(Outcome::Identical) => 2,
-            Some(Outcome::Refused) => 3,
+            Some(Outcome::Refused(_)) => 3,
         };
         self.fallbacks[i][why].fetch_add(1, Relaxed);
         None
+    }
+
+    /// Counts a bind of arm `arm` whose pipeline is not comparable with the base yet.
+    pub(crate) fn not_yet(&self, arm: usize) {
+        if let Some(f) = arm.checked_sub(1).and_then(|i| self.fallbacks.get(i)) {
+            f[0].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Whether arm `i` (from 0, after the base) has come out.
+    pub(crate) fn decided(&self, i: usize) -> bool {
+        self.arms[i].get().is_some()
+    }
+
+    pub(crate) fn decide(&self, i: usize, outcome: Outcome<P>) {
+        let _ = self.arms[i].set(outcome);
+    }
+}
+
+impl<P: Send + Sync> Reported for Slot<P> {
+    fn key(&self) -> &str {
+        &self.hash
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn refusal(&self, i: usize) -> Option<&str> {
+        match self.arms[i].get() {
+            Some(Outcome::Refused(why)) => Some(why),
+            _ => None,
+        }
     }
 
     fn fallbacks(&self, i: usize) -> Fallbacks {
@@ -72,7 +116,7 @@ impl<P> Slot<P> {
         match self.arms[i].get() {
             Some(Outcome::Missing) => f.missing = f.missing.max(1),
             Some(Outcome::Identical) => f.identical = f.identical.max(1),
-            Some(Outcome::Refused) => f.refused = f.refused.max(1),
+            Some(Outcome::Refused(_)) => f.refused = f.refused.max(1),
             _ => {}
         }
         f
@@ -99,8 +143,26 @@ impl Plan {
         Ok(Self { arms, hashes, schedule, slots: Default::default(), handles: Default::default(), samples: Default::default() })
     }
 
-    fn lists(&self, hash: &str) -> bool {
+    pub(crate) fn lists(&self, hash: &str) -> bool {
         self.hashes.iter().any(|h| hash.starts_with(h.as_str()))
+    }
+
+    /// `slot` is in the run file from here on.
+    pub(crate) fn add<P: Send + Sync + 'static>(&self, slot: Arc<Slot<P>>) {
+        self.slots.lock().push(slot);
+    }
+
+    /// Whether the intervals of pipeline `handle` are already charged to arm `arm` of `key`.
+    pub(crate) fn tagged(&self, handle: u64, key: &Arc<str>, arm: usize) -> bool {
+        self.handles.read().get(&handle).is_some_and(|(k, a)| Arc::ptr_eq(k, key) && *a == arm)
+    }
+
+    pub(crate) fn tag(&self, handle: u64, key: &Arc<str>, arm: usize) {
+        self.handles.write().insert(handle, (Arc::clone(key), arm));
+    }
+
+    pub(crate) fn untag(&self, handle: u64) {
+        self.handles.write().remove(&handle);
     }
 
     /// One GPU timestamp interval of the pipeline `handle`, in a buffer recorded in `frame`. Its arm was chosen
@@ -120,11 +182,14 @@ impl Plan {
         d.variants = self.arms.iter().map(|a| ab::format_arm(a)).collect();
         d.variant_block = self.schedule.block;
         for slot in self.slots.lock().iter() {
-            d.hashes.insert(slot.hash.to_string(), slot.name.clone());
+            d.hashes.insert(slot.key().to_owned(), slot.name().to_owned());
             for i in 0..self.arms.len() {
                 let f = slot.fallbacks(i);
                 if f != Fallbacks::default() {
-                    d.fallbacks.insert((slot.hash.to_string(), i + 1), f);
+                    d.fallbacks.insert((slot.key().to_owned(), i + 1), f);
+                }
+                if let Some(why) = slot.refusal(i) {
+                    d.refusals.insert((slot.key().to_owned(), i + 1), why.to_owned());
                 }
             }
         }
@@ -134,13 +199,20 @@ impl Plan {
     }
 }
 
-fn plan() -> Option<&'static Plan> {
+pub(crate) fn plan() -> Option<&'static Plan> {
     super::config()?.variants.as_ref()
 }
 
 /// Whether timestamp intervals are wanted at all.
 pub(crate) fn on() -> bool {
     plan().is_some()
+}
+
+/// Pipeline `handle` is a new one: what an earlier pipeline of that handle was charged to is over.
+pub(crate) fn forget(handle: u64) {
+    if let Some(p) = plan() {
+        p.untag(handle);
+    }
 }
 
 pub(crate) fn interval(handle: u64, ms: f64, frame: u64) {
@@ -165,8 +237,8 @@ pub(crate) fn base_made(shaders: &[Arc<Shader>], base: &Arc<Pipeline>) -> Option
     }
     let name = victory_shaders::names::label(&hash);
     let slot = Arc::new(Slot::new(Arc::clone(&hash), name.clone(), plan.arms.len()));
-    plan.slots.lock().push(Arc::clone(&slot));
-    plan.handles.write().insert(raw(base), (hash, 0));
+    plan.add(Arc::clone(&slot));
+    plan.tag(raw(base), &hash, 0);
     let (job_slot, shaders) = (Arc::clone(&slot), shaders.to_vec());
     let job = move || make_arms(plan, &job_slot, &shaders);
     if crate::pipeline::async_make::enabled() {
@@ -191,17 +263,18 @@ fn make_arms(plan: &'static Plan, slot: &Slot, shaders: &[Arc<Shader>]) {
             Some(e) => match crate::pipeline::compute::variant_pipeline(shaders, &slot.hash, &e.spirv) {
                 Ok(pipeline) => {
                     let handle = raw(&pipeline);
-                    plan.handles.write().insert(handle, (Arc::clone(&slot.hash), i + 1));
                     crate::frame_dump::label_pipeline(handle, format!("compute:{} [ab v{}]", slot.name, i + 1));
+                    // After the label, which forgets the handle.
+                    plan.tag(handle, &slot.hash, i + 1);
                     Outcome::Ready(Arc::new(pipeline))
                 }
                 Err(why) => {
                     tracing::warn!(hash = %slot.hash, arm = i + 1, %why, "in-run A/B: a variant pipeline was refused");
-                    Outcome::Refused
+                    Outcome::Refused(why.to_string())
                 }
             },
         };
-        let _ = slot.arms[i].set(outcome);
+        slot.decide(i, outcome);
     }
 }
 

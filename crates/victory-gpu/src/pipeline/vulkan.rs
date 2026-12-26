@@ -136,6 +136,7 @@ fn try_ready_command(key: u128) -> Option<Option<Command>> {
     })
 }
 
+mod ab_arm;
 pub(crate) mod kept;
 mod made;
 pub(crate) mod superseded;
@@ -327,6 +328,22 @@ fn init_pipeline_wait(slot: &AtomicU8) -> bool {
 /// caller that is inserting a bind into a list knows which pass it is inserting
 /// into. Two passes of one title pipeline are two host pipelines.
 pub(crate) fn bind_for(
+    draw: &State,
+    shaders: &[Arc<Shader>],
+    color: &[i32],
+    depth: Option<i32>,
+    topology: u32,
+) -> Option<Command> {
+    let base = bind_base(draw, shaders, color, depth, topology)?;
+    // An in-run A/B may bind another arm's pipeline in place of the one that is there.
+    Some(match crate::ab::variants::plan() {
+        Some(plan) => ab_arm::swap(plan, draw, shaders, color, depth, topology, base),
+        None => base,
+    })
+}
+
+/// [`bind_for`] of the run itself, whatever an in-run A/B compares.
+fn bind_base(
     draw: &State,
     shaders: &[Arc<Shader>],
     color: &[i32],
@@ -594,9 +611,7 @@ fn combined_spirv_len(shaders: &[Arc<Shader>]) -> usize {
         .iter()
         .filter(|s| matches!(s.stage, "vertex" | "pixel" | "mesh"))
         .filter_map(|s| {
-            victory_shaders::fast_cache::translate_or_cached(s.source_hash(), s.container())
-                .ok()
-                .map(|(t, _)| t.spirv.len())
+            s.translated().ok().map(|(t, _)| t.spirv.len())
         })
         .sum()
 }
@@ -746,6 +761,8 @@ fn bind_in_inner(
     let Command::BeginTarget { color, depth, .. } = command else {
         return None;
     };
+    // The arm the list was recorded with (`crate::ab`), also on the submitting thread.
+    let _ab = crate::ab::frame_scope(draw.ab_frame);
     // `as_raw` rather than the type's name: this crate has no `ash`, and a
     // format is a word here for the same reason it is one in `key`.
     let color: smallvec::SmallVec<[i32; 8]> = color.iter().map(|(_, _, format)| format.as_raw()).collect();

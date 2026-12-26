@@ -380,3 +380,13 @@ fn warmd_signs_the_state_version_and_the_layout_switches() {
     assert!(named.iter().all(|v| PIPELINE_VARS.contains(v)), "an A/B side splits its warm by the same switches");
     assert!(warmd.lines().any(|l| l.trim_start().starts_with("sig=") && l.contains("$sv") && l.contains("$keyed")));
 }
+
+#[test]
+fn an_arm_of_an_in_run_ab_warms_only_the_pipelines_that_hold_a_listed_hash() {
+    let masked = "hot-pipeline|g|97|126|3|-|mesh:af41f5f825a9a42f,pixel:a65d3d1c7388e353|quad:5";
+    let all: Vec<String> = [C1, G1, C2, masked].iter().map(|s| (*s).to_owned()).collect();
+    let hashes: Vec<String> = ["a65d3d1c", "5c2aea34de44d827", "deadbeef00000000"].iter().map(|s| (*s).to_owned()).collect();
+    let (kept, unseen) = tokens_with(all, &hashes);
+    assert_eq!(kept, [G1, C2, masked], "by either stage, by the first digits, a masked twin by its source");
+    assert_eq!(unseen, ["deadbeef00000000"]);
+}

@@ -132,6 +132,7 @@ mod tests {
             container: std::borrow::Cow::Owned(tag.as_bytes().to_vec()),
             inputs: OnceLock::new(),
             twin: None,
+            module: None,
         })
     }
 

@@ -149,7 +149,8 @@ impl Keys {
 /// [`bind_command`] for a pipeline whose facts hold `keys`.
 pub(crate) fn bind(draw: &State, shaders: &Shaders, keys: Option<&Keys>) -> Option<Command> {
     match keys {
-        Some(keys) if enabled() => bind_kept(draw, shaders, keys),
+        // An in-run A/B picks an arm behind `bind_command`.
+        Some(keys) if enabled() && !crate::ab::variants::on() => bind_kept(draw, shaders, keys),
         _ => bind_command(draw, shaders),
     }
 }

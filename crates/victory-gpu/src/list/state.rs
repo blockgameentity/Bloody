@@ -701,6 +701,7 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
         return;
     }
     if rebind {
+        let _ab = crate::ab::list_scope(this as usize);
         let draw = crate::pipeline::draw_state::snapshot(this);
         // Made before the list is locked, as `set_pipeline` does: making one
         // takes the queue's lock.
@@ -812,6 +813,7 @@ fn note_slice_view(attached: &crate::target::attach::Attach, depth: bool) {
 /// pushed, so the list keeps drawing with the pipeline it has; a twin that
 /// reads its mask gets the new one either way.
 pub(super) fn rebind_in_force(this: This) {
+    let _ab = crate::ab::list_scope(this as usize);
     let draw = crate::pipeline::draw_state::snapshot(this);
     let Some((_, shaders)) = &draw.bind else { return };
     // Made before the list is locked, as `set_pipeline` does: making one takes the queue's lock.

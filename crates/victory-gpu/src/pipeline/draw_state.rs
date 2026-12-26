@@ -70,6 +70,9 @@ pub(crate) struct State {
     /// `OMSetSampleMaskX`: the pixels of a 2x2 quad a draw keeps (bit `(x & 1) | (y & 1) << 1`),
     /// `None` for all (`pipeline::quad_mask`). The console resets it at every `SetPipelineState`.
     pub(crate) quad_bits: Option<u8>,
+    /// The frame an in-run A/B chose this recording's arm by (`crate::ab::list_scope`), for the binds a
+    /// submission puts in on another thread.
+    pub(crate) ab_frame: Option<u64>,
 }
 
 /// Dynamic-state slot-group dirty bits on [`Draw::dirty_mask`].
@@ -369,6 +372,7 @@ fn bind_on(d: &mut Draw, command: Command, shaders: &Shaders) {
     let state = Arc::make_mut(&mut d.state);
     let topo = state.topology_class();
     state.bind_topology = Some(topo);
+    state.ab_frame = crate::ab::scoped_frame();
     if let Some((old_cmd, old_shaders)) = state.bind.as_mut()
         && Arc::ptr_eq(old_shaders, shaders)
     {

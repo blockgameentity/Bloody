@@ -85,6 +85,8 @@ pub(crate) struct Shader {
     /// A quad-masked twin of a pixel shader (`quad_mask`): the plain shader's
     /// hash and the kept pixels. Its own `hash` names the variant.
     twin: Option<(String, u8)>,
+    /// An in-run A/B's module in place of the translation (`ab_shader`); its own `hash` names it too.
+    module: Option<Arc<victory_shaders::fast_cache::CachedSpirv>>,
 }
 
 impl Shader {
@@ -152,6 +154,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash,
                 inputs: OnceLock::new(),
                 twin: None,
+                module: None,
                 container: std::borrow::Cow::Owned(bytes.to_vec()),
             })
         })
@@ -176,6 +179,7 @@ fn archived_shader(stage: &'static str, bytes: &'static [u8]) -> Arc<Shader> {
                 hash: OnceLock::new(),
                 inputs: OnceLock::new(),
                 twin: None,
+                module: None,
                 container: std::borrow::Cow::Borrowed(bytes),
             })
         })
@@ -192,6 +196,7 @@ pub(super) fn test_shader_with_hash(stage: &'static str, hex16: &str) -> Arc<Sha
         hash,
         inputs: OnceLock::new(),
         twin: None,
+        module: None,
         container: std::borrow::Cow::Borrowed(b""),
     })
 }
@@ -465,6 +470,7 @@ pub mod warm_index;
 mod warm_build;
 mod warm_memory;
 pub mod compute_warm;
+mod ab_shader;
 pub(crate) mod draw_state;
 pub(crate) mod hook_switch;
 /// What the pipeline key costs: distinct values per key field, per run.

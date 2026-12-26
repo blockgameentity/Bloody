@@ -135,7 +135,7 @@ impl Flags {
         path
     }
 
-    /// Warms every variant arm, then the base when `--warm-auto` was not already going to (the modules of a
+    /// Warms every variant arm (the pipelines of the warm book that hold a listed hash), then the base when `--warm-auto` was not already going to (the modules of a
     /// variant exist only if its warm made them).
     pub fn warm(&self, options: &Options) {
         if self.variants.is_empty() {
@@ -145,7 +145,7 @@ impl Flags {
         with.warm_auto = true;
         for (i, arm) in self.variants.iter().enumerate() {
             println!("warm          in-run variant v{}: {}", i + 1, ab::format_arm(arm));
-            let warmed = crate::warm_auto::auto_with_env(&with, arm);
+            let warmed = crate::warm_auto::auto_of(&with, arm, &self.hashes);
             if let Some(why) = crate::ab_sides::warm_failure(&warmed) {
                 println!("warm          v{} FAILED: {why} (its missing modules run the base, and are counted)", i + 1);
             }

@@ -8,7 +8,7 @@ separate loads (which differ 10-50 %) with pairs a few seconds apart.
 
 - Schedule: `0 1..n n..1 0` in blocks, so drift of the scene cancels within a cycle. Statistics: `ln(b/a)` per
   cycle, Student t 95 % interval, 8 pairs minimum.
-- Variants: the arm is chosen by frame (blocks of 4 frames), fixed per command list from its first compute
+- Variants: the arm is chosen by frame (blocks of 4 frames), fixed per command list from its first
   bind to its reset. Labels are exact (one pipeline handle per arm). The cycle of a timestamp is found from the
   record-time frame walking back to the last frame that had the arm: right while recording lags the bind by
   under 2 blocks (8 frames).
@@ -34,12 +34,42 @@ unkeyed switches; report section, json, `--vs`.
 
 ## Limits
 
-- Compute pipelines only; no graphics variants. `VICTORY_WG_FOLD` sibling handles are not tagged. The
+- `VICTORY_WG_FOLD` sibling handles are not tagged. The
   non-async compile path (`VICTORY_ASYNC_PIPELINES=0`) has no variants.
 - A list recorded by another thread than the one that reset it reads the newest switch value.
 - A switch that only matters on threads that never reset a list flips at once (stamp workers).
 
-Next: graphics (pixel) variants, the same plan on the graphics pipeline cache.
+## Graphics pipelines (2026-12-26, CPU-proved only, never run on a device)
+
+A listed hash may be a vertex, mesh or pixel program. `pipeline/vulkan/ab_arm.rs` runs behind the bind the run makes
+anyway: the base's keys, warm-book lines, waits and prefetch are those of a run without the A/B, and the arm's
+pipelines live in a table of their own.
+
+- **An arm's shader** is the title's with the module of the arm's folder and a hash of its own (`pipeline/ab_shader.rs`,
+  as a quad-masked twin is), so its GPL parts and pipelines are others. The parts its warm built answer them from the
+  binary store, which is keyed by what the driver compiles. Masked twins and dual-source variants have arms too.
+- **A row** is one pipeline: `<mesh>+<pixel>@<key>`. The same programs in two passes are two rows.
+- **Falls back to the base, counted:** still compiling (also while only one of the two has its optimised relink), module
+  not warmed, same module, refused with its reason. A base that is not made drops its draws as before.
+- **Refused** (`ab/interface.rs`): a pixel input the swapped pair leaves unwritten and the base pair does not; other
+  colour outputs; other vertex attributes; the compute fallback of mesh programs.
+- **The arm travels with the list** (`draw_state::State::ab_frame`): a submission binds again at each pass opening on
+  another thread, and takes the arm the list was recorded with.
+- `VICTORY_BIND_KEY_CACHE=1` has no effect while variants are on.
+
+Limits: a pipeline made whole (`VICTORY_GPL=0`) with one listed stage of two that the switch changes is a mix no warm
+built, so it compiles during the run (list both). The driver overlaps draws, so ms/bind is attribution between
+completions; arms alternate in the same places, so the ratio holds, but it is not the saving in frame time.
+
+First run: a null check is any row whose switch changes nothing (`same module as the base`). Expect both interval counts
+of a row about equal, and no `still compiling` growth after the first half minute.
+
+```sh
+scripts/load --warm ab-gfx -- --for 240 --ab-variants 'VICTORY_RESOLVE_BATCH=1' \
+  --ab-hashes af41f5f825a9a42f,3e15e6530c6fa914,155208331182899f,11bde1439fd98505
+scripts/load --warm ab-kill -- --for 240 --ab-variants 'VICTORY_RESOLVE_BATCH=all,VICTORY_QUAD_KILL=1' \
+  --ab-hashes 000d0757f026318b,3e15e6530c6fa914
+```
 
 ## Tests run (after merging `main`, through the swarm slot)
 

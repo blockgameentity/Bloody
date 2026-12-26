@@ -41,11 +41,13 @@ pub struct RunData {
     pub switches: Vec<String>,
     pub switch_block: u64,
     pub settle: u64,
-    /// Variant hashes and their names.
+    /// Variant hashes (or graphics pipelines, `<hash>+<hash>@<key>`) and their names.
     pub hashes: BTreeMap<String, String>,
     /// `(hash, cycle, arm)` -> `(gpu ms, intervals)`.
     pub samples: BTreeMap<(String, u64, usize), (f64, u64)>,
     pub fallbacks: BTreeMap<(String, usize), Fallbacks>,
+    /// Why the arm of a hash was refused.
+    pub refusals: BTreeMap<(String, usize), String>,
     pub blocks: Vec<Block>,
 }
 
@@ -67,6 +69,9 @@ impl RunData {
         }
         for ((h, arm), f) in &self.fallbacks {
             let _ = writeln!(t, "fallback\t{h}\t{arm}\t{}\t{}\t{}\t{}", f.pending, f.missing, f.identical, f.refused);
+        }
+        for ((h, arm), why) in &self.refusals {
+            let _ = writeln!(t, "refusal\t{h}\t{arm}\t{}", why.replace(['\t', '\n'], " "));
         }
         for b in &self.blocks {
             let _ = write!(t, "block\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}", b.cycle, b.arm, b.first, b.last, b.frames, b.wall_ns, b.at_s);
@@ -109,6 +114,9 @@ impl RunData {
                 let v = Fallbacks { pending: num(3)?, missing: num(4)?, identical: num(5)?, refused: num(6)? };
                 self.fallbacks.insert(((*f.get(1)?).to_owned(), num(2)? as usize), v);
             }
+            "refusal" => {
+                self.refusals.insert(((*f.get(1)?).to_owned(), num(2)? as usize), (*f.get(3)?).to_owned());
+            }
             "block" => {
                 let timers = f[8.min(f.len())..]
                     .iter()
@@ -146,6 +154,7 @@ mod tests {
         d.hashes.insert("ab12".into(), "CS_X".into());
         d.samples.insert(("ab12".into(), 3, 1), (1.5, 4));
         d.fallbacks.insert(("ab12".into(), 1), Fallbacks { pending: 2, missing: 1, identical: 0, refused: 0 });
+        d.refusals.insert(("ab12".into(), 1), "pixel ab12: input location 5".into());
         d.blocks.push(Block { cycle: 0, arm: 1, first: 60, last: 114, frames: 55, wall_ns: 1_000_000, at_s: 1.0, timers: vec![("table_stamp".into(), 5, 2)] });
         let text = d.to_text();
         assert_eq!(RunData::parse(&text).unwrap(), d);

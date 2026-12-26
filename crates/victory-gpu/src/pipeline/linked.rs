@@ -238,7 +238,7 @@ fn translation(
     elements: &[(u32, u32, u32)],
 ) -> Option<victory_shaders::fast_cache::CachedSpirv> {
     let (mut translation, _) =
-        victory_shaders::fast_cache::translate_or_cached(shader.source_hash(), shader.container()).ok()?;
+        shader.translated().ok()?;
     crate::shader_traits::note(shader.hash(), &translation.spirv);
     if shader.stage == "pixel" {
         super::output_kinds::note(shader.hash(), &translation.spirv);
@@ -318,7 +318,7 @@ pub(super) fn prefetch(
 
 /// The keys of the pre-rasterization and fragment parts of a VS+PS (or MS+PS) pipeline, as
 /// [`gather`] looks them up; `None` for a shape that is not linked.
-fn shader_part_keys(shaders: &[Arc<Shader>], shape: &super::topology::Topology, elements: &[(u32, u32, u32)], dual: bool) -> Option<(String, String)> {
+pub(super) fn shader_part_keys(shaders: &[Arc<Shader>], shape: &super::topology::Topology, elements: &[(u32, u32, u32)], dual: bool) -> Option<(String, String)> {
     if shaders.len() != 2 {
         return None;
     }

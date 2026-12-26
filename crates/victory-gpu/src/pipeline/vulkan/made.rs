@@ -101,6 +101,11 @@ impl Slot {
         }
     }
 
+    /// Whether binds take the optimised relink.
+    pub(super) fn relinked(&self) -> bool {
+        self.better.get().is_some()
+    }
+
     /// The bind command if the slot is finished (`Some(None)` = refused), or `None`
     /// while unbuilt or racing with cold eviction.
     #[inline]

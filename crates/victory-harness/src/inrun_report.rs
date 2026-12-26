@@ -21,7 +21,7 @@ const SPLIT_NAMES: [&str; 4] = ["crit title", "crit hooks", "crit gpu wait", "cr
 pub struct Row {
     /// `variant` or `switch`.
     pub kind: &'static str,
-    /// The hash (variants) or the metric (switches).
+    /// The hash, or `<mesh>+<pixel>@<pass>` (variants), or the metric (switches).
     pub key: String,
     pub name: String,
     pub arm: usize,
@@ -39,6 +39,13 @@ pub struct Section {
     pub notes: Vec<String>,
 }
 
+/// A variant's key as a line has it: 8 digits a hash, `af41f5f8+3e15e653@12345678` for a graphics pipeline.
+fn short(key: &str) -> String {
+    let (hashes, pass) = key.split_once('@').map_or((key, None), |(h, p)| (h, Some(p)));
+    let hashes: Vec<&str> = hashes.split('+').map(|h| h.get(..8).unwrap_or(h)).collect();
+    pass.map_or_else(|| hashes.join("+"), |p| format!("{}@{p}", hashes.join("+")))
+}
+
 fn variants(d: &RunData, out: &mut Section) {
     for (hash, name) in &d.hashes {
         for (i, env) in d.variants.iter().enumerate() {
@@ -50,7 +57,7 @@ fn variants(d: &RunData, out: &mut Section) {
                 .filter_map(|((_, c, _), v)| Some((*base.get(c)?, v.0 / v.1 as f64)))
                 .collect();
             let binds = (of(0).map(|(_, v)| v.1).sum(), of(arm).map(|(_, v)| v.1).sum());
-            let short = &hash[..hash.len().min(8)];
+            let short = short(hash);
             let f = d.fallbacks.get(&(hash.clone(), arm)).copied().unwrap_or_default();
             if f.identical > 0 {
                 out.notes.push(format!("v{arm} {short} {name}: same module as the base, the switch does not touch it"));
@@ -58,8 +65,11 @@ fn variants(d: &RunData, out: &mut Section) {
             }
             if f.missing > 0 || f.refused > 0 || f.pending > 0 {
                 out.notes.push(format!(
-                    "v{arm} {short} {name}: ran the base instead: {} not warmed, {} refused, {} still compiling",
-                    f.missing, f.refused, f.pending
+                    "v{arm} {short} {name}: ran the base instead: {} not warmed, {} refused{}, {} still compiling",
+                    f.missing,
+                    f.refused,
+                    d.refusals.get(&(hash.clone(), arm)).map(|why| format!(" ({why})")).unwrap_or_default(),
+                    f.pending
                 ));
             }
             match stats::paired(&pairs) {
@@ -202,7 +212,7 @@ impl Section {
         for r in &self.rows {
             let s = &r.stat;
             let binds = if r.kind == "variant" { format!(", intervals {}/{}", r.binds.0, r.binds.1) } else { String::new() };
-            let what = if r.kind == "variant" { format!("v{} {} {}", r.arm, &r.key[..r.key.len().min(8)], r.name) } else { format!("s{} {}", r.arm, r.key) };
+            let what = if r.kind == "variant" { format!("v{} {} {}", r.arm, short(&r.key), r.name) } else { format!("s{} {}", r.arm, r.key) };
             out.push(format!(
                 "ab            {what}  {:.3} -> {:.3} {}  {:+.1} % [{:+.1}, {:+.1}]  {}  (pairs {}{binds})",
                 s.a, s.b, r.unit, s.change_pct, s.low_pct, s.high_pct, s.verdict.text(), s.pairs
@@ -274,6 +284,28 @@ mod tests {
         }
         d.fallbacks.insert(("3476ab18cafe0000".into(), 2), Fallbacks { identical: 1, ..Default::default() });
         d
+    }
+
+    #[test]
+    fn a_graphics_pipeline_is_one_row_named_by_both_programs() {
+        let mut d = RunData { variants: vec!["VICTORY_RESOLVE_BATCH=1".into()], variant_block: 4, ..Default::default() };
+        let (pair, refused) = ("af41f5f825a9a42f+3e15e6530c6fa914@1234abcd", "155208331182899f@0000beef");
+        d.hashes.insert(pair.into(), "mesh MS_Skin + pixel PS_Depth [d126]".into());
+        d.hashes.insert(refused.into(), "mesh MS_Shadow [d126]".into());
+        for c in 0..20u64 {
+            let scene = 1.0 + (c % 5) as f64 / 4.0;
+            let wobble = 1.0 + (c % 3) as f64 / 200.0;
+            d.samples.insert((pair.into(), c, 0), (scene * 8.0, 8));
+            d.samples.insert((pair.into(), c, 1), (scene * 0.9 * wobble * 8.0, 8));
+        }
+        d.fallbacks.insert((refused.into(), 1), Fallbacks { refused: 40, ..Default::default() });
+        d.refusals.insert((refused.into(), 1), "input at location 4".into());
+        let d = RunData::parse(&d.to_text()).unwrap();
+        let s = Section::from_data(&d, &HashMap::new(), None);
+        let lines = s.lines();
+        let row = lines.iter().find(|l| l.contains("v1 af41f5f8+3e15e653@1234abcd mesh MS_Skin + pixel PS_Depth [d126]")).unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(row.contains("ms/bind") && row.contains("faster") && row.contains("intervals 160/160"), "{row}");
+        assert!(lines.iter().any(|l| l.contains("15520833@0000beef") && l.contains("40 refused (input at location 4)")), "{lines:?}");
     }
 
     #[test]

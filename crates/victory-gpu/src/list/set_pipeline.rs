@@ -180,6 +180,7 @@ fn finish_graphics_bind(
     draw: crate::pipeline::draw_state::Draw,
     keys: Option<&crate::pipeline::vulkan::kept::Keys>,
 ) {
+    let _ab = crate::ab::list_scope(this as usize);
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
     if draw.depth_bias.is_some() && !skipped {
         crate::pipeline::depth_bias::note_bind(&draw);

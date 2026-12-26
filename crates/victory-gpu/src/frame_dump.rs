@@ -106,6 +106,8 @@ static LABELS: OnceLock<Mutex<HashMap<u64, String>>> = OnceLock::new();
 
 /// Notes the shaders of a built pipeline under its handle.
 pub(crate) fn label_pipeline(pipeline_raw: u64, label: String) {
+    // The driver gives a destroyed pipeline's handle out again.
+    crate::ab::variants::forget(pipeline_raw);
     LABELS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()

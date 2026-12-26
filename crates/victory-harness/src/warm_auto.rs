@@ -258,6 +258,28 @@ pub fn index_name(env: &[(String, String)]) -> String {
 /// changes the translation hash, so the side is warmed with its own env and
 /// its own built index.
 pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Option<Summary>> {
+    auto_of(options, env, &[])
+}
+
+/// The tokens that hold a program of `hashes` (each a whole hash or its first digits), and the hashes no
+/// token holds.
+pub fn tokens_with(tokens: Vec<String>, hashes: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut unseen: Vec<String> = hashes.to_vec();
+    let kept = tokens
+        .into_iter()
+        .filter(|t| {
+            let in_token = hashes_of_token(t);
+            let held = |h: &String| in_token.iter().any(|w| w.starts_with(h.as_str()));
+            unseen.retain(|h| !held(h));
+            hashes.iter().any(held)
+        })
+        .collect();
+    (kept, unseen)
+}
+
+/// [`auto_with_env`] of the pipelines that hold a program of `only` (empty = every one): what an arm of an
+/// in-run A/B needs. The other programs of such a pipeline are built too.
+pub fn auto_of(options: &Options, env: &[(String, String)], only: &[String]) -> Result<Option<Summary>> {
     *LAST.get_or_init(Default::default).lock() = None;
     if !options.warm_auto || options.warm_from.is_some() || options.warm_all_used || !loads_game(&options.command) {
         return Ok(None);
@@ -288,7 +310,18 @@ pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Opti
         None => crate::report_waits::waited_first_from_book(merged_tokens(&options.out, book.as_deref())),
     };
     // The books keep lines of an unknown form; translate skips them, so they must not count as built.
-    let all: Vec<String> = all.into_iter().filter(|t| t.starts_with("hot-pipeline|")).collect();
+    let mut all: Vec<String> = all.into_iter().filter(|t| t.starts_with("hot-pipeline|")).collect();
+    if !only.is_empty() && !all.is_empty() {
+        let (kept, unseen) = tokens_with(all, only);
+        if !unseen.is_empty() {
+            println!("warm          no earlier run bound {}: no variant is built for it", unseen.join(", "));
+        }
+        if kept.is_empty() {
+            let s = Summary { note: Some("no known pipeline holds a listed hash".into()), ..Summary::default() };
+            return Ok(finish(s, began));
+        }
+        all = kept;
+    }
     let mut s = Summary::default();
     let Some(active) = active else {
         s.note = Some("no cache dir".into());

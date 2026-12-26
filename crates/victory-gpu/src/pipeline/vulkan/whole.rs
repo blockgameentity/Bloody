@@ -42,7 +42,7 @@ pub(super) fn build(
         let (translation, cached) = if store_only {
             (victory_shaders::fast_cache::load_spirv(shader.source_hash())?, true)
         } else {
-            match victory_shaders::fast_cache::translate_or_cached(shader.source_hash(), shader.container()) {
+            match shader.translated() {
                 Ok(pair) => pair,
                 Err(e) => {
                     refused(

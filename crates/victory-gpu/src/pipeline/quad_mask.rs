@@ -259,6 +259,7 @@ pub(crate) fn twin_of(source: &Arc<Shader>, pixels: u8) -> Arc<Shader> {
                 container: source.container.clone(),
                 inputs: OnceLock::new(),
                 twin: Some((plain, pixels & 0x1f)),
+                module: None,
             })
         })
         .clone()
@@ -360,6 +361,7 @@ pub(crate) fn discard_only_twin(pixels: u8) -> Arc<Shader> {
             container: std::borrow::Cow::Borrowed(discard_only_container()),
             inputs: OnceLock::new(),
             twin: None,
+            module: None,
         })
     });
     twin_of(source, pixels & 0x1f)

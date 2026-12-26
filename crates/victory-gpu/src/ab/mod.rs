@@ -1,5 +1,5 @@
 //! The device side of an in-run A/B (`victory_core::ab`, `victory-soak --ab-variants` / `--ab-switches`):
-//! variant pipelines of chosen compute shaders alternating by frame ([`variants`]), runtime switches
+//! variant pipelines of chosen shaders alternating by frame ([`variants`]), runtime switches
 //! alternating in blocks ([`switches`]), and the run file the soak reads ([`presented`] writes it).
 //!
 //! With no `VICTORY_AB_*` variable every entry point is one load of [`config`]'s cell.
@@ -14,8 +14,9 @@ use victory_core::ab::{self, Arm, Schedule, file::RunData};
 
 pub(crate) mod switches;
 pub(crate) mod variants;
+pub(crate) mod interface;
 mod list;
-pub(crate) use list::{frame_now, list_reset, list_scope};
+pub(crate) use list::{frame_now, frame_scope, list_reset, list_scope, scoped_frame};
 
 /// How often the run file is rewritten.
 const FLUSH: Duration = Duration::from_secs(3);
