@@ -31,9 +31,9 @@
 //!   dropped) and made again inline (`tex_prep.stale`).
 //!
 //! `VICTORY_TEX_PREP=0`: no workers (claims stay); `VICTORY_TEX_PREP_WORKERS=<n>`
-//! (default 2, E-cores). `VICTORY_TEX_CLAIM=0`: no claims either (the old races).
+//! (default 2, E-cores). `VICTORY_TEX_PREP_LINGER=0`: every write wakes one ([`queue`]). `VICTORY_TEX_CLAIM=0`: no claims either (the old races).
 //! Counters: `tex_prep.*` (`made`, `hit`, `stale`, `waits`/`wait_us`, `wait_expired`,
-//! `skipped_*`, `check_us`, `queue_now`).
+//! `skipped_*`, `check_us`, `queue_now`, `wakes`).
 
 use std::hash::Hash;
 use std::sync::LazyLock;
@@ -58,11 +58,24 @@ fn init_enabled(slot: &AtomicU8) -> bool {
     on
 }
 
+/// A bench whose descriptors and buffers stay alive runs the workers too.
+#[cfg(test)]
+pub(crate) static BENCH_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) fn bench_linger(on: bool) {
+    work::LINGER.force.store(if on { 1 } else { 2 }, Relaxed);
+}
+#[cfg(test)]
+pub(crate) fn bench_wakes() -> (u64, u64) {
+    (C.queued.get(), C.wakes.get())
+}
+
 /// Whether committed textures are made ahead on `tex-prep-N` workers.
 #[inline]
 pub(crate) fn enabled() -> bool {
     // Unit tests write descriptors into buffers they free: no worker may read them later.
-    if cfg!(test) {
+    #[cfg(test)]
+    if !BENCH_ON.load(Relaxed) {
         return false;
     }
     static ON: AtomicU8 = AtomicU8::new(0);
@@ -455,6 +468,8 @@ pub(crate) fn dead(key: usize) {
     }
 }
 
+#[path = "prep_queue.rs"]
+mod queue;
 #[path = "prep_work.rs"]
 mod work;
 pub(crate) use work::wrote;

@@ -649,6 +649,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   Bench at load 40-70: a set 4.8 -> 0.7 us at about the live rate, but joins wait 1.2 ms a frame (6-9 ms when tables come four times faster) and the process burns 25-85 ms more CPU a frame. Judge it by the
   `frame` row alone. Read `stamp_late.{queued,in_place.*,conflict_refilled,helped,helper_us,behind_most,wait.<why>,wait.<why>_us}`; `panicked` must be 0. `list/stamp_late.rs`.
   The older `VICTORY_STAMP_DEFER=1` (w195, w197: slower, single loads) spreads tables over shards, loses their order, and keeps shared counters out of VRAM (`stamp_trace::covers`): do not load it.
+- **`VICTORY_TEX_PREP_LINGER` (2026-12-26, default on, `=0` = old; runtime, no warm, flippable with `--ab-switches`, CPU-proved only, never loaded):** a descriptor written into the heap no longer wakes a
+  sleeping `tex-prep` worker with a system call each time (about 40 % of the descriptor hooks' samples in w400, ~0.2 ms a frame of the path, computed): one worker looks at the queue every 250 us while writes keep coming.
+  Read `tex_prep.wakes` against `tex_prep.queued` (must be a small share), `tex_prep.{made,hit}` as before, and `perf crit job hook descriptor.copy`. `target/prep_queue.rs`; bench `bench_descriptor_live`.
 - **Slot witnesses, read from w123 (2026-12-19, CPU-proved only; runtime switches, no warm).** w123: `table_stamp` 67-70 ms/frame over
   five job threads, ~5k tables/frame, ~10 of a table's ~10.7 slots are copies of stamped heap records (`unwritten` 16.6M of 23.5M hits)
   and every address-keyed layer misses (`table_shared` miss_new 1.04M + miss_content 1.27M; `table_slots` applied to 1.9 % of the content

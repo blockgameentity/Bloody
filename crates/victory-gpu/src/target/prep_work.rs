@@ -1,22 +1,25 @@
 //! The `tex-prep-N` workers of `prep`: the queue of descriptor slots written
 //! into the shader-visible heap, and making their committed textures' images.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Once;
 use std::time::Instant;
 
-use parking_lot::{Condvar, Mutex};
+use victory_core::ab::live::Live;
 use victory_vulkan::view_shape::ViewShape;
 
+use super::queue::{Queue, Worker};
 use super::{CLAIMS, PREPARED, PREPARED_N, enabled, fingerprint};
 use crate::descriptor::View;
 use crate::object::This;
+use crate::pipeline::hook_switch::Switch;
 use crate::target::Plane;
 
 /// `tex_prep.*` in `counters-*.json`.
 pub(in crate::target) struct Counters {
-    pub(in crate::target) queued: AtomicU64,
+    pub(in crate::target) queued: crate::sharded::Sharded,
+    /// Writes that woke a worker.
+    pub(in crate::target) wakes: crate::sharded::Sharded,
     pub(in crate::target) dropped: AtomicU64,
     pub(in crate::target) looked: AtomicU64,
     pub(in crate::target) skipped_made: AtomicU64,
@@ -41,7 +44,8 @@ pub(in crate::target) struct Counters {
 
 const ZERO: AtomicU64 = AtomicU64::new(0);
 pub(in crate::target) static C: Counters = Counters {
-    queued: ZERO,
+    queued: crate::sharded::Sharded::new(),
+    wakes: crate::sharded::Sharded::new(),
     dropped: ZERO,
     looked: ZERO,
     skipped_made: ZERO,
@@ -73,7 +77,6 @@ pub(in crate::target) fn count(n: &AtomicU64, us: &AtomicU64, since: Instant) {
 fn fields(out: &mut Vec<(String, u64)>) {
     let c = &C;
     for (name, v) in [
-        ("queued", &c.queued),
         ("dropped", &c.dropped),
         ("looked", &c.looked),
         ("skipped_made", &c.skipped_made),
@@ -96,48 +99,19 @@ fn fields(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((format!("tex_prep.{name}"), v.load(Relaxed)));
     }
-    out.push(("tex_prep.prefiltered".to_owned(), c.prefiltered.get()));
-    out.push(("tex_prep.queue_now".to_owned(), QUEUE.lock().as_ref().map_or(0, |q| q.order.len() as u64)));
-}
-
-/// Descriptor slots to look at, newest last, at most `cap` (the oldest go).
-#[derive(Default)]
-pub(super) struct Slots {
-    order: VecDeque<u64>,
-    cap: usize,
-}
-
-impl Slots {
-    pub(super) fn new(cap: usize) -> Slots {
-        Slots { order: VecDeque::new(), cap }
+    for (name, v) in [("queued", &c.queued), ("wakes", &c.wakes), ("prefiltered", &c.prefiltered)] {
+        out.push((format!("tex_prep.{name}"), v.get()));
     }
-
-    /// Queues `slot`; answers how many old ones were dropped for it.
-    pub(super) fn push(&mut self, slot: u64) -> u64 {
-        if self.order.back() == Some(&slot) {
-            return 0;
-        }
-        self.order.push_back(slot);
-        let mut dropped = 0;
-        while self.order.len() > self.cap {
-            self.order.pop_front();
-            dropped += 1;
-        }
-        dropped
-    }
-
-    /// The newest slot: the descriptor most likely to be stamped next.
-    pub(super) fn pop(&mut self) -> Option<u64> {
-        self.order.pop_back()
-    }
+    out.push(("tex_prep.queue_now".to_owned(), QUEUE.len() as u64));
 }
 
 /// Slots kept: a publish stamps what was written since the last one, a few
 /// thousand at a burst; older ones are stamped (inline) before a worker could
 /// help.
 const CAP: usize = 8192;
-static QUEUE: Mutex<Option<Slots>> = Mutex::new(None);
-static WAKE: Condvar = Condvar::new();
+static QUEUE: Queue = Queue::new(CAP);
+/// `VICTORY_TEX_PREP_LINGER`: a write need not wake a worker while one keeps looking ([`super::queue`]).
+pub(super) static LINGER: Switch = Switch::new("VICTORY_TEX_PREP_LINGER").flippable(Live::TexPrepLinger);
 
 /// `count` descriptors were written at `at` (`step` bytes apart) in the
 /// shader-visible heap: their committed textures are made ahead if they need
@@ -154,16 +128,14 @@ pub(crate) fn wrote(at: u64, count: u32, step: u64) {
     let filter = prefilter_enabled();
     let mut kept = [0u64; 64];
     let mut have = 0;
-    let (mut queued, mut dropped) = (0, 0);
+    let (mut queued, mut dropped, mut unwatched) = (0, 0, false);
     let mut flush = |slots: &[u64]| {
         if slots.is_empty() {
             return;
         }
-        let mut queue = QUEUE.lock();
-        let q = queue.get_or_insert_with(|| Slots::new(CAP));
-        for &slot in slots {
-            dropped += q.push(slot);
-        }
+        let (gone, asleep) = QUEUE.put(slots);
+        dropped += gone;
+        unwatched = asleep;
         queued += slots.len() as u64;
     };
     for i in 0..n {
@@ -185,11 +157,14 @@ pub(crate) fn wrote(at: u64, count: u32, step: u64) {
     }
     flush(&kept[..have]);
     if queued != 0 {
-        C.queued.fetch_add(queued, Relaxed);
+        C.queued.add(queued);
         if dropped != 0 {
             C.dropped.fetch_add(dropped, Relaxed);
         }
-        WAKE.notify_one();
+        if unwatched || !LINGER.on() {
+            C.wakes.add(1);
+            QUEUE.wake();
+        }
     }
 }
 
@@ -232,17 +207,10 @@ fn start() {
 
 fn run() {
     victory_core::topology::pin_background_worker();
+    let mut me = QUEUE.worker();
     loop {
-        let slot = {
-            let mut queue = QUEUE.lock();
-            loop {
-                if let Some(slot) = queue.as_mut().and_then(Slots::pop) {
-                    break slot;
-                }
-                WAKE.wait(&mut queue);
-            }
-        };
-        look(slot);
+        let slot = QUEUE.take(&mut me, || LINGER.on());
+        look(slot, &mut me);
     }
 }
 
@@ -253,7 +221,7 @@ fn names(slot: u64) -> Option<usize> {
     }
 }
 
-fn look(slot: u64) {
+fn look(slot: u64, me: &mut Worker<'_>) {
     let Some(res) = names(slot) else {
         C.skipped_unnamed.fetch_add(1, Relaxed);
         return;
@@ -282,6 +250,8 @@ fn look(slot: u64) {
         C.skipped_gpu_written.fetch_add(1, Relaxed);
         return;
     };
+    // Hashing and making take milliseconds.
+    QUEUE.hand_over(me);
     let Some(before) = fingerprint(res as This) else {
         C.skipped_no_span.fetch_add(1, Relaxed);
         return;

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
-use super::work::Slots;
+use super::queue::Slots;
 use super::{Claimed, Claims, hash_of};
 
 const LONG: Duration = Duration::from_secs(10);
