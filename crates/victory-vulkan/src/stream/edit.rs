@@ -1,0 +1,167 @@
+//! Building a stream.
+
+use super::*;
+
+impl Stream {
+    /// An empty stream.
+    pub fn new() -> Stream {
+        Stream::default()
+    }
+
+    /// Appends every command of `commands`, in order, coalescing adjacent
+    /// `Command::Barrier` batches when enabled.
+    pub fn extend(&mut self, commands: impl IntoIterator<Item = Command>) {
+        for command in commands {
+            self.push(command);
+        }
+    }
+
+    /// Appends one command, coalescing adjacent `Command::Barrier` batches
+    /// when O11 barrier coalescing is enabled (`VICTORY_BARRIER_COALESCE=0`
+    /// opts out).
+    pub fn push(&mut self, command: Command) {
+        if let Command::Barrier(barriers) = command {
+            self.barrier(barriers);
+            return;
+        }
+        self.commands.push(command);
+    }
+
+    /// Appends a barrier set, dropping an empty one and coalescing with a
+    /// preceding `Command::Barrier` when no image transition conflicts.
+    pub fn barrier(&mut self, barriers: Vec<Barrier>) {
+        self.barrier_with_indirect_mark(barriers, false);
+    }
+
+    /// Appends a barrier set, optionally recording its 0-based `Command::Barrier`
+    /// ordinal as widened without `D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT` (`0x200`).
+    pub fn barrier_with_indirect_mark(&mut self, barriers: Vec<Barrier>, indirect_widened: bool) {
+        if barriers.is_empty() {
+            return;
+        }
+        if barrier_coalesce_enabled()
+            && let Some(Command::Barrier(prev)) = self.commands.last_mut()
+            && can_coalesce_barriers(prev, &barriers)
+        {
+            let ordinal = self.barrier_count.saturating_sub(1);
+            // (No marks without the census: nothing is looked at.)
+            let new_covers_indirect = !indirect_widened
+                && !self.widened_indirect.is_empty()
+                && crate::command::barriers_cover_indirect_read(&barriers);
+            crate::stream_opt::coalesce_barriers(prev, barriers);
+            if new_covers_indirect {
+                self.widened_indirect.retain(|&o| o != ordinal);
+            } else if indirect_widened && self.widened_indirect.last() != Some(&ordinal) {
+                self.widened_indirect.push(ordinal);
+            }
+            return;
+        }
+        let ordinal = self.barrier_count;
+        self.barrier_count += 1;
+        self.commands.push(Command::Barrier(barriers));
+        if indirect_widened {
+            self.widened_indirect.push(ordinal);
+        }
+    }
+
+    /// Sorted 0-based `Command::Barrier` ordinals widened without title `0x200`.
+    pub fn widened_indirect_ordinals(&self) -> &[usize] {
+        &self.widened_indirect
+    }
+
+    /// Takes the marks out, for a pass that rebuilds the stream.
+    pub fn take_widened_indirect_ordinals(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.widened_indirect)
+    }
+
+    /// Restores widened-barrier ordinals after a pass that rebuilt the stream
+    /// without adding, removing, or reordering `Command::Barrier` commands.
+    pub fn set_widened_indirect_ordinals(&mut self, ordinals: Vec<usize>) {
+        self.widened_indirect = ordinals;
+    }
+
+    /// The commands, in the order they were recorded.
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// The commands, handed over: a caller that rebuilds a stream moves them
+    /// instead of cloning each.
+    pub fn into_commands(self) -> Vec<Command> {
+        self.commands
+    }
+
+    /// A stream of `commands`, in that order.
+    pub fn from_commands(commands: Vec<Command>) -> Stream {
+        let barrier_count = if crate::command::indirect_census_enabled() {
+            commands.iter().filter(|c| matches!(c, Command::Barrier(_))).count()
+        } else {
+            0
+        };
+        Stream {
+            commands,
+            entry: Default::default(),
+            barrier_count,
+            widened_indirect: Vec::new(),
+        }
+    }
+
+    /// A copy with other barriers is recorded in place of this stream.
+    pub(crate) fn note_replaced(&self) {
+        self.entry.replace();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_steps(&self) -> Option<Box<[crate::title_barrier::entry::Step]>> {
+        self.entry.take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_with_clamp(
+        &self,
+    ) -> (Option<Box<[crate::title_barrier::entry::Step]>>, Option<Box<crate::indirect_clamp::Plan>>) {
+        self.entry.take_with_clamp()
+    }
+
+    /// How many commands the stream holds.
+    pub fn len(&self) -> usize {
+        self.commands.len()
+    }
+
+    /// Whether nothing was recorded.
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+
+    /// How many commands of each *kind* the stream holds, by the variant's
+    /// name: what a run reports instead of the whole stream.
+    pub fn counts(&self) -> std::collections::BTreeMap<&'static str, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for command in &self.commands {
+            *counts.entry(name_of(command)).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// Forgets every command, keeping normal allocation while shrinking
+    /// oversized spike capacity so a huge recording does not stay pinned.
+    pub fn clear(&mut self) {
+        const MAX_RETAINED_COMMANDS: usize = 4096;
+        self.commands.clear();
+        self.barrier_count = 0;
+        self.widened_indirect.clear();
+        if self.commands.capacity() > MAX_RETAINED_COMMANDS {
+            self.commands.shrink_to(MAX_RETAINED_COMMANDS);
+        }
+    }
+
+    /// Replays the stream onto `commands`, in order.
+    ///
+    /// `commands` must be recording (between `begin` and `end`), which only
+    /// [`Ring::record`](crate::command::Ring::record) can arrange. The one
+    /// error a replay can raise is an extension the device does not have, and
+    /// it names the command that needed it.
+    pub fn record(&self, commands: &CommandBuffer<'_>) -> Result<(), String> {
+        self.record_with(commands, None)
+    }
+}
