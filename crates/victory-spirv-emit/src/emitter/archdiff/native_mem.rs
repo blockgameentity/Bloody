@@ -109,7 +109,9 @@ impl Native<'_> {
                 }
                 self.tainting = (0..n).any(|k| self.mem.in_window(address + 4 * u64::from(k)));
                 // `s_buffer_load` reads zero past `NUM_RECORDS` (bytes, dword by dword).
-                let mask = if name.starts_with("s_buffer_") {
+                let mask = if name.starts_with("s_buffer_") && super::strides::no_view(w(0)) {
+                    0
+                } else if name.starts_with("s_buffer_") {
                     let rel = address.wrapping_sub(u64::from(w(0)) | u64::from(w(1) & 0xffff) << 32);
                     s_buffer_in_range(w(2), rel as u32, n as u8)
                 } else {
@@ -240,15 +242,24 @@ impl Native<'_> {
                 };
                 // A format access moves the descriptor's channels: with a 4-byte element
                 // (stride 4, `R32`) that is one, whatever the mnemonic names.
+                let named = n;
                 let n = if name.contains("format_") && stride != 0 { n.min((stride / 4).max(1) as u32) } else { n };
                 let words = [w(0), w(1), w(2), w(3)];
                 let (bytes, whole) = match sub { Some((b, _)) => (b, true), None => (0, name.contains("format_")) };
+                // A load's channels the format has not: 0, and 1 for the fourth, which is not compared: the fake stamp
+                // names no format, and without one the translation reads 0 there.
+                if name.starts_with("buffer_load_format_") && self.lane_on() {
+                    for k in n..named {
+                        self.tainting = k == 3;
+                        self.write32(&Operand::Vector { reg: d + k as u8, dwords: 1 }, if k == 3 { 1f32.to_bits() } else { 0 })?;
+                    }
+                }
                 let past = *idxen && name.starts_with("buffer_load") && starts_past_4g(words, index, stride);
-                let mask = if past { 0 } else { range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole) };
+                let mask = if past || super::strides::no_view(words[0]) { 0 } else { range_mask(words, index, voff + u64::from(*offset), self.lane, n, bytes, whole) };
                 let mut at = super::native_mem::buffer_at(base, index * stride + voff + u64::from(*offset) + soff);
-                // `ARCHDIFF_MUBUF_ALIGN=1`: a dword access drops the offset's two low bits, as the translation
-                // does (`view_direct::byte_pointer`); without it the reference reads the unaligned bytes.
-                if sub.is_none() && std::env::var_os("ARCHDIFF_MUBUF_ALIGN").is_some() {
+                // A dword access drops the offset's two low bits, as the translation does (`view_direct::byte_pointer`):
+                // D3D12 allows no unaligned one, only random offsets make it. `ARCHDIFF_MUBUF_ALIGN=0`: the unaligned bytes.
+                if sub.is_none() && !std::env::var("ARCHDIFF_MUBUF_ALIGN").is_ok_and(|v| v == "0") {
                     at = base.wrapping_add(at.wrapping_sub(base) & !3);
                 }
                 if at & 3 != 0 && sub.is_none() && std::env::var_os("ARCHDIFF_MUBUF_UNALIGNED").is_some() {

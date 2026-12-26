@@ -73,7 +73,7 @@ fn glsl(which: u32, a: &[Val]) -> Val {
         29 => float(f(0).exp2()),
         30 => float(f(0).log2()),
         31 => float(f(0).sqrt()),
-        32 => float(1.0 / f(0).sqrt()),
+        32 => float((1.0 / f64::from(f(0)).sqrt()) as f32),
         37 | 79 => float(if f(0).is_nan() {
             f(1)
         } else if f(1).is_nan() {

@@ -179,6 +179,7 @@ fn inner(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<R
     let p = ir::build(&program.patched_code(), program.wave64, program.vgprs).map_err(|e| format!("translate: ir {e}"))?;
     let io = io::raise(&p, program).map_err(|e| format!("translate: io {e}"))?;
     let s = setup(program, &p, &io, seed, 0)?;
+    super::strides::declare(program, &s.windows);
     let mesh = program.stage == HwStage::Ms;
     let waves = console_waves(program, &p, &io, &s, t, total, width)?;
     let mut native_mem = Mem::new(seed, Side::Native, s.windows.clone());

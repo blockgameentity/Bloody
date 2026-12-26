@@ -63,6 +63,30 @@ fn stamped(dim: u8) -> [u32; 8] {
     [MAGIC, 3, 0x55, 0, 0x5201_9000, 5, SLOT | tag, 0x1234]
 }
 
+/// Lays the T# slots of `program` whose address is static, for a run of the whole program: every image is 256x128x12
+/// with 6 levels, as the query answers one shape. Takes away the slots of the program before.
+pub(super) fn lay(program: &NativeProgram, seed: u64) {
+    let query = [256, 128, 12, 6];
+    let laid = std::panic::catch_unwind(|| {
+        let (p, loads) = planned(program)?;
+        let each = loads.iter().filter_map(|l| slots(program, &p, std::slice::from_ref(l), seed));
+        Some(each.flatten().collect::<Vec<_>>())
+    });
+    let mut laid = laid.ok().flatten().unwrap_or_default();
+    for (_, native, _) in &mut laid {
+        let dim = (native[3] >> 28) as u8 - 8;
+        let size = match dim {
+            2 | 5 | 7 => [256, 128, 12],
+            3 => [256, 128, 2],
+            4 => [256, 1, 128],
+            _ => [256, 128, 1],
+        };
+        *native = native_tsharp(dim, size, query[3]);
+    }
+    TSHARP_SHAPE.with(|s| s.set((!laid.is_empty()).then_some(query)));
+    TSHARP_SLOTS.with(|s| *s.borrow_mut() = laid);
+}
+
 /// The T# loads of `program` the emitter rewrites.
 fn planned(program: &NativeProgram) -> Option<(victory_shader::ir::Program, Vec<DescLoad>)> {
     let p = victory_shader::spill::build(program).ok()?;

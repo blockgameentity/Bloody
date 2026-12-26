@@ -101,6 +101,9 @@ fn a_wave32_select_of_exec_is_a_mask() {
     // s_cselect_b32 s15, exec_lo, 0
     let v = wg::compare(&body(0x850F_807E), 7, 32, None);
     assert!(matches!(v, WgVerdict::Match { stores: 64, .. }), "{v:?}");
+    // s_mov_b32 s15, exec_lo (water_tessellation 8906b93b at 0xe4)
+    let v = wg::compare(&body(0xBE8F_037E), 7, 32, None);
+    assert!(matches!(v, WgVerdict::Match { stores: 64, .. }), "{v:?}");
     // s_cselect_b32 s15, exec_lo, 5
     let v = wg::compare(&body(0x850F_857E), 7, 32, None);
     assert!(matches!(&v, WgVerdict::Mismatch(c) if c[0].0.starts_with("reg:s_cselect_b32")), "{v:?}");

@@ -129,6 +129,12 @@ fn overlay_word(word_addr: u64) -> Option<u32> {
     })
 }
 
+thread_local! {
+    /// Every seeded word is an integer under 64: for programs whose loops count to a loaded word, which a float's bits
+    /// (`0x40xx_xxxx` trips) never lets end.
+    pub static SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// SplitMix64: a seeded, address-keyed hash.
 pub fn mix(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -148,7 +154,7 @@ pub struct Mem {
     pub log: Vec<(u64, u32, u64, &'static str)>,
     /// The mnemonic of the instruction now storing, for triage.
     pub tag: &'static str,
-    /// Mesh programs: data is shifted 2 bytes so a stamp-magic base reads whole datums.
+    /// Mesh programs, and the console census: data is shifted 2 bytes so a stamp-magic base reads whole datums.
     pub shifted: bool,
 }
 
@@ -182,6 +188,7 @@ impl Mem {
                 let exp = 126 + (lo >> 20 & 3);
                 sign | (exp << 23) | ((lo & 0x3ff) << 13)
             }
+            _ if SMALL.get() => lo & 0x3f,
             0..=4 => lo & 0x3f,
             5 => (lo & 0xff) + 0x100,
             _ => {
@@ -228,10 +235,11 @@ impl Mem {
                     (Side::Native, 1) if half4 => (base >> 32) as u32 | stride << 16,
                     (Side::Stamped, 2) if half4 => stamp,
                     (_, 0) => base as u32,
-                    (Side::Native, 1) => (base >> 32) as u32 | 4 << 16,
+                    (Side::Native, 1) => (base >> 32) as u32 | super::strides::of(word_addr - 4).unwrap_or(4) << 16,
                     (Side::Stamped, 1) => (base >> 32) as u32,
                     (Side::Stamped, 2) => super::knobs::stamped_slot_word(rel)
                         .or_else(|| super::wg_images::stored_dim(word_addr - 24).map(|d| 4 | d.encoded_bits()))
+                        .or_else(|| super::strides::of(word_addr - 24))
                         .unwrap_or(4),
                     (Side::Native, 2) => u32::MAX,
                     // `OOB_SELECT` 1 with `NUM_RECORDS` all ones: never out of range, as
@@ -269,7 +277,7 @@ impl Mem {
         if let Some(w) = overlay_word(address & !3).filter(|_| !self.in_window(address)) {
             return (w >> (8 * (address & 3))) as u8;
         }
-        if !self.shifted || self.in_window(address) {
+        if !(self.shifted || super::strides::DECLARED.get()) || self.in_window(address) {
             return (self.base_word(address & !3) >> (8 * (address & 3))) as u8;
         }
         // Data bases carry the stamp magic in their low dword, so they sit 2 bytes off a
