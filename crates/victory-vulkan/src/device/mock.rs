@@ -128,11 +128,19 @@ mod stubs {
     }
 
     // As `command::indirect` declares them.
-    unsafe extern "system" fn multi(cb: vk::CommandBuffer, n: u32, d: *const MultiDraw, instances: u32, first: u32) {
+    unsafe extern "system" fn multi(cb: vk::CommandBuffer, n: u32, d: *const MultiDraw, instances: u32, first: u32, _: u32) {
         log(cb, format!("multi draw {} {instances} {first}", unsafe { list(d, n) }));
     }
 
-    unsafe extern "system" fn multi_indexed(cb: vk::CommandBuffer, n: u32, d: *const MultiDrawIndexed, instances: u32, first: i32) {
+    unsafe extern "system" fn multi_indexed(
+        cb: vk::CommandBuffer,
+        n: u32,
+        d: *const MultiDrawIndexed,
+        instances: u32,
+        first: u32,
+        _: u32,
+        _: *const i32,
+    ) {
         log(cb, format!("multi draw indexed {} {instances} {first}", unsafe { list(d, n) }));
     }
 
@@ -234,7 +242,7 @@ mod stubs {
             "vkCmdPipelineBarrier2" => barrier2 as *const c_void,
             "vkCmdBeginRendering" => begin_rendering as *const c_void,
             "vkCmdDrawMultiEXT" => multi as *const c_void,
-            "vkCmdDrawIndexedMultiEXT" => multi_indexed as *const c_void,
+            "vkCmdDrawMultiIndexedEXT" => multi_indexed as *const c_void,
             "vkCmdSetViewport" => viewport as *const c_void,
             "vkCmdSetScissor" => scissor as *const c_void,
             "vkCmdSetBlendConstants" => blend as *const c_void,

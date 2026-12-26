@@ -73,9 +73,11 @@ struct ConditionalBegin {
     flags: vk::ConditionalRenderingFlagsEXT,
 }
 
-type DrawMulti = unsafe extern "system" fn(vk::CommandBuffer, u32, *const MultiDraw, u32, u32);
+// Draws, instance count, first instance, bytes from one draw to the next.
+type DrawMulti = unsafe extern "system" fn(vk::CommandBuffer, u32, *const MultiDraw, u32, u32, u32);
+// The same, then one vertex offset for every draw, or null for each draw's own.
 type DrawIndexedMulti =
-    unsafe extern "system" fn(vk::CommandBuffer, u32, *const MultiDrawIndexed, u32, i32);
+    unsafe extern "system" fn(vk::CommandBuffer, u32, *const MultiDrawIndexed, u32, u32, u32, *const i32);
 type BeginConditional = unsafe extern "system" fn(vk::CommandBuffer, *const ConditionalBegin);
 type EndConditional = unsafe extern "system" fn(vk::CommandBuffer);
 
@@ -127,7 +129,7 @@ fn entry(device: &Device) -> Result<Entry, String> {
                 },
                 draw_indexed_multi: unsafe {
                     std::mem::transmute::<*const std::ffi::c_void, DrawIndexedMulti>(want(
-                        c"vkCmdDrawIndexedMultiEXT",
+                        c"vkCmdDrawMultiIndexedEXT",
                     )?)
                 },
                 begin_conditional: unsafe {
@@ -355,6 +357,7 @@ impl CommandBuffer<'_> {
                 draws.as_ptr(),
                 instance_count,
                 first_instance,
+                std::mem::size_of::<MultiDraw>() as u32,
             )
         };
         Ok(())
@@ -384,15 +387,22 @@ impl CommandBuffer<'_> {
             return Err("VK_EXT_multi_draw is not enabled on this device".to_owned());
         }
         let entry = entry(device)?;
+        // The driver takes a call's offset *instead of* the draws' own, so the sum goes into the draws.
+        let draws: Vec<MultiDrawIndexed> = draws
+            .iter()
+            .map(|d| MultiDrawIndexed { vertex_offset: d.vertex_offset.wrapping_add(vertex_offset), ..*d })
+            .collect();
         // SAFETY: as `draw_multi`; the index buffer is bound and `draws`
-        // borrows for the call.
+        // outlives the call.
         unsafe {
             (entry.draw_indexed_multi)(
                 self.raw(),
                 draws.len() as u32,
                 draws.as_ptr(),
                 instance_count,
-                vertex_offset,
+                0,
+                std::mem::size_of::<MultiDrawIndexed>() as u32,
+                std::ptr::null(),
             )
         };
         Ok(())
