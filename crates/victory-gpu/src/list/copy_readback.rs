@@ -65,6 +65,7 @@ pub(super) fn record(
         return Err("an empty or outside source box");
     }
     let (w, h) = (right - left, bottom - top);
+    super::stamp_late::settle(super::stamp_late::Why::Copy);
     let Some((raw, _, bits, ..)) = crate::target::handles(src.resource) else {
         return Err("the source has no Vulkan image: its texels are in console memory");
     };

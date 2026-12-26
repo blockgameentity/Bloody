@@ -248,7 +248,7 @@ pub(crate) fn refresh_compute_roots(list: crate::list::This) {
     });
     if crate::list::table_shared::enabled() {
         for addr in tables {
-            crate::list::stamp_defer::ensure(addr);
+            crate::list::stamp_late::ensure(addr);
         }
     } else {
         let cur_gen = table_cache::generation();

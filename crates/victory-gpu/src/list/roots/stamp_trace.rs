@@ -98,6 +98,8 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
         let Some(found) = crate::indirect_audit::matching_compute(id, &filter.kernels, filter.trace) else { return };
         found
     };
+    // The words below are the stamps'.
+    crate::list::stamp_late::settle(crate::list::stamp_late::Why::Trace);
     let w = which(compute);
     let Some((roots, mask, offset)) = with_list(id, |lists| {
         lists

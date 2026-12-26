@@ -55,6 +55,7 @@ pub(crate) mod table_mirror;
 pub(crate) mod table_shared;
 mod table_shared_blood;
 pub(crate) mod stamp_defer;
+pub(crate) mod stamp_late;
 mod table_slots;
 mod stamp_witness;
 pub(crate) mod stamp_stall;

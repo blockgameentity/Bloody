@@ -78,6 +78,7 @@ pub(super) fn after_flush(id: usize) {
     if !scratch_on && named.is_none() {
         return;
     }
+    crate::list::stamp_late::settle(crate::list::stamp_late::Why::Audit);
     let audit_all = named.is_some() && crate::phys::vram_shadow::audit::all_enabled();
     let named_hash = named.as_deref().map(|l| l.split('(').next().unwrap_or(l));
     let w = which(true);

@@ -55,7 +55,7 @@ pub(super) fn enabled() -> bool {
 pub(super) fn stamp(address: u64) {
     #[cfg(test)]
     STAMPED.with(|s| s.borrow_mut().push(address));
-    super::super::stamp_defer::ensure(address);
+    super::super::stamp_late::ensure(address);
 }
 
 #[cfg(test)]

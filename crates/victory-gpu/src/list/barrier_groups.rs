@@ -138,7 +138,7 @@ pub(super) fn enhanced_read(count: u32, groups: *const u8) -> Enhanced {
         // SAFETY: title passed `count` barrier groups for this call.
         unsafe { census_textures(groups, count) };
     }
-    if !groups.is_null() && crate::target::has_any_depth_uav_twin() {
+    if !groups.is_null() && (crate::target::has_any_depth_uav_twin() || super::stamp_late::enabled()) {
         // SAFETY: title passed `count` barrier groups for this call.
         unsafe { collect_depth_twin_uav_ends(groups, count, &mut read.syncs, &mut read.begun) };
     }
@@ -249,6 +249,9 @@ pub(crate) unsafe fn collect_depth_twin_uav_ends(
             let to_uav = (access_after & ACC_UAV) != 0 || is_uav_layout(layout_after);
             let ended_uav = from_uav && !to_uav;
             let resource = unsafe { base.add(24).cast::<This>().read_unaligned() };
+            if from_uav || to_uav {
+                super::stamp_late::settle_for_twin(resource);
+            }
             if !crate::target::has_depth_uav_twin(resource) {
                 continue;
             }

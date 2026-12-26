@@ -44,6 +44,7 @@ pub enum Live {
     QueueOverlap,
     NoThp,
     LowStamp,
+    StampLate,
 }
 
 /// Every flippable switch, by its variable.
@@ -83,6 +84,7 @@ pub const SWITCHES: &[(&str, Live)] = &[
     // Told to the kernel by [`set`] itself; nobody asks for it here.
     ("VICTORY_NO_THP", Live::NoThp),
     ("VICTORY_LOW_STAMP", Live::LowStamp),
+    ("VICTORY_STAMP_LATE", Live::StampLate),
 ];
 
 /// The most banks `VICTORY_QUEUE_OVERLAP` makes, and makes without the variable (`victory_gpu::overlap`).

@@ -396,3 +396,6 @@ fn a_closed_list_stands_for_the_notes_before_its_close_and_an_unclosed_one_for_a
     // One list not closed through the hook: everything noted.
     assert_eq!(stamp_defer::needed_at(9, [1, stamp_defer::UNCLOSED].into_iter()), 9);
 }
+
+#[path = "stamp_late_tests.rs"]
+mod late_tests;

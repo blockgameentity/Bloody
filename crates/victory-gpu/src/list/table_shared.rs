@@ -591,9 +591,16 @@ pub(super) struct Miss {
     prev: PrevState,
     /// Stamped later than it was looked up (`stamp_defer`): the old entry's digests are checked again first.
     late: bool,
+    /// The fill generation the table had when it was set, of a stamp that must not touch a later fill (`stamp_late`).
+    noted: Option<Option<u64>>,
 }
 
 impl Miss {
+    pub(super) fn late_of(mut self, noted: Option<u64>) -> Self {
+        self.noted = Some(noted);
+        self.late()
+    }
+
     pub(super) fn late(mut self) -> Self {
         self.late = true;
         self
@@ -686,7 +693,7 @@ pub(super) fn lookup(table: u64, frame: u64) -> Lookup {
     } else {
         MISS_NEW.add(1);
     }
-    Lookup::Stamp(Miss { max_opt, prev, late: false })
+    Lookup::Stamp(Miss { max_opt, prev, late: false, noted: None })
 }
 
 struct RecordGuard;
@@ -712,7 +719,7 @@ impl Drop for RecordGuard {
 /// The stamp half of [`ensure`]: stamps the table a [`lookup`] missed and keeps the entry. Reads the table's bytes
 /// and the generations now, whichever thread this is, so a table the title rewrote since is stamped as it is.
 pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
-    let Miss { max_opt, prev, late } = miss;
+    let Miss { max_opt, prev, late, noted } = miss;
     // A stamp that waited in a queue (`stamp_defer`) neither uses nor leaves slot digests: the title may fill the table
     // while it runs, and a digest read from a slot that is not stamped yet (a write whose bump has not come) would
     // make a later stamp leave that slot alone (found by `stamp_defer_tests`: 8 of 25 streams).
@@ -730,6 +737,14 @@ pub(super) fn stamp_miss(table: u64, frame: u64, miss: Miss) {
     };
     let had_prev = partial_prev.is_some();
     let fill_rec = super::table_fill::record_at(table);
+    // Filled again since the caller looked: an entry made now could hold for slots the title has yet to write.
+    if noted.is_some_and(|n| super::stamp_late::refilled(n, fill_rec.map(|(fg, _)| fg))) {
+        UNCACHED.add(1);
+        for tex in partial_prev.map(|p| p.tex).into_iter().chain(reuse_tex) {
+            recycle_tex_buf(tex);
+        }
+        return;
+    }
     let max = match max_opt {
         Some(m) => m,
         // (A refill compares the entry's readable length with the table's.)

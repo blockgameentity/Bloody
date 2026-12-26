@@ -254,6 +254,8 @@ pub(super) fn apply_buf_to_tex(copy: BufToTexCopy) {
 fn write_buf_to_tex(copy: &BufToTexCopy) -> Result<(), &'static str> {
     let layout = &copy.layout.planes[0].layout;
     let (start, mapped) = (copy.texture as u64, layout.bytes_from(copy.region.mip));
+    // No image is being made from the texels this writes over.
+    super::stamp_late::settle(super::stamp_late::Why::Copy);
     // Asked again: a deferred copy runs later than it was checked.
     if !cpu_may_touch(start, mapped) {
         return Err(NOT_MAPPED);

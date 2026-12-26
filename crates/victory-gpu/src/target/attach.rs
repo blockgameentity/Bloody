@@ -247,6 +247,8 @@ pub(crate) fn ensure_and_attach(
         |kind| record_hit(kind, sub),
         || attachment_write(device, resource, sub),
         || {
+            // A table set earlier may be about to make this image, from the title's memory.
+            crate::list::stamp_late::settle(crate::list::stamp_late::Why::Target);
             super::image(device, resource, desc)?;
             attachment(device, resource, sub)
         },

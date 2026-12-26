@@ -77,7 +77,7 @@ thread_local! {
 }
 
 /// Diagnostics that read a table's stamp words on the recording thread, right after the bind.
-fn reads_stamps() -> bool {
+pub(super) fn reads_stamps() -> bool {
     crate::desc_trace::enabled()
         || crate::frame_dump::active()
         || super::table_mirror::active()
@@ -319,7 +319,8 @@ fn pool() -> &'static Pool {
 pub(super) fn submit(table: u64, frame: u64, miss: Miss) {
     if let Err(miss) = pool().submit(table, frame, miss) {
         INLINE_FULL.fetch_add(1, SeqCst);
-        table_shared::stamp_miss(table, frame, miss);
+        // Not `late`d before: the digests a raced slot left would be used (`table_shared::stamp_miss`).
+        table_shared::stamp_miss(table, frame, miss.late());
     }
 }
 

@@ -149,6 +149,11 @@ fn record_barriers(this: This, barriers: &[Barrier]) {
         return;
     }
     record_memory_barrier(this);
+    for b in barriers.iter().filter(|b| b.kind == 0 && !b.first.is_null()) {
+        if ((b.second >> 32) as u32 | b.last as u32) & 0x8 != 0 {
+            stamp_late::settle_for_twin(b.first);
+        }
+    }
     if !crate::target::has_any_depth_uav_twin() {
         return;
     }

@@ -47,6 +47,19 @@ pub fn check(sides: &[Arm], variants: bool, env: impl Fn(&str) -> Option<String>
         }
     }
 
+    if !named("VICTORY_STAMP_LATE").is_empty() {
+        // `victory_gpu::list::stamp_late::possible`: under these tables are stamped as they are set, in either arm.
+        const NEVER: [&str; 7] = [
+            "VICTORY_STAMP_DEFER", "VICTORY_TABLE_MIRROR", "VICTORY_FRAME_DUMP", "VICTORY_CAPTURE", "VICTORY_STAMP_VERIFY", "VICTORY_DESC_TRACE", "VICTORY_DUMP_VIEWS",
+        ];
+        if let Some(name) = NEVER.into_iter().find(|n| on(n)) {
+            bail!("--ab-switches: VICTORY_STAMP_LATE does nothing in a run with {name}");
+        }
+        if base("VICTORY_TABLE_SHARED").as_deref() == Some("0") {
+            bail!("--ab-switches: VICTORY_STAMP_LATE does nothing in a run with VICTORY_TABLE_SHARED=0");
+        }
+    }
+
     let rings = named("VICTORY_QUEUE_OVERLAP");
     if !rings.is_empty() {
         let own = base("VICTORY_QUEUE_OVERLAP");

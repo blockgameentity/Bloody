@@ -311,3 +311,6 @@ fn bench_stamp_defer() {
     retire_imports(cb, cb + (64 << 20));
     retire_imports(tex, tex + (TEXTURES << 16));
 }
+
+#[path = "stamp_late_bench.rs"]
+mod late_bench;

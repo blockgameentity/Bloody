@@ -50,6 +50,7 @@ pub(super) fn texture_to_texture(
         return Err("a texture copy into a slice of a volume");
     }
     // A subresource location's index is the union's first dword.
+    super::stamp_late::settle(super::stamp_late::Why::Copy);
     let (dst_index, src_index) = (dst.footprint.offset as u32, src.footprint.offset as u32);
     let (dst_ptr, dst_desc) = crate::resource::texture_memory(dst.resource).ok_or("the destination is no texture")?;
     let (src_ptr, src_desc) = crate::resource::texture_memory(src.resource).ok_or("the source is no texture")?;
@@ -173,6 +174,7 @@ pub(super) fn copy_resource(list: This, dst: This, src: This) {
     ) else {
         return;
     };
+    super::stamp_late::settle(super::stamp_late::Why::Copy);
     let Some((from, _, from_format, ..)) = crate::target::handles(src) else {
         static NO_SRC: AtomicU64 = AtomicU64::new(0);
         let n = NO_SRC.fetch_add(1, Ordering::Relaxed) + 1;
