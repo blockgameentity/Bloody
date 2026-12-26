@@ -8,7 +8,7 @@
 //! hit). Writers take an empty, matching, or oldest-frame slot in the 4-way set
 //! by making the sequence odd with a compare-exchange.
 
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*, fence};
 
 
 use super::table_shared::{Entry, Tex};
@@ -17,6 +17,39 @@ use super::table_shared::{Entry, Tex};
 mod maps;
 #[cfg(test)]
 use maps::{MAP_MOST, SHARDS, shard};
+#[path = "table_store_tags.rs"]
+mod tags;
+
+/// `VICTORY_TABLE_STORE_AHEAD=1` (runtime, off by default; turns the tag probe on too): a look-up that misses asks
+/// for the way the put after its stamp will take, and that put finds the oldest way in way 0's line ([`Slot::ages`]).
+/// Without it an evicting put reads the first lines of all four ways, cold unless the look-up just read them.
+///
+/// Neither changes a stamped byte: the prefetch is a hint, and which entry a put replaces only decides whether a
+/// later look-up is a hit (checked as before) or a miss (stamped again).
+#[inline]
+fn ahead() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tags_tests::TEST_AHEAD.with(std::cell::Cell::get) {
+        return on;
+    }
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        0 => init_ahead(&STATE),
+        s => s == 2,
+    }
+}
+
+#[cold]
+fn init_ahead(state: &AtomicU8) -> bool {
+    let on = std::env::var("VICTORY_TABLE_STORE_AHEAD").is_ok_and(|v| v.trim() == "1");
+    state.store(1 + u8::from(on), Relaxed);
+    on
+}
+
+#[inline]
+fn tagged() -> bool {
+    ahead() || tags::enabled()
+}
 
 /// 4-way set associativity over `2^19` total slots (131,072 sets).
 const WAYS: usize = 4;
@@ -50,6 +83,8 @@ static MAP_HITS: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("table_store.slots".to_owned(), 1u64 << log2_slots()));
+    out.push(("table_store.tags".to_owned(), u64::from(tagged())));
+    out.push(("table_store.ahead".to_owned(), u64::from(ahead())));
     out.push(("table_store.evicted".to_owned(), EVICTED.get()));
     out.push(("table_store.map_cleared".to_owned(), MAP_CLEARED.get()));
     out.push(("table_store.map_hit".to_owned(), MAP_HITS.get()));
@@ -119,9 +154,14 @@ fn init_ghost() -> Option<&'static Ghost> {
 /// Textures a slot holds.
 pub(super) const INLINE_TEX: usize = 8;
 
-#[repr(align(64))]
+/// The first line holds everything but the textures.
+#[repr(C, align(64))]
 struct Slot {
     seq: AtomicU32,
+    /// Way 0 only: a tag for each way of the set ([`tags`]).
+    tags: [AtomicU16; WAYS],
+    /// Way 0 only: the low byte of each way's `frame`, stored with it by the holder of that way's sequence.
+    ages: [AtomicU8; WAYS],
     table: AtomicU64,
     hash: AtomicU64,
     fill_gen: AtomicU64,
@@ -133,6 +173,8 @@ struct Slot {
     tex: [AtomicU64; INLINE_TEX * 2],
 }
 
+const _: () = assert!(std::mem::size_of::<Slot>() == 192 && std::mem::offset_of!(Slot, tex) == 64);
+
 impl Slot {
     /// The empty slot. Every field is zero and [`zeroed_slots`] relies on it: a field that starts non-zero must
     /// be given its value there too (the `zeroed_slots_are_empty_slots` test reads every field).
@@ -140,6 +182,8 @@ impl Slot {
     const fn new() -> Slot {
         Slot {
             seq: AtomicU32::new(0),
+            tags: [const { AtomicU16::new(tags::EMPTY) }; WAYS],
+            ages: [const { AtomicU8::new(0) }; WAYS],
             table: AtomicU64::new(0),
             hash: AtomicU64::new(0),
             fill_gen: AtomicU64::new(0),
@@ -191,6 +235,15 @@ static SLOT_LEN: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
 fn slots() -> &'static [Slot] {
+    #[cfg(test)]
+    if let n @ 1.. = tags_tests::TEST_SETS.with(std::cell::Cell::get) {
+        return &all_slots()[..n * WAYS];
+    }
+    all_slots()
+}
+
+#[inline]
+fn all_slots() -> &'static [Slot] {
     let p = SLOT_PTR.load(Acquire);
     if !p.is_null() {
         let len = SLOT_LEN.load(Relaxed);
@@ -223,10 +276,54 @@ fn zeroed_slots(n: usize) -> Box<[Slot]> {
     }
 }
 
+#[cfg(test)]
 fn set_index(table: u64) -> usize {
-    let sets = slots().len() / WAYS;
+    set_in(slots(), table)
+}
+
+#[inline]
+fn set_in(arr: &[Slot], table: u64) -> usize {
+    let sets = arr.len() / WAYS;
     let mixed = (table >> 5) ^ (table >> 22);
     ((mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 38) as usize & (sets - 1)
+}
+
+/// The tag of slot `i`; stored only while slot `i` is locked.
+#[inline]
+fn tag_at(arr: &[Slot], i: usize) -> &AtomicU16 {
+    &arr[i & !(WAYS - 1)].tags[i & (WAYS - 1)]
+}
+
+/// The low byte of slot `i`'s frame; stored only while slot `i` is locked.
+#[inline]
+fn age_at(arr: &[Slot], i: usize) -> &AtomicU8 {
+    &arr[i & !(WAYS - 1)].ages[i & (WAYS - 1)]
+}
+
+/// Frames a way may be newer than the put that looks at it (a stamp that waited) and still count as new.
+const NEWER: u8 = 16;
+
+/// The way of the oldest frame, from way 0's line alone: the choice of [`victim`] in a full set while the ways'
+/// frames lie within `frame - 239..=frame + 16`. Past that an old way can pass for a new one and be kept longer.
+#[inline]
+fn oldest_way(arr: &[Slot], base: usize, frame: u64) -> usize {
+    let now = (frame as u8).wrapping_add(NEWER);
+    let mut oldest = (base, 0);
+    for i in base..base + WAYS {
+        let age = now.wrapping_sub(age_at(arr, i).load(Relaxed));
+        if age > oldest.1 {
+            oldest = (i, age);
+        }
+    }
+    oldest.0
+}
+
+/// Asks for the way a put of a table that is not in the set will take: an empty one, else the oldest.
+#[inline]
+fn pull_victim(arr: &[Slot], table: u64, frame: u64) {
+    let base = set_in(arr, table) * WAYS;
+    let empty = (base..base + WAYS).find(|&i| tag_at(arr, i).load(Relaxed) == tags::EMPTY);
+    crate::list::prefetch_line(&arr[empty.unwrap_or_else(|| oldest_way(arr, base, frame))]);
 }
 
 /// Where an entry was read from (to refresh or drop exactly that one).
@@ -236,12 +333,15 @@ pub(super) enum Home {
     Map,
 }
 
-/// The entry and `fill_gen` of `table`, if stored and read whole.
-pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
-    let base = set_index(table) * WAYS;
-    let arr = slots();
-    for way in 0..WAYS {
-        let i = base + way;
+/// The entry of `table` in the slots of `arr`; `tagged` looks only at ways whose tag matches.
+#[inline]
+fn get_slot(arr: &[Slot], table: u64, tagged: bool) -> Option<(Entry, u64, Home)> {
+    let base = set_in(arr, table) * WAYS;
+    let tag = tags::of(table);
+    for i in base..base + WAYS {
+        if tagged && tag_at(arr, i).load(Relaxed) != tag {
+            continue;
+        }
         let s = &arr[i];
         let s1 = s.seq.load(Acquire);
         if s1 & 1 == 0 && s.table.load(Relaxed) == table {
@@ -265,6 +365,14 @@ pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
                 return Some((e, fill_gen, Home::Slot(i, s1)));
             }
         }
+    }
+    None
+}
+
+/// The entry and `fill_gen` of `table`, if stored and read whole.
+pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
+    if let found @ Some(_) = get_slot(slots(), table, tagged()) {
+        return found;
     }
     if let Some(shard) = maps::maybe(table) {
         let found = shard.map.lock().as_ref().and_then(|m| m.get(&table)).map(|(e, fg)| {
@@ -293,6 +401,9 @@ pub(super) fn get_with_fill(table: u64) -> Option<(Entry, u64, Home)> {
     {
         GHOST_HIT.add(1);
     }
+    if ahead() {
+        pull_victim(slots(), table, crate::frame::current());
+    }
     None
 }
 
@@ -306,14 +417,7 @@ pub(super) fn get(table: u64) -> Option<(Entry, Home)> {
 /// from `home`; skipped when the slot moved on or is busy.
 pub(super) fn refresh(table: u64, home: Home, e: &Entry) {
     match home {
-        Home::Slot(i, s1) => {
-            let s = &slots()[i];
-            if s.try_lock_at(s1) {
-                s.meaning_gen.store(e.meaning_gen, Relaxed);
-                s.frame.store(e.frame, Relaxed);
-                s.unlock(s1);
-            }
-        }
+        Home::Slot(i, s1) => refresh_slot(slots(), i, s1, e, ahead()),
         Home::Map => {
             if let Some(shard) = maps::maybe(table)
                 && let Some((m, _)) = shard.map.lock().as_mut().and_then(|m| m.get_mut(&table))
@@ -325,45 +429,94 @@ pub(super) fn refresh(table: u64, home: Home, e: &Entry) {
     }
 }
 
+fn refresh_slot(arr: &[Slot], i: usize, s1: u32, e: &Entry, aged: bool) {
+    let s = &arr[i];
+    if s.try_lock_at(s1) {
+        s.meaning_gen.store(e.meaning_gen, Relaxed);
+        s.frame.store(e.frame, Relaxed);
+        if aged {
+            age_at(arr, i).store(e.frame as u8, Relaxed);
+        }
+        s.unlock(s1);
+    }
+}
+
 /// Drops the entry read from `home`.
 pub(super) fn remove(table: u64, home: Home) {
     match home {
-        Home::Slot(i, s1) => {
-            let s = &slots()[i];
-            if s.try_lock_at(s1) {
-                s.table.store(0, Relaxed);
-                s.unlock(s1);
-            }
-        }
+        Home::Slot(i, s1) => remove_slot(slots(), i, s1, tagged()),
         Home::Map => maps::remove(table),
+    }
+}
+
+fn remove_slot(arr: &[Slot], i: usize, s1: u32, tagged: bool) {
+    let s = &arr[i];
+    if s.try_lock_at(s1) {
+        s.table.store(0, Relaxed);
+        if tagged {
+            tag_at(arr, i).store(tags::EMPTY, Relaxed);
+        }
+        s.unlock(s1);
     }
 }
 
 /// Stores `e` and `fill_gen` for `table` into the 4-way set (or map shard).
 pub(super) fn put_with_fill(table: u64, e: Entry, fill_gen: u64) {
-    let base = set_index(table) * WAYS;
-    let arr = slots();
     if e.tex.len() > INLINE_TEX {
         // Clear any inline slot for this table before spilling into the map.
-        for way in 0..WAYS {
-            let s = &arr[base + way];
-            if s.table.load(Relaxed) == table
-                && let Some(k) = s.lock()
-            {
-                if s.table.load(Relaxed) == table {
-                    s.table.store(0, Relaxed);
-                }
-                s.unlock(k);
-            }
-        }
+        forget_slots(slots(), table, tagged());
         if maps::insert(table, (e, fill_gen)) {
             MAP_CLEARED.add(1);
         }
         return;
     }
+    put_slot_aged(slots(), table, &e, fill_gen, tagged(), ahead());
+}
+
+fn forget_slots(arr: &[Slot], table: u64, tagged: bool) {
+    let base = set_in(arr, table) * WAYS;
+    for i in base..base + WAYS {
+        if tagged && tag_at(arr, i).load(Relaxed) != tags::of(table) {
+            continue;
+        }
+        let s = &arr[i];
+        if s.table.load(Relaxed) == table
+            && let Some(k) = s.lock()
+        {
+            if s.table.load(Relaxed) == table {
+                s.table.store(0, Relaxed);
+                if tagged {
+                    tag_at(arr, i).store(tags::EMPTY, Relaxed);
+                }
+            }
+            s.unlock(k);
+        }
+    }
+}
+
+/// What [`victim`] answers when the set holds `table` or has an empty way, reading only the ways the tags name;
+/// `None` = the frames must be compared.
+fn tagged_victim(arr: &[Slot], base: usize, table: u64) -> Option<usize> {
+    let tag = tags::of(table);
+    let mut empty = None;
+    for i in base..base + WAYS {
+        let t = tag_at(arr, i).load(Relaxed);
+        let s = &arr[i];
+        if t == tag {
+            if s.seq.load(Relaxed) & 1 == 0 && s.table.load(Relaxed) == table {
+                return Some(i);
+            }
+        } else if t == tags::EMPTY && empty.is_none() && s.seq.load(Relaxed) & 1 == 0 {
+            empty = Some(i);
+        }
+    }
+    empty
+}
+
+/// The way of the set that holds `table`, else an empty one, else the one of the oldest frame.
+fn victim(arr: &[Slot], base: usize, table: u64) -> Option<usize> {
     let mut victim: Option<(usize, u64)> = None;
-    for way in 0..WAYS {
-        let i = base + way;
+    for i in base..base + WAYS {
         let s = &arr[i];
         if s.seq.load(Relaxed) & 1 != 0 {
             continue;
@@ -380,20 +533,34 @@ pub(super) fn put_with_fill(table: u64, e: Entry, fill_gen: u64) {
             victim = Some((i, key));
         }
     }
-    if let Some((i, _)) = victim {
-        let s = &arr[i];
-        if let Some(k) = s.lock() {
-            let was = s.table.load(Relaxed);
-            if was != 0 && was != table {
-                EVICTED.add(1);
-                if let Some(g) = ghost() {
-                    g.insert(was);
-                    GHOST_SET.add(1);
-                }
+    victim.map(|(i, _)| i)
+}
+
+/// `aged` (with `tagged` only): a full set gives up its [`oldest_way`]; a busy one falls back to [`victim`].
+#[inline]
+fn put_slot_aged(arr: &[Slot], table: u64, e: &Entry, fill_gen: u64, tagged: bool, aged: bool) {
+    let base = set_in(arr, table) * WAYS;
+    let mut chosen = if tagged { tagged_victim(arr, base, table) } else { None };
+    if aged && chosen.is_none() {
+        chosen = Some(oldest_way(arr, base, e.frame)).filter(|&i| arr[i].seq.load(Relaxed) & 1 == 0);
+    }
+    let Some(i) = chosen.or_else(|| victim(arr, base, table)) else { return };
+    let s = &arr[i];
+    if let Some(k) = s.lock() {
+        let was = s.table.load(Relaxed);
+        if was != 0 && was != table {
+            EVICTED.add(1);
+            if let Some(g) = ghost() {
+                g.insert(was);
+                GHOST_SET.add(1);
             }
-            s.write(table, &e, fill_gen);
-            s.unlock(k);
         }
+        s.write(table, e, fill_gen);
+        if tagged {
+            tag_at(arr, i).store(tags::of(table), Relaxed);
+            age_at(arr, i).store(e.frame as u8, Relaxed);
+        }
+        s.unlock(k);
     }
 }
 
@@ -405,9 +572,11 @@ pub(super) fn put(table: u64, e: Entry) {
 /// Empties the store (tests).
 #[cfg(test)]
 pub(super) fn clear() {
-    for s in slots() {
+    let arr = slots();
+    for (i, s) in arr.iter().enumerate() {
         if let Some(k) = s.lock() {
             s.table.store(0, Relaxed);
+            tag_at(arr, i).store(tags::EMPTY, Relaxed);
             s.fill_gen.store(0, Relaxed);
             s.unlock(k);
         }
@@ -417,142 +586,14 @@ pub(super) fn clear() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::table_shared::{counts_for_tests as counts, ensure, Entry, Tex};
-    use super::*;
-    use crate::descriptor::View;
-
-    struct Tables {
-        mem: Vec<[u32; 8]>,
-        slots: usize,
-    }
-
-    impl Tables {
-        fn new(n: usize, slots: usize) -> Self {
-            let stride = slots + 2;
-            let t = Tables { mem: vec![[0u32; 8]; n * stride + 2], slots };
-            for k in 0..n {
-                for i in 0..slots {
-                    crate::descriptor::test_record(t.slot(k, i), View::Constant(0x100 * (i as u64 + 1), 0x40 + i as u32));
-                }
-                t.word(k, slots + 1)[0] = 0x3f80_0000;
-            }
-            t
-        }
-        fn table(&self, k: usize) -> u64 {
-            ((self.mem.as_ptr() as u64 + 31) & !31) + (k * (self.slots + 2) * 32) as u64
-        }
-        fn slot(&self, k: usize, i: usize) -> u64 {
-            self.table(k) + i as u64 * 32
-        }
-        fn word(&self, k: usize, i: usize) -> &mut [u32; 8] {
-            unsafe { &mut *(self.slot(k, i) as *mut [u32; 8]) }
-        }
-    }
-
-    fn delta(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
-        [b[0] - a[0], b[1] - a[1], b[2] - a[2], b[3] - a[3]]
-    }
-
-    #[test]
-    fn store_invalidates_precisely_and_survives_threads() {
-        let _serial = crate::test_serial::lock();
-        clear();
-        let t = Tables::new(64, 6);
-        for k in 0..64 {
-            ensure(t.table(k));
-        }
-        t.word(3, 2)[3] = 0;
-        let c = counts();
-        for k in 0..64 {
-            ensure(t.table(k));
-        }
-        assert_eq!(delta(c, counts()), [63, 0, 1, 0]);
-        assert_ne!(t.word(3, 2)[3], 0, "restamped");
-        super::super::table_cache::bump_range(t.table(9), t.table(9) + 64);
-        let c = counts();
-        ensure(t.table(3));
-        assert_eq!(delta(c, counts()), [1, 0, 0, 0]);
-        super::super::table_cache::bump_generation();
-        let c = counts();
-        for k in 0..64 {
-            ensure(t.table(k));
-        }
-        assert_eq!(delta(c, counts()), [0, 0, 0, 64]);
-        let c = counts();
-        std::thread::scope(|s| {
-            for _ in 0..5 {
-                s.spawn(|| {
-                    for _ in 0..50 {
-                        for k in 0..64 {
-                            ensure(t.table(k));
-                        }
-                    }
-                });
-            }
-        });
-        assert_eq!(delta(c, counts())[0], 5 * 50 * 64);
-    }
-
-    #[test]
-    fn store_big_entries_and_stale_homes() {
-        let _serial = crate::test_serial::lock();
-        clear();
-        let big = |n: usize| Entry {
-            hash: 7,
-            len: 3,
-            max: 9,
-            meaning_gen: 5,
-            frame: 2,
-            tex: (0..n).map(|i| Tex { key: 0x1000 * (i + 1), epoch: i as u32, volatile: i % 2 == 0 }).collect(),
-        };
-        for n in [0usize, 3, INLINE_TEX, INLINE_TEX + 5] {
-            put_with_fill(0x7000_0000, big(n), 42);
-            let (e, fg, home) = get_with_fill(0x7000_0000).expect("stored");
-            assert_eq!((e.hash, e.len, e.max, e.meaning_gen, e.frame, e.tex.len(), fg), (7, 3, 9, 5, 2, n, 42));
-            let mut f = e.clone();
-            f.frame = 9;
-            refresh(0x7000_0000, home, &f);
-            let (e, _, home) = get_with_fill(0x7000_0000).unwrap();
-            assert_eq!(e.frame, 9);
-            remove(0x7000_0000, home);
-            assert!(get_with_fill(0x7000_0000).is_none());
-        }
-        put(0x7100_0000, big(1));
-        let (_, old) = get(0x7100_0000).unwrap();
-        put(0x7100_0000, big(2));
-        remove(0x7100_0000, old);
-        assert_eq!(get(0x7100_0000).unwrap().0.tex.len(), 2);
-    }
-
-    #[test]
-    fn four_way_sets_absorb_collisions_and_evict_oldest_fifth() {
-        let _serial = crate::test_serial::lock();
-        clear();
-        let entry = |frame| Entry { hash: 1, len: 4, max: 8, meaning_gen: 0, frame, tex: Default::default() };
-        let tables: Vec<u64> = (0..8500u64).map(|k| 0x7f00_0000_0000 + k * 0x340 + 0x20).collect();
-        for &t in &tables {
-            put(t, entry(1));
-        }
-        let kept = tables.iter().filter(|&&t| get(t).is_some()).count();
-        assert!(kept >= 8450, "4-way kept {kept} of {}", tables.len());
-        clear();
-        let target_set = set_index(0x7f10_0000_0000);
-        let colliding: Vec<u64> = (0u64..).map(|k| 0x7f10_0000_0000 + k * 0x20).filter(|&t| set_index(t) == target_set).take(5).collect();
-        let before = EVICTED.get();
-        for (idx, &t) in colliding[..4].iter().enumerate() {
-            put(t, entry(10 + idx as u64));
-        }
-        assert_eq!(EVICTED.get(), before, "4 colliding entries fit in one 4-way set without eviction");
-        assert!(colliding[..4].iter().all(|&t| get(t).is_some()));
-        // 5th colliding key evicts the oldest-frame entry (colliding[0] with frame=10).
-        put(colliding[4], entry(20));
-        assert_eq!(EVICTED.get(), before + 1);
-        assert!(get(colliding[0]).is_none());
-        assert!(colliding[1..].iter().all(|&t| get(t).is_some()));
-    }
-}
+#[path = "table_store_ensure_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "table_store_tests.rs"]
 mod store_tests;
+#[cfg(test)]
+#[path = "table_store_tags_tests.rs"]
+mod tags_tests;
+#[cfg(test)]
+pub(in crate::list) use tags_tests::{test_evicted, test_mode};

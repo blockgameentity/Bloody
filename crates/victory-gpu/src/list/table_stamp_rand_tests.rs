@@ -78,7 +78,7 @@ impl Drop for ModeGuard {
         heap_roots::test_range(0, 0);
         heap_transient::reset();
         table_fill::clear();
-        table_store::clear();
+        table_store::test_mode(None, 0);
         stamp_memo::clear();
     }
 }
@@ -291,5 +291,28 @@ fn fast_table_stamp_matches_reference_bytes_randomized() {
     let actual_o = run_stream(&page, true, (0, 0), 0xa409_3822_299f_31d0, 120);
     for (i, (a, e)) in actual_o.iter().zip(&expected_o).enumerate() {
         assert_eq!(a, e, "outside-heap mismatch at step {i}");
+    }
+}
+
+/// `VICTORY_TABLE_STORE_AHEAD`: eight tables share one four-way set, so stamps evict each other's entries all the
+/// time; the tables hold the bytes the reference path writes, as they do with the old replacement.
+#[test]
+fn store_ahead_matches_reference_bytes_under_eviction() {
+    let _serial = crate::test_serial::lock();
+    let _guard = ModeGuard;
+    let page = LowPage::new(0x7b_4000_0000, TABLES * TABLE_STRIDE * 32 + 4096);
+    let heap = (page.base, page.base + (TABLES * TABLE_STRIDE * 32) as u64);
+    for seed in [0x082e_fa98_ec4e_6c89, 0x4528_21e6_38d0_1377, 0xbe54_66cf_34e9_0c6c] {
+        let expected = run_stream(&page, false, heap, seed, 240);
+        for ahead in [false, true] {
+            table_store::test_mode(Some(ahead), 1);
+            let before = table_store::test_evicted();
+            let actual = run_stream(&page, true, heap, seed, 240);
+            assert!(table_store::test_evicted() > before, "nothing was evicted (ahead {ahead})");
+            assert_eq!(actual.len(), expected.len());
+            for (i, (a, e)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, e, "seed {seed:#x} ahead {ahead}: mismatch at step {i}");
+            }
+        }
     }
 }

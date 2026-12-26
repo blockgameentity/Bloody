@@ -224,3 +224,6 @@ pub(super) fn cool() {
         std::hint::black_box(sum);
     });
 }
+
+#[path = "stamp_memo_cost.rs"]
+mod cost;

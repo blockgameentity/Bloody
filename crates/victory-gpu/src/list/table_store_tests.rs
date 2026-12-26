@@ -7,7 +7,7 @@ use super::super::table_shared::{Entry, Tex};
 use super::*;
 
 /// An entry every field of which follows from `(table, ver)`, so a read that mixes two versions is visible.
-fn entry_of(table: u64, ver: u64, n: usize) -> (Entry, u64) {
+pub(super) fn entry_of(table: u64, ver: u64, n: usize) -> (Entry, u64) {
     let e = Entry {
         hash: table ^ ver.rotate_left(17),
         len: ver as u16,
@@ -26,7 +26,7 @@ fn entry_of(table: u64, ver: u64, n: usize) -> (Entry, u64) {
 }
 
 /// Panics unless `e` is exactly the entry `entry_of` makes for `(table, e.frame)` with `e.tex.len()` textures.
-fn assert_whole(table: u64, e: &Entry, fill_gen: u64) {
+pub(super) fn assert_whole(table: u64, e: &Entry, fill_gen: u64) {
     let (want, want_fill) = entry_of(table, e.frame, e.tex.len());
     assert_eq!(
         (e.hash, e.len, e.max, e.meaning_gen, fill_gen),
@@ -144,6 +144,7 @@ fn zeroed_slots_are_empty_slots() {
         assert!(
             all.iter().all(|a| a.load(Relaxed) == 0)
                 && s.tex.iter().all(|a| a.load(Relaxed) == 0)
+                && s.tags.iter().all(|a| a.load(Relaxed) == tags::EMPTY)
                 && s.seq.load(Relaxed) == 0
         );
     }

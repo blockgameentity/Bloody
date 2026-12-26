@@ -19,6 +19,9 @@ use rustc_hash::FxHashMap;
 
 use super::stamp::Stamp;
 
+#[path = "table_slow_ahead.rs"]
+mod slow_ahead;
+
 /// Monotonic generation: one step per logged write.
 static TABLE_STAMP_GEN: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(1));
 
@@ -422,7 +425,10 @@ pub(crate) fn stamp_table_with_fill(
                     None
                 };
                 let mut skipped_tagged = 0u64;
-                for &idx in slow_slice {
+                // SAFETY: every index is below `stats.scanned_len <= max_slots`, readable (`max_slots_at`).
+                let ahead = unsafe { slow_ahead::Ahead::begin(table_host, slow_slice) };
+                for (n, &idx) in slow_slice.iter().enumerate() {
+                    ahead.step(n);
                     let slot_addr = table_host + u64::from(idx) * 32;
                     // SAFETY: `idx < stats.scanned_len <= max_slots`.
                     let words = unsafe { (slot_addr as *const [u32; 3]).read_unaligned() };
