@@ -67,10 +67,10 @@ impl Policy {
         self.slot(request).map_or(*request, |_| slab::request(request))
     }
 
-    /// `VICTORY_IMAGE_SLABS=1` turns [`Policy::slabs`] on. The images then need about half the bytes and would
+    /// [`Policy::slabs`] is on unless `VICTORY_IMAGE_SLABS=0`. The images then need about half the bytes and would
     /// never leave the large first blocks, so small ones start at 1 GiB unless `_SMALL_AFTER_MIB` says otherwise.
     pub fn with_slabs(self, value: Option<&str>) -> Policy {
-        if value.is_none_or(|v| v.trim() != "1") {
+        if value.is_some_and(|v| v.trim() == "0") {
             return self;
         }
         let after = if self.after == Policy::DEFAULT.after { 1024 * MIB } else { self.after };

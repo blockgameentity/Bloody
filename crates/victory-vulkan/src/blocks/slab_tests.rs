@@ -48,11 +48,12 @@ fn only_a_small_loosely_aligned_optimal_image_takes_a_slot() {
     assert_eq!(slot_size(&request(u64::MAX, 1)), None);
     assert_eq!(slot_size(&Request { kind: Kind::Linear, ..request(4096, 1024) }), None);
     assert_eq!(slot_size(&Request { dedicated_allocation: true, ..request(4096, 1024) }), None);
-    assert_eq!(Policy::DEFAULT.slot(&request(4096, 1024)), None, "off by default");
-    let on = Policy::DEFAULT.with_slabs(Some("1"));
+    assert_eq!(Policy::DEFAULT.slot(&request(4096, 1024)), None, "a bare policy has none");
+    let on = Policy::DEFAULT.with_slabs(None);
     assert_eq!((on.slabs, on.after), (true, 1 << 30));
     assert_eq!(Policy { after: 7, ..Policy::DEFAULT }.with_slabs(Some("1")).after, 7, "a limit that was set stays");
-    for off in [None, Some(""), Some("0"), Some("yes")] {
+    assert_eq!(Policy::DEFAULT.with_slabs(Some("1")), on);
+    for off in [Some("0"), Some(" 0 ")] {
         assert_eq!(Policy::DEFAULT.with_slabs(off), Policy::DEFAULT, "{off:?}");
     }
 }

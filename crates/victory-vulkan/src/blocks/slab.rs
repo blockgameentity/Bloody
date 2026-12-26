@@ -1,4 +1,4 @@
-//! Several small images in one 64 KiB class (`VICTORY_IMAGE_SLABS=1`, off by default).
+//! Several small images in one 64 KiB class (`VICTORY_IMAGE_SLABS`, on by default; `=0` = whole classes).
 //!
 //! The pool gives every image whole 64 KiB classes, and the title streams tens of thousands of textures
 //! of 64x64 to 256x256 texels: nine of ten need under 52 KiB, a 128x128 BC1 with its mips 12 KiB. At
