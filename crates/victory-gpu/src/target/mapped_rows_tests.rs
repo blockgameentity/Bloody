@@ -57,3 +57,23 @@ fn padded_rows_are_written_packed_and_at_their_own_height() {
         assert_eq!(end.rect, (0, last_row * block, w, h - last_row * block));
     }
 }
+
+/// 256 wide R8: packed rows, so only the place of mip 0 is in question.
+#[test]
+fn mip_0_behind_the_smaller_mips_is_found_there() {
+    let _serial = crate::test_serial::lock();
+    for (format, w, h) in [(61, 256, 64), (28, 70, 33)] {
+        let c = case(format, w, h, 4, 1);
+        let mip0 = c.level(0, 0);
+        assert!(c.at(0, 0, 0, 0) > 0, "not at the start");
+        let up = crate::target::made::linear_mip0(c.memory.as_ptr(), &c.desc, mip0.len() as u64);
+        assert!(up.as_deref() == Some(&mip0[..]), "upload");
+        let placed = crate::target::detile::detile_placed_cpu(
+            c.memory.as_ptr() as u64, &c.desc, c.d, mip0.len() as u64, 0, 0,
+        );
+        assert!(placed.mip0.flatten().as_deref() == Some(&mip0[..]), "placed upload");
+        let at = c.at(0, 0, 9, 7);
+        let one = write(&c.desc, &c.d, &c.memory, Some((at, at))).unwrap();
+        assert_eq!((one.rect, &*one.rows), ((0, 7, w, 1), &mip0[..]));
+    }
+}

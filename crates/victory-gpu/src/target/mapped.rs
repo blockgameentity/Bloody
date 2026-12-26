@@ -90,7 +90,7 @@ pub(crate) fn note_mapped(key: usize) -> bool {
 /// image the GPU wrote, which a title maps to read back.
 pub(crate) fn note_map(key: usize, desc: &ResourceDesc) {
     // Mapped before the record is looked up: an upload that ends meanwhile sees one or the other.
-    if !note_mapped(key) || desc.gpu_writable() || !packed(desc) {
+    if !note_mapped(key) || desc.gpu_writable() || !linear(desc) {
         return;
     }
     let Some((start, end)) = super::made::span_of(key) else { return };
@@ -177,14 +177,12 @@ fn linear(desc: &ResourceDesc) -> bool {
 }
 
 /// Whether the memory starts with mip 0 as the packed rows an upload takes (`made::linear_mip0`
-/// has nothing to do). Linear mips lie smallest first, so mip 0 is at the start only when alone.
+/// has nothing to do).
 fn packed(desc: &ResourceDesc) -> bool {
     crate::resource::texture_layout(desc).is_none_or(|t| {
         t.planes.len() == 1
             && t.planes[0].layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
-            && t.planes[0].layout.mips.first().is_some_and(|m| {
-                m.offset == 0 && m.pitch == m.width && m.rows == m.height && m.depth <= 1
-            })
+            && super::detile::starts_packed(&t.planes[0].layout)
     })
 }
 
@@ -264,15 +262,13 @@ impl Upload {
             s.try_lock().is_none_or(|s| s.written.is_some_and(|at| at >= self.begun))
         });
         let bytes = self.bytes.filter(|_| alone && !crossed);
-        if bytes.is_some() || packed(&self.desc) {
-            insert(map, self.key, Shadow::new(self.start, self.len, &self.desc, bytes));
-        }
+        insert(map, self.key, Shadow::new(self.start, self.len, &self.desc, bytes));
     }
 }
 
 /// `key` was handed an image filled earlier for another address: what the memory held then is not known.
 pub(super) fn reused(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
-    if is_mapped(key) && packed(desc) {
+    if is_mapped(key) && linear(desc) {
         unknown(key, start, len, desc);
     }
 }

@@ -104,6 +104,12 @@ impl<'a> TextureLayout<'a> {
     }
 }
 
+/// Whether the memory of a linear layout starts with mip 0 as packed rows. Linear mips lie smallest
+/// first, so with more than one mip 0 is not at the start.
+pub(super) fn starts_packed(layout: &victory_formats::texture::Layout) -> bool {
+    layout.mips.first().is_none_or(|m| m.offset == 0 && m.pitch == m.width && m.rows == m.height && m.depth <= 1)
+}
+
 /// Returns `true` when `addr` lives in a Write-Combining or Uncached guest
 /// memory reservation where scalar/strided CPU reads are severely penalized.
 #[inline]
@@ -251,11 +257,7 @@ pub(super) fn detile_placed_with_layout(
     };
     let layout = &texture.planes[0].layout;
     let is_linear = layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR;
-    let needs_detile_mip0 = !is_linear
-        || layout
-            .mips
-            .first()
-            .is_some_and(|m| m.pitch != m.width || m.rows != m.height || m.depth > 1);
+    let needs_detile_mip0 = !is_linear || !starts_packed(layout);
 
     // Fast path: single-mip, single-layer tightly packed linear 1D/2D texture needs no detiling.
     if base == 0 && !has_rest && !needs_detile_mip0 {

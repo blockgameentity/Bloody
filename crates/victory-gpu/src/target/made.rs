@@ -14,7 +14,7 @@ use crate::resource::ResourceDesc;
 
 /// Mip 0 of a texture in title memory at `ptr`, as packed rows: the
 /// description's swizzle detiled ([`crate::resource::texture_layout`]), or
-/// `None` when the memory is already linear (or the layout is one this
+/// `None` when the memory already starts with those rows (or the layout is one this
 /// cannot walk), in which case the bytes are uploaded as they are.
 ///
 /// A texture the title streams into its tiled heap is in the console's
@@ -25,9 +25,7 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
     let layout = &texture.planes[0].layout;
     let mip = layout.mips.first()?;
     if layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
-        && mip.pitch == mip.width
-        && mip.rows == mip.height
-        && mip.depth <= 1
+        && super::detile::starts_packed(layout)
     {
         return None;
     }

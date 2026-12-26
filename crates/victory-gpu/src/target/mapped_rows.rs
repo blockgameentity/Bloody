@@ -1,7 +1,7 @@
 //! Which rows of a mapped texture's image to write from a copy of its memory ([`super::refresh_mapped`]).
 //! No device here: the arithmetic is unit-tested.
 //!
-//! The console pads a linear row to 256 bytes; an upload takes packed rows.
+//! The console pads a linear row to 256 bytes and stores the smallest mip first; an upload takes packed rows.
 
 use std::borrow::Cow;
 
@@ -22,6 +22,7 @@ pub(super) struct Write<'a> {
 
 /// Where a level's rows lie in the memory.
 struct Place {
+    start: usize,
     row: usize,
     pitch: usize,
     rows: usize,
@@ -29,11 +30,11 @@ struct Place {
 
 impl Place {
     fn end(&self) -> usize {
-        self.pitch * (self.rows - 1) + self.row
+        self.start + self.pitch * (self.rows - 1) + self.row
     }
 
     fn packed<'a>(&self, memory: &'a [u8]) -> Cow<'a, [u8]> {
-        let level = &memory[..self.end()];
+        let level = &memory[self.start..self.end()];
         if self.pitch == self.row {
             return Cow::Borrowed(level);
         }
@@ -46,7 +47,7 @@ fn place(desc: &ResourceDesc, d: &Description) -> Option<Place> {
     let row = usize::try_from(byte_size(d.format, d.width, 1)?).ok().filter(|&r| r > 0)?;
     let rows = byte_size(d.format, d.width, d.height)? as usize / row;
     let Some(texture) = crate::resource::texture_layout(desc) else {
-        return Some(Place { row, pitch: row, rows });
+        return Some(Place { start: 0, row, pitch: row, rows });
     };
     let [plane] = texture.planes.as_slice() else { return None };
     let element = plane.layout.desc.element_bytes as usize;
@@ -55,7 +56,7 @@ fn place(desc: &ResourceDesc, d: &Description) -> Option<Place> {
         && m.width as usize * element == row
         && m.height as usize == rows
         && m.pitch >= m.width;
-    fits.then_some(Place { row, pitch: m.pitch as usize * element, rows })
+    fits.then_some(Place { start: m.offset as usize, row, pitch: m.pitch as usize * element, rows })
 }
 
 /// What to write of `memory` when its bytes `changed.0..=changed.1` are new (`None`: all are), or
@@ -70,13 +71,13 @@ pub(super) fn write<'a>(
         return None;
     }
     let p = place(desc, d).filter(|p| p.rows > 0 && p.end() <= memory.len())?;
-    let (first, last) = changed.unwrap_or((0, p.end() - 1));
-    if last >= p.pitch * p.rows {
+    let (first, last) = changed.unwrap_or((p.start, p.end() - 1));
+    if first < p.start || last >= p.start + p.pitch * p.rows {
         return None;
     }
     // In rows of blocks, then in texels: a compressed row is 4 texels high.
     let block = d.height.div_ceil(p.rows as u32).max(1);
-    let (top, bottom) = ((first / p.pitch) as u32, (last / p.pitch) as u32 + 1);
+    let (top, bottom) = (((first - p.start) / p.pitch) as u32, ((last - p.start) / p.pitch) as u32 + 1);
     let y = top * block;
     let rect = (0, y, d.width, ((bottom - top) * block).min(d.height - y));
     Some(Write { rect, rows: p.packed(memory) })
