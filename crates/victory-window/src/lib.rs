@@ -64,6 +64,7 @@ impl Handles {
     }
 }
 
+mod fit;
 pub mod keys;
 pub mod progress;
 pub mod title;

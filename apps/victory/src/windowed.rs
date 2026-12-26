@@ -256,7 +256,11 @@ pub fn host(main: Main) -> Hosted {
     crate::thread_roles::present();
     let slot = Arc::new(Mutex::new(Some(main)));
     let taken = Arc::clone(&slot);
-    let hosted = title::host(title::Options::default(), move || {
+    let options = title::Options {
+        output: victory_core::output::asked(),
+        ..title::Options::default()
+    };
+    let hosted = title::host(options, move || {
         taken.lock().take().map(|m| m.join())
     });
     match hosted {

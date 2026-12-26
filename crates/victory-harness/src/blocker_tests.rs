@@ -128,3 +128,19 @@ fn nothing_to_analyse_says_how_to_get_it() {
     assert!(b.lines().join("\n").contains("VICTORY_PASS_TARGETS=1"));
     assert!(b.json().contains("\"first_empty\":null"));
 }
+
+#[test]
+fn the_chain_takes_the_aspect_of_the_presented_target() {
+    let chain = |md: &str, dump: Option<&str>| -> Vec<usize> {
+        Blocker::build(Some(md), dump, None, &names()).chain.iter().map(|l| l.row.idx).collect()
+    };
+    // A square atlas above the size threshold, beside the 3840x2160 frame.
+    let atlas = MD.replace("128x128", "4096x4096");
+    assert_eq!(chain(&atlas, Some(DUMP)), vec![6, 81, 100, 102, 127, 140]);
+    // The same frame at 3440x1440: the 16:9 target left over (#140) is off the chain.
+    let wide_md = atlas.replace("2560x1440", "3440x1440");
+    let wide_dump = DUMP.replace("3840x2160", "3440x1440");
+    assert_eq!(chain(&wide_md, Some(&wide_dump)), vec![6, 81, 100, 102, 127]);
+    // No dump names the presented target: size alone decides.
+    assert_eq!(chain(&wide_md, None), vec![5, 6, 81, 100, 102, 127, 140]);
+}

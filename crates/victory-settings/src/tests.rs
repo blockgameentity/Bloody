@@ -397,3 +397,12 @@ fn output_device_row_cycles_through_run_time_devices_and_persists() {
         MenuAction::AppliedLive { key: "VICTORY_AUDIO_DEVICE", value: "default".to_owned() }
     );
 }
+
+#[test]
+fn output_choices_are_sizes_the_switch_accepts() {
+    let meta = crate::registry::meta_for(victory_core::output::VAR).expect("listed");
+    assert_eq!(victory_core::output::parse_switch(Some(meta.default)), Ok(None));
+    for c in meta.values.iter().filter(|c| c.value != meta.default) {
+        assert!(matches!(victory_core::output::parse_switch(Some(c.value)), Ok(Some(_))), "{}", c.value);
+    }
+}

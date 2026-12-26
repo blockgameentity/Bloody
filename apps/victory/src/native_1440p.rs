@@ -36,7 +36,7 @@ fn same(bytes: &[u8], hash: &str) -> bool {
 pub(super) const RETAIL_BUILD: &str = "4b1a9744c15d0a5c2630f542452b4f81";
 pub(super) const WIDTH: u32 = 2560;
 pub(super) const HEIGHT: u32 = 1440;
-const SDR_MODE: u32 = 0x0615_c100;
+pub(super) const SDR_MODE: u32 = 0x0615_c100;
 const STOCK_SDR_MODE: &str = "3cfaa02be09972a0a5016a02ebb883f8";
 const LEGACY_UI_WIDTH: u32 = 3840;
 const LEGACY_UI_HEIGHT: u32 = 2160;
@@ -44,7 +44,7 @@ const LEGACY_UI_HEIGHT: u32 = 2160;
 /// 0x4000000`, the Series X value (Series S: `0x5200000`, picked by
 /// `cmovne` on the title's Series S check).
 const UI_POOL: u32 = 0x0247_ad4a;
-const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
+pub(super) const TEMPORAL_SCALE: u32 = 0x028f_1e7e;
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
 /// last store of the video block and the `vzeroupper` after it (11 bytes).

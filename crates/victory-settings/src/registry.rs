@@ -155,6 +155,18 @@ pub static REGISTRY: &[SettingMeta] = &[
         default: "native",
         apply: Apply::Restart,
     },
+    // Read from the environment only (`victory_core::output`); it takes any WxH.
+    SettingMeta {
+        key: "VICTORY_OUTPUT",
+        label: "Native Output",
+        help: "Native 21:9 rendering. Only the VICTORY_OUTPUT=WxH environment variable is read.",
+        values: &[
+            Choice { value: "off", label: "Off" },
+            Choice { value: "3440x1440", label: "3440x1440" },
+        ],
+        default: "off",
+        apply: Apply::Restart,
+    },
     SettingMeta {
         key: "VICTORY_RAYTRACING",
         label: "Ray Tracing",

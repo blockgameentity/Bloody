@@ -182,6 +182,7 @@ pub fn run(
         boot_patch_run::apply_boot_patches(image.base(), size);
         boot_patch_run::apply_table_fill_hook(image.base(), size);
         apply_frame_rate(image.base(), size);
+        boot_patch_run::apply_ultrawide(image.base(), size, matches!(console, Console::SeriesX))?;
         run_host::write_sites(&main_image.copy_name, image.base(), size);
     }
     run_host::install_probes(image.base(), size);
@@ -468,6 +469,9 @@ fn from_hex(s: &str) -> Result<Vec<u8>> {
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(anyhow::Error::from))
         .collect()
 }
+#[cfg(test)]
+#[path = "patch_ranges_tests.rs"]
+mod patch_ranges_tests;
 #[cfg(test)]
 mod cpu_check_tests {
     use super::{SKIP_CPU_CHECK_ENV, check_cpu_features_with};

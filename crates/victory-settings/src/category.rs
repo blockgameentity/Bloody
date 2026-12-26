@@ -60,9 +60,8 @@ pub fn category_of_key(key: &str) -> Category {
         return Category::Audio;
     }
     match key {
-        "VICTORY_VSYNC" | "VICTORY_WINDOW_MODE" | "VICTORY_OUTPUT_SIZE" | "VICTORY_HDR" => {
-            Category::Display
-        }
+        "VICTORY_VSYNC" | "VICTORY_WINDOW_MODE" | "VICTORY_OUTPUT_SIZE" | "VICTORY_OUTPUT"
+        | "VICTORY_HDR" => Category::Display,
         "VICTORY_BOOT_WARM" => Category::Performance,
         "VICTORY_SKIP_MOVIE" => Category::Advanced,
         k if k.contains("DLSS")
@@ -108,6 +107,7 @@ mod tests {
         }
         assert_eq!(category_of_key("VICTORY_VOLUMETRICS"), Category::Graphics);
         assert_eq!(category_of_key("VICTORY_VSYNC"), Category::Display);
+        assert_eq!(category_of_key("VICTORY_OUTPUT"), Category::Display);
         assert_eq!(category_of_key("VICTORY_DLSS_PRESET"), Category::Graphics);
         assert_eq!(category_of_key("VICTORY_AUDIO_MASTER_VOLUME"), Category::Audio);
         assert_eq!(category_of_key("VICTORY_BOOT_WARM"), Category::Performance);

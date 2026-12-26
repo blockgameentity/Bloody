@@ -6,7 +6,8 @@
 //! `victory_gpu::pipeline::unbound`, or its first-seen "binds as no pipeline"
 //! lines, and the compile-queue depth line).
 //!
-//! The walk: take the frame-sized (>= ~1.4 MP) targets of `passes.md` in pass
+//! The walk: take the frame-sized (>= ~1.4 MP) targets of `passes.md` with the
+//! presented target's aspect (any aspect when the dump names none) in pass
 //! order -- the G-buffer, lighting, composite, post chain -- as the chain that
 //! feeds the presented image, find the first one that is ~0% non-zero after
 //! content existed upstream (or the first at all when nothing ever drew), and
@@ -114,9 +115,10 @@ impl Blocker {
             });
             return b;
         }
+        let shown = present.map(|p| (p.w, p.h)).filter(|&(w, h)| w > 0 && h > 0);
         let mut chain: Vec<Link> = rows
             .into_iter()
-            .filter(|r| r.w * r.h >= CHAIN_MIN_PIXELS && (r.w * 9).abs_diff(r.h * 16) * 33 <= r.h * 16)
+            .filter(|r| on_chain((r.w, r.h), shown))
             .map(|row| {
                 let draws = parse::match_pass(&row, &passes).map(|p| p.draws);
                 Link { row, draws }
@@ -237,6 +239,13 @@ impl Blocker {
             opt(&self.note),
         )
     }
+}
+
+/// Whether a target of `size` is on the chain that feeds a presented target of
+/// `shown`: large enough, and within 3 % of its aspect when that is known.
+fn on_chain(size: (u64, u64), shown: Option<(u64, u64)>) -> bool {
+    let (w, h) = size;
+    w * h >= CHAIN_MIN_PIXELS && shown.is_none_or(|(sw, sh)| (w * sh).abs_diff(h * sw) * 33 <= h * sw)
 }
 
 /// The first empty link after content existed upstream, else the first empty

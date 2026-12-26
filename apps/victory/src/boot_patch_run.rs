@@ -37,3 +37,28 @@ pub fn apply_table_fill_hook(base: usize, size: usize) {
         println!("table fill     +{:#x} {}: {done:?}", fill.at, fill.name);
     }
 }
+
+/// `VICTORY_OUTPUT=3440x1440` (off by default): the title renders and shows its picture at that size
+/// (`docs/ultrawide.md`). A size or a build it cannot serve ends the run: a stock 16:9 run in its
+/// place would look like a broken one.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn apply_ultrawide(base: usize, size: usize, series_x: bool) -> anyhow::Result<()> {
+    use victory_loader::ultrawide::{apply, asked};
+    let asked = asked(|name| std::env::var(name).ok(), series_x).map_err(anyhow::Error::msg)?;
+    let Some(output) = asked else {
+        return Ok(());
+    };
+    // SAFETY: the image stays mapped and nothing of it has run yet.
+    let done = unsafe { apply(base, size, output) }
+        .map_err(|why| anyhow::anyhow!("VICTORY_OUTPUT: {why}"))?;
+    println!(
+        "ultrawide      output and scene {}x{} (native, temporal pass at 1:1), {} places of the title changed, \
+         our code at {:#x}, render-target heap {} MiB",
+        output.width,
+        output.height,
+        done.sites,
+        done.block,
+        output.target_heap() >> 20
+    );
+    Ok(())
+}

@@ -32,6 +32,8 @@ pub mod logging;
 pub mod nt_copy;
 /// Page-cache drops of read-once data and the cgroup memory charge (`VICTORY_DROP_READ_CACHE`).
 pub mod pagecache;
+/// `VICTORY_OUTPUT=WxH`: the output size asked for, and the one `WxH` parser.
+pub mod output;
 /// O0.2: Lock-free Perfetto / Chrome Trace Event exporter (`VICTORY_TRACE_EXPORT`).
 pub mod perfetto;
 pub mod policy;

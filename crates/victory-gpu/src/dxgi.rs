@@ -232,6 +232,9 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
 /// once a title is seen to render for the mode it is given.
+///
+/// Not changed by `VICTORY_OUTPUT` (3440x1440): the title takes only the refresh rate from this list
+/// (+0x2481ca0), its size comes from its own preset table, which that switch rewrites.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {

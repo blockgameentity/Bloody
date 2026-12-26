@@ -11,23 +11,23 @@ use victory_settings::{Capabilities, SettingsStore};
 pub(super) const RETAIL_BUILD: &str = "4b1a9744c15d0a5c2630f542452b4f81";
 
 /// `0x546d67d`: `jne 0x546d79c` (6 bytes: `0F 85 19 01 00 00`).
-const RT_BRANCH_RVA: u32 = 0x0546_d67d;
-const RT_BRANCH_LEN: usize = 6;
+pub(super) const RT_BRANCH_RVA: u32 = 0x0546_d67d;
+pub(super) const RT_BRANCH_LEN: usize = 6;
 const STOCK_RT_BRANCH: &str = "75ae049a3ad5db1f995f159789892be1";
 
 /// `0x19445e7..0x1944619`: Series S `1024x1024` shadow/reflection target clamp (50 bytes).
-const SHADOW_BLOCK_RVA: u32 = 0x0194_45e7;
-const SHADOW_BLOCK_LEN: usize = 50;
+pub(super) const SHADOW_BLOCK_RVA: u32 = 0x0194_45e7;
+pub(super) const SHADOW_BLOCK_LEN: usize = 50;
 const STOCK_SHADOW_BLOCK: &str = "7aea1e3b4101f41204bd06b4a24f5e5c";
 
 /// `0x3774649..0x377465d`: `jne`/`vmovss`/`jmp`/`vmovss` before `vmulss xmm0, xmm0, xmm6` (20 bytes).
-const LOD_BLOCK_RVA: u32 = 0x0377_4649;
-const LOD_BLOCK_LEN: usize = 20;
+pub(super) const LOD_BLOCK_RVA: u32 = 0x0377_4649;
+pub(super) const LOD_BLOCK_LEN: usize = 20;
 const STOCK_LOD_BLOCK: &str = "0151ca93bea06966b251360b229dd849";
 
 /// `0x314e756`: `je short 0x314e75f` guarding optional 4K secondary target alloc (2 bytes).
-const TARGET4K_JE_RVA: u32 = 0x0314_e756;
-const TARGET4K_JE_LEN: usize = 2;
+pub(super) const TARGET4K_JE_RVA: u32 = 0x0314_e756;
+pub(super) const TARGET4K_JE_LEN: usize = 2;
 const STOCK_TARGET4K_JE: &str = "4332eb77570e61c8c408534b0864afd5";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

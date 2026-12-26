@@ -156,6 +156,9 @@ pub struct Options {
     pub title: String,
     /// The first client size, in logical pixels.
     pub size: (f64, f64),
+    /// The title's output size in pixels (`VICTORY_OUTPUT`): the window opens at
+    /// it, scaled down to fit the monitor, instead of at `size`.
+    pub output: Option<(u32, u32)>,
 }
 
 impl Default for Options {
@@ -163,6 +166,7 @@ impl Default for Options {
         Options {
             title: "VIctory".to_owned(),
             size: (1280.0, 720.0),
+            output: None,
         }
     }
 }
@@ -196,7 +200,10 @@ impl<R> ApplicationHandler<Done> for App<R> {
         if self.window.is_some() {
             return;
         }
-        let (width, height) = self.options.size;
+        let (width, height) = match self.options.output {
+            Some(output) => output_size(event_loop, output),
+            None => self.options.size,
+        };
         let attributes = Window::default_attributes()
             .with_title(self.options.title.clone())
             .with_inner_size(LogicalSize::new(width, height));
@@ -314,6 +321,19 @@ impl<R> ApplicationHandler<Done> for App<R> {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: Done) {
         event_loop.exit();
     }
+}
+
+/// The first client size, in logical pixels, for a title that renders at `output`.
+fn output_size(event_loop: &ActiveEventLoop, output: (u32, u32)) -> (f64, f64) {
+    let facts = |m: winit::monitor::MonitorHandle| ((m.size().width, m.size().height), m.scale_factor());
+    let monitor = event_loop
+        .primary_monitor()
+        .map(facts)
+        .or_else(|| crate::fit::best(output, event_loop.available_monitors().map(facts)));
+    let (size, scale) = monitor.unwrap_or(((0, 0), 1.0));
+    let (width, height) = crate::fit::fit(output, size);
+    tracing::info!(?output, monitor = ?size, scale, width, height, "the window takes the output's aspect");
+    (f64::from(width) / scale, f64::from(height) / scale)
 }
 
 /// Opens the window on this thread (which must be the process's main thread),
