@@ -550,6 +550,11 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   recorded where its image commands and indirect calls lie (`victory-vulkan/src/stream/index.rs`); the stencil twin, the shadow arguments, the read-back copies and the pass count look only there. A new search over a stream's
   commands should use it, and a new `Command` about images or indirect arguments must be added to `index::class`. `VICTORY_STUCK_LATER`: what a submission holds is counted only if a stuck GPU is reported, not under the submit
   lock each time. Read `stencil_lazy.walk_us` (0.31 ms a world frame in w379) and `exec_phase.*`. Bench: `walk_cost` tests, `--release --run-ignored all`.
+- **Sparse binds leave before a submission asks (2026-12-26, `VICTORY_SPARSE_AHEAD`, default on, `=0` = old; runtime, no warm, CPU-proved only, never loaded).** `exec_phase.pre_sparse` was ~1.8 ms a world frame in w379, 68 % of it inside
+  `vkQueueBindSparse` (~200 us a call) on the submitting thread. The thread `sparse-ahead` now sends binds as they are queued, and all unbinds. The submitter sends what is still queued, waits for a send under way that holds binds, and alone sends
+  binds that replace a live page (their GPU wait needs the newest issued submission). `victory-vulkan/src/sparse_window/ahead.rs`. Read `exec_phase.pre_sparse.sum_us` and `sparse.{submit.{sent,send_us,waits,wait_us,overdue},worker.{sent,send_us,left}}`;
+  `submit.overdue` must stay ~0, and `exec_phase.submit` and `record` must not grow (the driver may serialise calls inside).
+  With either value (a fix): a queued bind that was dropped before it left had cancelled the unbind of the tile below, which then stayed mapped after its slot was reused.
 - **`VICTORY_STENCIL_LAZY` (default on since 2026-12-26, `=0` = old; runtime, no warm; w373b, w379: ~2 copies a frame left out, no demand, pictures right, clamps and barriers 1.74 -> 1.48 ms):** stencil views of the lighting mask show its `R8_UINT` twin, and the
   real plane is filled only before a draw that may test it, a copy or a partial clear (`target/twin_stencil.rs`; ~0.5 ms a frame to save). Expect
   `stencil_lazy.left_out` ~2 a frame and `views_served` > 0; `kept.*`, `demand.*`, `back` near 0. Off with async compute, the isolator, `VICTORY_DISPATCH_REOPEN=0`
