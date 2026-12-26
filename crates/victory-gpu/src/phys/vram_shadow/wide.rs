@@ -10,7 +10,9 @@
 //!
 //! `VICTORY_VRAM_SHADOW_WIDE_MORE=1` (off) adds [`MORE`]: programs whose ranges gain little or stand beside ranges the CPU reads.
 //!
-//! Counters `vram_shadow.wide.{read_back,refused,broke}`.
+//! `VICTORY_VRAM_SHADOW_ATOMICS=1` (off) adds [`ATOMICS`], the counters longer than 1 KiB, and counts read-back sightings (`read_back.rs`).
+//!
+//! Counters `vram_shadow.wide.{read_back,sighted_once,refused,broke}`.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -18,15 +20,20 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use parking_lot::Mutex;
 
 use super::raybin::var;
+use super::read_back::Book;
 
 /// Shadow mask vtable offsets, precision volume, and the particle lists that lie between the read-back statistics of the particle system.
 const MORE: &str = "92392312:16,9dbcf498:16,a0cd7031:4,a1272cea:16,af31d0ca:16";
-/// Read-back ranges kept; past it no wide range is admitted at all.
-const BOOK_MOST: usize = 256;
+/// The programs that add to counters in blocks longer than 1 KiB, each with a limit under its next longer range (result-271.md).
+///
+/// `8301c3da` PreRenderSprite: 6,144 and 12,288 bytes, three atomics a wave in 52 dispatches a frame. `2f302729`, `88fdebee`, `7428c920`: the
+/// 2,048 bytes of particle counts, one add a wave in 136 dispatches (the 14,336 bytes `2f302729` also adds to are read by the CPU: over the
+/// limit). The emit counts beside them (2,048 bytes, `5ead1561` and three more) are left out: in video memory in w308, their writers were no faster.
+const ATOMICS: &str = "8301c3da:12,2f302729:2,88fdebee:2,7428c920:2";
 /// A range that broke the seal this often is not tried again.
 const BREAKS: u32 = 2;
 
-static READ_BACK: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static READ_BACK: Mutex<Book> = Mutex::new(Book::new());
 static BROKE: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
@@ -48,13 +55,30 @@ fn parse(list: &str, default_kib: u64) -> Vec<(String, u64)> {
     v
 }
 
+fn on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| v.trim() == "1")
+}
+
+/// `VICTORY_VRAM_SHADOW_ATOMICS`.
+pub(super) fn atomics() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| on("VICTORY_VRAM_SHADOW_ATOMICS"))
+}
+
+/// The list with what the switches add; an empty one stays empty (no wide range at all).
+fn joined(mut list: String, more: bool, atomics: bool) -> String {
+    if !list.trim().is_empty() {
+        for (_, l) in [(more, MORE), (atomics, ATOMICS)].into_iter().filter(|(on, _)| *on) {
+            list = format!("{list},{l}");
+        }
+    }
+    list
+}
+
 fn list() -> &'static [(String, u64)] {
     static V: OnceLock<Vec<(String, u64)>> = OnceLock::new();
     V.get_or_init(|| {
-        let mut s = var("VICTORY_VRAM_SHADOW_WIDE_KERNELS").unwrap_or_default();
-        if !s.trim().is_empty() && std::env::var_os("VICTORY_VRAM_SHADOW_WIDE_MORE").is_some_and(|v| v == "1") {
-            s = format!("{s},{MORE}");
-        }
+        let s = joined(var("VICTORY_VRAM_SHADOW_WIDE_KERNELS").unwrap_or_default(), on("VICTORY_VRAM_SHADOW_WIDE_MORE"), atomics());
         parse(&s, super::knob("VICTORY_VRAM_SHADOW_WIDE_MAX_KIB", 4))
     })
 }
@@ -74,20 +98,15 @@ pub(super) fn cap() -> u64 {
     *V.get_or_init(|| list().iter().map(|(_, n)| *n).max().unwrap_or(0))
 }
 
-/// A program whose output the CPU reads writes `[start, start + len)`.
-pub(super) fn note_read_back(start: u64, len: u64) {
-    let mut b = READ_BACK.lock();
-    if b.len() <= BOOK_MOST && !b.contains(&(start, start + len)) {
-        b.push((start, start + len));
-    }
+/// A program whose output the CPU reads writes `[start, start + len)` in `frame` (`u64::MAX`: not known). Whether the next frame's note still
+/// matters: the range is not settled yet.
+pub(super) fn note_read_back(start: u64, len: u64, frame: u64) -> bool {
+    READ_BACK.lock().note(start, start + len, frame, atomics())
 }
 
 /// Whether the wide range must stay where it is: the CPU reads bytes of it, or its move cannot be sealed.
 pub(super) fn refused(start: u64, len: u64) -> bool {
-    let no = {
-        let b = READ_BACK.lock();
-        b.len() > BOOK_MOST || b.iter().any(|&(s, e)| s < start + len && start < e)
-    } || BROKE.lock().iter().any(|&(s, n)| s == start && n >= BREAKS);
+    let no = READ_BACK.lock().holds(start, start + len) || BROKE.lock().iter().any(|&(s, n)| s == start && n >= BREAKS);
     REFUSED.fetch_add(u64::from(no), Relaxed);
     no
 }
@@ -112,7 +131,8 @@ pub(super) fn sealed(wide: bool) -> bool {
 }
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
-    for (n, v) in [("read_back", READ_BACK.lock().len() as u64), ("refused", REFUSED.load(Relaxed)), ("broke", BROKE.lock().iter().map(|(_, n)| u64::from(*n)).sum())] {
+    let (settled, once) = READ_BACK.lock().counts();
+    for (n, v) in [("read_back", settled), ("sighted_once", once), ("refused", REFUSED.load(Relaxed)), ("broke", BROKE.lock().iter().map(|(_, n)| u64::from(*n)).sum())] {
         out.push((format!("vram_shadow.wide.{n}"), v));
     }
 }
@@ -132,16 +152,37 @@ mod tests {
 
     #[test]
     fn no_listed_program_is_a_read_back_one() {
-        for l in [super::super::counters::WIDE_KERNELS, MORE] {
+        for l in [super::super::counters::WIDE_KERNELS, MORE, ATOMICS] {
             let l = parse(l, 4);
             assert!(!l.is_empty() && l.iter().all(|(h, n)| h.len() == 8 && !super::super::steady::reads_back(h) && *n <= 32 << 10));
         }
     }
 
     #[test]
+    fn the_counters_come_with_their_switch_and_stop_short_of_what_the_cpu_reads() {
+        let base = super::super::counters::WIDE_KERNELS;
+        let of = |more, atomics| parse(&joined(base.to_owned(), more, atomics), 4);
+        assert_eq!(of(false, false), parse(base, 4));
+        let l = of(false, true);
+        for (hash, own, next) in [
+            ("8301c3da", 12_288, 55_808),
+            ("2f302729", 2048, 14_336),
+            ("88fdebee", 2048, 409_600),
+            ("7428c920", 2048, 4_915_200),
+        ] {
+            assert_eq!(max_in(&of(false, false), hash), 0);
+            assert!((own..next).contains(&max_in(&l, hash)), "{hash}");
+        }
+        assert_eq!(l.len(), of(false, false).len() + 4);
+        // The other programs keep their limits, and an emptied list stays empty.
+        assert_eq!(max_in(&l, "d840c795"), 4 << 10);
+        assert!(joined(String::new(), true, true).is_empty());
+    }
+
+    #[test]
     fn what_the_cpu_reads_and_what_broke_the_seal_twice_stay() {
         let (r, n) = (0x7e60_0000_0000u64, 2048u64);
-        note_read_back(r + 1024, n);
+        assert!(!note_read_back(r + 1024, n, u64::MAX));
         assert!(refused(r, n), "it overlaps one");
         assert!(!refused(r - 1024, n), "it ends where that one starts");
         let b = 0x7e60_0010_0000;

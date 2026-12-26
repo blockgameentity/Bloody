@@ -324,6 +324,46 @@ mod tests {
         assert!(hits() == 0 && wide::refused(r[0].0, r[0].1));
     }
 
+    /// Runs its body only with `VICTORY_VRAM_SHADOW_ATOMICS=1`.
+    #[test]
+    fn a_long_counter_moves_past_one_stray_sighting_and_not_past_a_reader_on_the_cpu() {
+        use super::super::wide;
+        let cfg = super::super::range_cfg();
+        if !wide::atomics() || !super::super::counters::enabled() || cfg.steady || !cfg.hits_by_frame || !super::super::scratch::enabled() {
+            return; // switches of the environment
+        }
+        let list = 0x5c4a_9105;
+        let hits = |r: (u64, u64)| super::super::CANDS.lock().seen.get(&r).map_or(0, |c| c.hits);
+        let run = |hash: &str, r: (u64, u64)| {
+            crate::indirect_audit::note_compute_pipeline(list, hash, true);
+            noted(list, &[r])
+        };
+        // The sprite counters, seen once under a read-back program whose table ends before the 16 slots that are walked.
+        let r = (0x7e50_0300_0000u64, 12_288u64);
+        run("368deae400000000", r);
+        for n in 1..=8 {
+            run("8301c3da00000000", r);
+            assert_eq!(hits(r), n);
+            crate::frame::test_advance();
+        }
+        assert!(!wide::refused(r.0, r.1));
+        // Not the block after it, which is longer.
+        let long = (0x7e50_0310_0000u64, 14_336u64);
+        run("8301c3da00000000", long);
+        run("2f30272900000000", long);
+        assert_eq!(hits(long), 0);
+        // A real one, every third frame: the memo of quiet notes does not swallow its later frames.
+        let r = (0x7e50_0320_0000u64, 2048u64);
+        for _ in 0..4 {
+            assert!(run("d9653f9c00000000", r));
+            for _ in 0..3 {
+                crate::frame::test_advance();
+            }
+        }
+        run("2f30272900000000", r);
+        assert!(hits(r) == 0 && wide::refused(r.0, r.1));
+    }
+
     #[test]
     fn a_program_change_between_lookup_and_note_cannot_be_cached() {
         let cfg = super::super::range_cfg();

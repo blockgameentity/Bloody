@@ -95,6 +95,7 @@ pub(crate) mod steady;
 mod table;
 mod verdict;
 mod watch;
+mod read_back;
 mod wide;
 mod wchan;
 mod window;
@@ -613,6 +614,8 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
     let mut fresh_buf: smallvec::SmallVec<[(u64, u64, bool); 8]> = smallvec::SmallVec::new();
     let mut steady_buf: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
     let mut any_cand = false;
+    // A read-back program's range that is not settled: each frame's note counts (`read_back.rs`).
+    let mut counting = false;
     for &(start, len) in ranges {
         if start < 0x10000 || len > cfg.max_bytes {
             continue;
@@ -625,7 +628,7 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
             }
             let of = *kernel.get_or_insert_with(|| kernel_kind(list, program));
             if of.read_back && len <= cfg.wide_max {
-                wide::note_read_back(start, len);
+                counting |= wide::note_read_back(start, len, frame);
             }
             let made = if listed { cfg.admits(&of, len) } else { None };
             wide = made == Some(Made::Wide);
@@ -692,7 +695,7 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
     // With no candidate among them nothing here asked the frame.
     let mut quiet = if !pure {
         quiet::Quiet::No
-    } else if any_cand || !steady_buf.is_empty() {
+    } else if any_cand || counting || !steady_buf.is_empty() {
         quiet::Quiet::Frame
     } else {
         quiet::Quiet::Always
