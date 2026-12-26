@@ -287,6 +287,7 @@ pub(crate) extern "win64" fn index_buffer(this: This, view: *const IndexView) {
     } else {
         victory_vulkan::stream::handles::index32()
     };
+    crate::phys::vram_shadow::args::note_place((buffer, offset), view.address, want);
     let command = victory_vulkan::stream::Command::BindIndexBuffer {
         buffer: victory_vulkan::stream::handles::buffer(buffer),
         offset,

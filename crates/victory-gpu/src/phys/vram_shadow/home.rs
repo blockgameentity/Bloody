@@ -385,6 +385,27 @@ pub(super) fn finish_aborted(sh: &Arc<Shadow>) {
     sh.life.gone();
 }
 
+// ---- diagnostics ----
+
+pub(super) fn log_fault(sh: &Shadow, addr: u64, f: victory_devmem::park::Fault, ours: bool) {
+    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if LOGGED.fetch_add(1, Relaxed) >= 32 {
+        return;
+    }
+    let at = (f.rip != 0).then(|| crate::phys::vram_fault::place_of(f.rip).1).flatten();
+    tracing::warn!(
+        address = format_args!("{addr:#x}"),
+        start = format_args!("{:#x}", sh.plan.start),
+        len = sh.plan.len(),
+        thread = crate::phys::vram_fault::thread_name(f.tid),
+        write = f.write,
+        ours,
+        at = at.as_deref().unwrap_or("unknown code"),
+        stack = crate::phys::vram_fault::stack_frames(f.rsp),
+        "VICTORY_VRAM_SHADOW: the CPU touched a shadowed range"
+    );
+}
+
 #[cfg(test)]
 #[path = "tests_home.rs"]
 mod tests;

@@ -73,6 +73,7 @@
 mod bans;
 mod cands;
 mod cands_large;
+pub(crate) mod large_move;
 mod budget;
 mod coherence;
 pub(crate) mod counters;
@@ -83,6 +84,7 @@ mod hold;
 mod home;
 mod life;
 pub(crate) mod named;
+mod places;
 mod plan;
 pub(crate) mod quiet;
 pub(crate) mod raybin;
@@ -293,6 +295,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     steady::counts(out);
     quiet::counts(out);
     seal::counts(out);
+    large_move::counts(out);
     args::counts(out);
     wide::counts(out);
     recent::counts(out);
@@ -323,6 +326,10 @@ pub(crate) fn keep_off_tiles(va: u64) -> bool {
 /// Whether a live shadow serves every byte of `[start, start + len)` (the placement census: VRAM).
 #[inline]
 pub(crate) fn serves(start: u64, len: u64) -> bool {
+    #[cfg(test)]
+    if large_move::stand_in::serves(start, len, false).is_some() {
+        return true;
+    }
     may_overlap(start, len) && PUBLISHED.load().cover(start, len).0 == Cover::Inside
 }
 
@@ -498,10 +505,19 @@ fn register_counters() {
     ONCE.call_once(|| crate::counters::register_provider(counts));
 }
 
-/// Only a live shadow whose move was watched (a small or a medium one) and that holds the whole view is eligible for the late table repair.
-pub(crate) fn small_device(start: u64, len: u64) -> Option<u64> {
+/// Whether lists recorded before the shadow of `plan` was made were looked at.
+fn moves_watched(plan: &plan::Plan) -> bool {
+    plan.is_small() || counters::watches_medium(plan.len()) || large_move::watches(plan.len())
+}
+
+/// Only a live shadow whose move was watched ([`moves_watched`]) and that holds the whole view is eligible for the late table repair.
+pub(crate) fn moved_device(start: u64, len: u64) -> Option<u64> {
+    #[cfg(test)]
+    if let Some((_, device)) = large_move::stand_in::serves(start, len, true) {
+        return Some(device);
+    }
     let (plan, id) = PUBLISHED.load().at(start)?;
-    if !(plan.is_small() || counters::watches_medium(plan.len())) || plan.cover(start, len) != Cover::Inside {
+    if !moves_watched(&plan) || plan.cover(start, len) != Cover::Inside {
         return None;
     }
     let sh = shadow(id)?;

@@ -22,6 +22,7 @@ use super::coherence::{Cause, State, may_create, poison_bytes, readback_bytes};
 use super::edge::{self, Outcome};
 use super::device::{Buf, Seg, put_bytes, read_seg, segments, with_bytes};
 use super::home::{Life, finish_aborted};
+use super::large_move::Step;
 use super::plan::Plan;
 use super::watch::{self, Phase};
 use super::{gpu_wait, standing};
@@ -31,7 +32,7 @@ use super::{
 };
 use crate::phys::vram_host::protect;
 
-pub(super) use super::home::demote;
+pub(super) use super::home::{demote, log_fault};
 
 /// A piece of a copy: bounded so a 256 MiB range never needs a 256 MiB staging vector.
 pub(super) const PIECE: u64 = 16 << 20;
@@ -78,6 +79,8 @@ pub(super) enum Why {
     NotPhysical,
     /// The tile books say the CPU writes this range (root tables, command chunks, cooling or banned pages).
     CpuWritten { granules: u64, excluded: u64, hostile: u64, collateral: u64 },
+    /// Large, and its lists were not looked at (`large_move.rs`).
+    Unwatched,
     /// A CPU touch overtook the creation (the pages are open, nothing was read back).
     Aborted,
     /// The copy into VRAM ran past `VICTORY_VRAM_SHADOW_FILL_MS`.
@@ -214,6 +217,9 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
             return refuse(Why::CpuWritten { granules, excluded, hostile, collateral });
         }
     }
+    if super::large_move::unwatched(len) {
+        return refuse(Why::Unwatched);
+    }
     let Some(parts) = segments(start, len, &|a| crate::phys::run_at(a)) else { return refuse(Why::NotPhysical) };
     let mut segs = Vec::with_capacity(parts.len());
     let mut keep = Vec::with_capacity(parts.len());
@@ -256,7 +262,7 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
     // Until this is dropped no list that names the range is issued (`seal.rs`).
     let mut seal = None;
     let watched = plan.is_small() || super::counters::watches_medium(len);
-    let sealed = watched && super::counters::enabled() && super::wide::sealed(by == By::Wide || super::args::inside(start, len) && !super::wide::gave_up(start));
+    let sealed = super::large_move::sealed(start, len) || watched && super::counters::enabled() && super::wide::sealed(by == By::Wide || super::args::inside(start, len) && !super::wide::gave_up(start));
     let idle = gpu_wait::idle_ungated(&mut gate, || {
         if !sealed {
             return true;
@@ -484,7 +490,18 @@ fn tick() {
         if wide && super::wide::refused(start, len) {
             continue;
         }
-        if (wide || super::is_small_len(len)) && super::counters::enabled() || super::is_medium_len(len) && super::counters::watches_medium(len) {
+        let large = super::large_move::watches(len);
+        if large {
+            held = match super::large_move::step(start, len) {
+                Step::Wait => {
+                    super::notes::keep(start, len);
+                    continue;
+                }
+                Step::Drop => continue,
+                Step::Refuse => None,
+                Step::Move(moving) => Some(moving),
+            };
+        } else if (wide || super::is_small_len(len)) && super::counters::enabled() || super::is_medium_len(len) && super::counters::watches_medium(len) {
             // Lists recorded while nobody looked (or a range the full table does not hold) could not be repaired: the next
             // sighting starts the watch again.
             held = super::counters::begin(start, len);
@@ -493,6 +510,9 @@ fn tick() {
             }
         }
         let result = create(start, len, if wide { By::Wide } else { By::Lists });
+        if large && held.is_some() {
+            super::large_move::ended(start, len, result.is_ok());
+        }
         drop(held);
         super::verdict::attempt(start, len, &result);
         match result {
@@ -565,27 +585,6 @@ pub(super) fn backing_written(sh: &Arc<Shadow>, backing: u64, offset: u64, len: 
 fn read_seg_part(s: &Seg, at: u64, n: u64) -> Option<Vec<u8>> {
     let part = Seg { off: s.off, len: n, backing: s.backing, at, held: s.held.clone() };
     read_seg(&part)
-}
-
-// ---- diagnostics ----
-
-pub(super) fn log_fault(sh: &Shadow, addr: u64, f: Fault, ours: bool) {
-    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    if LOGGED.fetch_add(1, Relaxed) >= 32 {
-        return;
-    }
-    let at = (f.rip != 0).then(|| crate::phys::vram_fault::place_of(f.rip).1).flatten();
-    tracing::warn!(
-        address = format_args!("{addr:#x}"),
-        start = format_args!("{:#x}", sh.plan.start),
-        len = sh.plan.len(),
-        thread = crate::phys::vram_fault::thread_name(f.tid),
-        write = f.write,
-        ours,
-        at = at.as_deref().unwrap_or("unknown code"),
-        stack = crate::phys::vram_fault::stack_frames(f.rsp),
-        "VICTORY_VRAM_SHADOW: the CPU touched a shadowed range"
-    );
 }
 
 /// A small shadow starting at `start` went home because a view straddled it: the second time, the range is

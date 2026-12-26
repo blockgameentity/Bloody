@@ -7,7 +7,7 @@
 //! first dispatch came before the table was full: both shadowed in 0.5 s, 15 us. `0x7355d18580` and `0x7355e1c580` (2.8 MB, a
 //! blend shape graph's output) were made in one tick in w400; in w401 the first of them won a place and the second did not.
 //!
-//! **The rule.** A large range (never watched, `counters::watches_medium`, so nothing is armed for it) is counted apart: up to [`MAX_LARGE`], whatever
+//! **The rule.** A large range (nothing is armed for it before its move is due, `large_move.rs`) is counted apart: up to [`MAX_LARGE`], whatever
 //! the small ones do. One sighted while the old rule had no room is `late`: it needs [`LATE_HITS`] distinct frames, not two. A move leaves one
 //! frame's hole (a list recorded before it and issued after it writes the title's memory, `vram_tiles_ring.rs`), which a range written every frame
 //! heals in the next one; a range written twice in a run would not. One short of its hits that nothing wrote for
@@ -110,7 +110,7 @@ impl Cands {
     pub(super) fn settle_large(&mut self, hits: u32, idle: Duration) {
         let before = self.seen.len();
         if on() {
-            self.seen.retain(|k, e| !is_large(k.1) || e.hits >= e.need(hits) || e.last.elapsed() < idle);
+            self.seen.retain(|k, e| !is_large(k.1) || e.due || e.hits >= e.need(hits) || e.last.elapsed() < idle);
         }
         EXPIRED.fetch_add((before - self.seen.len()) as u64, Relaxed);
         self.large = self.seen.keys().filter(|k| is_large(k.1)).count();

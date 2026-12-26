@@ -7,7 +7,7 @@
 //! is issued. A sample that cannot be kept (the trace or a slice is full, a stamp is cut) is told to `counters::lost`, which
 //! puts off the moves it could concern; while a move is under way nothing is dropped (`counters::held`).
 //! Counters `vram_shadow.trace.{pending,full,slice_full,cut,raw_root}`; `raw_root` = root pointers into a watched range, which are
-//! in the slice and not in a table: they are counted, not repaired.
+//! in the slice and not in a table: their word in the slice is written again (`phys/vram_shadow/large_move.rs`).
 use super::{trace_memo, which, with_list};
 use crate::phys::vram_shadow::counters;
 use std::sync::OnceLock;
@@ -112,6 +112,7 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
     // One snapshot for all slots: a range watched from now on asks for lists recorded later (`counters::LOOK_MS`).
     let watch = counters::watching();
     let resolve = if filter.watched && trace_memo::enabled() { trace_memo::resolve } else { trace_memo::look_up };
+    let most = if filter.watched { watch.most() } else { filter.bytes };
     let by_table = filter.watched && trace_tables::enabled();
     for (root, base) in roots {
         if base < 0x10000 {
@@ -120,6 +121,10 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
         if mask & (1u64 << root) == 0 {
             if filter.watched && watch.holds(base, 4) {
                 RAW_ROOT.fetch_add(1, Relaxed);
+                match slice {
+                    Some(slice) => remember(slice, Sample { at: u64::from(root), host: base, len: 4, stamped: 0, record: [0; 3], root: true }),
+                    None => counters::lost(Some((base, 4))),
+                }
             }
             continue;
         }
@@ -130,7 +135,7 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
         // A table of unknown length is stamped as far as it can be read.
         let known = if filter.watched { max } else { 128 };
         let slots = max.min(count.unwrap_or(known)).min(256);
-        let marks = by_table.then(|| trace_tables::marks(base, slots, filter.bytes, &watch));
+        let marks = by_table.then(|| trace_tables::marks(base, slots, most, &watch));
         let every = if marks.is_some() { 0 } else { slots };
         for slot in marks.into_iter().flat_map(trace_tables::slots).chain(0..every) {
             let at = base + slot * 32;
@@ -138,7 +143,7 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
             let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
             // A partial stamp cannot pass the size check in replace().
             let size = u64::from(words[3]);
-            if !filter.trace && if filter.watched { size == 0 || size > filter.bytes } else { size != filter.bytes } {
+            if !filter.trace && if filter.watched { size == 0 || size > most } else { size != filter.bytes } {
                 continue;
             }
             let Some((host, len)) = resolve([words[0], words[1], words[2]]) else {
@@ -148,6 +153,8 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
             if !wanted || host < 0x10000 {
                 continue;
             }
+            // A large view cut by its import keeps the length it was stamped with.
+            let len = if filter.watched && size < len && watch.holds_large(host, len) { size } else { len };
             if filter.watched && (len != size || slice.is_none()) {
                 // `repair` takes whole stamps only, and one without a slice is never looked up.
                 CUT.fetch_add(1, Relaxed);
@@ -164,6 +171,7 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
                         len,
                         stamped,
                         record: [words[0], words[1], words[2]],
+                        root: false,
                     },
                 );
             }
@@ -190,6 +198,8 @@ struct Sample {
     len: u64,
     stamped: u64,
     record: [u32; 3],
+    /// A root pointer: `at` is its slot in the parameter slice.
+    root: bool,
 }
 
 type Samples = rustc_hash::FxHashMap<Slice, Vec<Sample>>;
@@ -225,7 +235,7 @@ fn add(pending: &mut Samples, key: Slice, sample: Sample, held: bool) -> Dropped
         dropped = Dropped::All;
     }
     let slots = pending.entry(key).or_default();
-    if let Some(s) = slots.iter_mut().find(|s| s.at == sample.at) {
+    if let Some(s) = slots.iter_mut().find(|s| (s.at, s.root) == (sample.at, sample.root)) {
         // Stamped again since: the GPU reads what the slot holds last.
         *s = sample;
     } else if held || slots.len() < SAMPLES_MOST {
@@ -269,11 +279,11 @@ pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
     }
 }
 
-fn take(pending: &mut Samples, slices: &[Slice]) -> Vec<Sample> {
+fn take(pending: &mut Samples, slices: &[Slice]) -> Vec<(Slice, Sample)> {
     slices
         .iter()
-        .filter_map(|s| pending.remove(s))
-        .flatten()
+        .filter_map(|s| Some((*s, pending.remove(s)?)))
+        .flat_map(|(at, all)| all.into_iter().map(move |s| (at, s)))
         .collect()
 }
 
@@ -284,14 +294,17 @@ fn take(pending: &mut Samples, slices: &[Slice]) -> Vec<Sample> {
 pub(crate) fn before_submit(slices: &[Slice], args: impl Fn(u64, u64) -> bool) -> crate::phys::vram_shadow::seal::Issuing {
     let Some(filter) = config() else { return crate::phys::vram_shadow::seal::enter(args) };
     let samples = take(&mut PENDING.lock(), slices);
-    let issuing = crate::phys::vram_shadow::seal::enter(|start, end| args(start, end) || samples.iter().any(|s| start < s.host + s.len && s.host < end));
+    let (roots, samples): (Vec<_>, Vec<_>) = samples.into_iter().partition(|(_, s)| s.root);
+    let samples: Vec<Sample> = samples.into_iter().map(|(_, s)| s).collect();
+    let issuing = crate::phys::vram_shadow::seal::enter(|start, end| args(start, end) || samples.iter().chain(roots.iter().map(|(_, s)| s)).any(|s| start < s.host + s.len && s.host < end));
+    repair_roots(&roots);
     for s in samples {
         // Avoid the cross-process read syscall on every steady-state bind.
         // A live small shadow must actually have moved since recording.
         if !filter.trace
             && !needs_check(
                 s.stamped,
-                crate::phys::vram_shadow::small_device(s.host, s.len),
+                crate::phys::vram_shadow::moved_device(s.host, s.len),
             )
         {
             continue;
@@ -321,6 +334,27 @@ pub(crate) fn before_submit(slices: &[Slice], args: impl Fn(u64, u64) -> bool) -
         );
     }
     issuing
+}
+
+/// Turns the root pointers whose range a live shadow serves to it. A slice of a list that is not issued yet is read by nobody.
+fn repair_roots(roots: &[(Slice, Sample)]) {
+    for (offset, word) in root_words(roots) {
+        if victory_vulkan::table_mirror::patch_slice(offset, &[word]) {
+            crate::phys::vram_shadow::large_move::note_root();
+        }
+    }
+}
+
+/// `(slice offset, (root slot, address))` of the words to write.
+fn root_words(roots: &[(Slice, Sample)]) -> impl Iterator<Item = (u32, (u32, u64))> + '_ {
+    roots.iter().filter_map(|&((idx, lap), s)| {
+        // A slice of another lap is somebody else's.
+        if victory_vulkan::slice_carry::lap_of(idx as usize) != lap {
+            return None;
+        }
+        let to = crate::phys::vram_shadow::moved_device(s.host, s.len)?;
+        Some((idx * victory_vulkan::pipeline::PARAMETERS_SLICE_BYTES as u32, (s.at as u32, to)))
+    })
 }
 
 fn needs_check(stamp: u64, device: Option<u64>) -> bool {
@@ -402,6 +436,7 @@ mod tests {
                 len: 4,
                 stamped: 3,
                 record: [0; 3],
+                root: false,
             }],
         );
         assert!(take(&mut pending, &[(7, 4)]).is_empty());
@@ -417,7 +452,7 @@ fn repair(s: Sample, current: u64) -> bool {
         || current == s.host
         || !s.at.is_multiple_of(8)
         || crate::list::table_mirror::at_publish()
-        || crate::phys::vram_shadow::small_device(s.host, s.len) != Some(current)
+        || crate::phys::vram_shadow::moved_device(s.host, s.len) != Some(current)
     {
         return false;
     }
@@ -457,6 +492,7 @@ fn repair_requires_the_original_record_full_size_seal_and_address() {
         len: 480,
         stamped: 123,
         record: [1, 2, 3],
+        root: false,
     };
     let slot = [
         1 | (2 << 32),

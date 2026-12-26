@@ -22,8 +22,8 @@ use super::life::Why;
 const VERDICT_MIN: u64 = 256 << 10;
 const MAX_LINES: usize = 512;
 
-const KINDS: [&str; 13] = [
-    "plan", "banned", "overlap", "budget", "excluded", "not_physical", "cpu_written", "aborted", "slow", "device", "standing", "created", "tiled",
+const KINDS: [&str; 14] = [
+    "plan", "banned", "overlap", "budget", "excluded", "not_physical", "cpu_written", "aborted", "slow", "device", "standing", "created", "tiled", "unwatched",
 ];
 static COUNTS: [AtomicU64; KINDS.len()] = [const { AtomicU64::new(0) }; KINDS.len()];
 static UNRIPE: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +44,7 @@ fn kind(why: &Result<(), Why>) -> usize {
         Err(Why::Standing) => 10,
         Ok(()) => 11,
         Err(Why::Tiled) => 12,
+        Err(Why::Unwatched) => 13,
     }
 }
 

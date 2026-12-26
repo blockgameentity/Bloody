@@ -7,7 +7,7 @@ const LOOKED: std::time::Duration = std::time::Duration::from_millis(1_050);
 const RANGE: (u64, u64) = (0x6000_0000, 256);
 
 fn sample(at: u64, (host, len): (u64, u64)) -> Sample {
-    Sample { at, host, len, stamped: 0x1234_0000, record: [0; 3] }
+    Sample { at, host, len, stamped: 0x1234_0000, record: [0; 3], root: false }
 }
 
 /// `ranges` watched for long enough: they may move.
@@ -130,4 +130,75 @@ fn an_armed_trace_waits_for_tables_stamped_late() {
     stamp_late::queue::HOLD.store(false, std::sync::atomic::Ordering::SeqCst);
     stamp_late::TEST_ON.with(|t| t.set(None));
     crate::list::table_shared::TEST_ON.with(|t| t.set(false));
+}
+
+/// A large range of real memory: the first flush of a process logs what its roots hold.
+fn real_range() -> (u64, u64) {
+    let all: &'static mut [u8] = Box::leak(vec![0; (1 << 20) + 0x1_0000].into_boxed_slice());
+    ((all.as_ptr() as u64).next_multiple_of(0x1_0000), 1 << 20)
+}
+
+/// A list recorded before a large range moves, issued after it: whole way from the flush to the submission, without a device.
+/// Its table's view, a root pointer into the range and a copy onto it are read back as the GPU would find them.
+fn late_list(list: usize, range: (u64, u64), off: bool) -> (u64, Vec<(u32, (u32, u64))>, (u64, u64)) {
+    use crate::phys::vram_shadow::{args, large_move};
+    use victory_vulkan::stream::{Command, Stream, handles};
+    const HOST: u64 = 0x1234_0000;
+    let _off = large_move::tests::Off::new(off);
+    large_move::tests::begin_look(range.0, range.1);
+
+    // Recording.
+    crate::resource::NO_IMPORT_TEST.with(|n| n.set(true));
+    let this = list as crate::object::This;
+    super::super::clear_list(this);
+    let table: &'static mut Table = Box::leak(Box::new(Table([[0; 8]; 8])));
+    let at = table.0.as_mut_ptr() as u64;
+    crate::resource::hold_import_at(at, 256, 3, 0x7700_0000, 0);
+    crate::descriptor::test_record(at, crate::descriptor::View::Constant(range.0, range.1 as u32));
+    super::super::set_for(this, true, 1, at, true);
+    super::super::set_for(this, true, 2, range.0 + 0x100, false);
+    super::super::flush_if_dirty(this, true);
+    // SAFETY: the leaked table is this test's alone.
+    unsafe { (at as *mut u32).add(3).cast::<[u32; 3]>().write([range.1 as u32, HOST as u32, 0]) };
+    super::super::flush_if_dirty(this, true);
+    let slices: Vec<Slice> = PENDING.lock().iter().filter(|(_, v)| v.iter().any(|s| s.at == at || s.root && s.host == range.0 + 0x100)).map(|(k, _)| *k).collect();
+    let roots: Vec<(Slice, Sample)> = slices.iter().flat_map(|k| PENDING.lock()[k].clone().into_iter().map(move |s| (*k, s))).filter(|(_, s)| s.root).collect();
+    let mut streams = vec![Stream::from_commands(vec![Command::CopyBuffer {
+        src: handles::buffer(9),
+        src_offset: 0,
+        dst: handles::buffer(5),
+        dst_offset: 0x40,
+        size: 4096,
+    }])];
+    args::note_place((5, 0x40), range.0 + 0x40, 4096);
+
+    large_move::tests::finish_move(range.0, range.1, 8, 0x9900_0000);
+
+    // Issue.
+    let named = args::named(&streams);
+    let issuing = before_submit(&slices, |s, e| named.touches(s, e));
+    named.repair(&mut streams);
+    drop(issuing);
+    let words = root_words(&roots).collect();
+    *large_move::stand_in::SHADOW.lock() = None;
+    // SAFETY: as above.
+    let stamped = unsafe { ((at + 16) as *const u64).read() };
+    let Command::CopyBuffer { dst, dst_offset, .. } = &streams[0].commands()[0] else { panic!() };
+    (stamped, words, (handles::buffer_raw(*dst), *dst_offset))
+}
+
+#[test]
+fn a_list_recorded_before_a_large_move_writes_the_shadow() {
+    let _serial = crate::test_serial::lock();
+    let (slot, roots, copy) = late_list(0x5a60, real_range(), false);
+    assert_eq!(slot, 0x9900_0000, "the table's view");
+    assert!(!roots.is_empty() && roots.iter().all(|(_, w)| *w == (2, 0x9900_0100)), "the root pointer: {roots:x?}");
+    assert_eq!(copy, (8, 0x40), "the copy");
+}
+
+#[test]
+fn without_the_repair_it_writes_the_host_copy() {
+    let _serial = crate::test_serial::lock();
+    let (slot, roots, copy) = late_list(0x5a70, real_range(), true);
+    assert_eq!((slot, roots.len(), copy), (0x1234_0000, 0, (5, 0x40)));
 }

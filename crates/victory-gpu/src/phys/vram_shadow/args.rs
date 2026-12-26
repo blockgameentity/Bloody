@@ -12,7 +12,9 @@
 //! shadow's. A range known to hold arguments is also moved under the seal (`seal.rs`): a list issued between the copy and the publish would find no
 //! live shadow and read the poison. A range that broke the seal twice moves without it, as before.
 //!
-//! **Not covered:** shadows of 256 KiB and more (not watched, their tables are not repaired either), a move home, a window a host import
+//! For the large ranges (`large_move.rs`) buffer copies and index buffers are noted too ([`note_place`]).
+//!
+//! **Not covered:** a move home, a window a host import
 //! displaced, and the compute fallback of mesh draws.
 //!
 //! Counters `vram_shadow.args.{noted,named,repaired,full}`.
@@ -22,8 +24,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use victory_vulkan::stream::{Command, Stream, handles};
+use victory_vulkan::stream::{Command, Stream};
 
+use super::places::{fits, place, set_place};
 use super::plan::Cover;
 use super::{PUBLISHED, bans, counters, shadow};
 
@@ -33,12 +36,14 @@ const MOST: usize = 1 << 14;
 const KEEP_MS: u64 = 10_000;
 
 /// `(buffer, offset)` as a command names it.
-type Place = (u64, u64);
+pub(super) type Place = (u64, u64);
 /// `(title address, bytes)`.
 type Range = (u64, u64);
 
 static NOTES: Mutex<Option<FxHashMap<Place, Range>>> = Mutex::new(None);
 static ANY: AtomicBool = AtomicBool::new(false);
+/// Places of other commands than indirect ones are noted: every command is looked at.
+static WIDE: AtomicBool = AtomicBool::new(false);
 static LAST_MS: AtomicU64 = AtomicU64::new(0);
 static NOTED: AtomicU64 = AtomicU64::new(0);
 static NAMED: AtomicU64 = AtomicU64::new(0);
@@ -55,6 +60,15 @@ fn enabled() -> bool {
 pub(crate) fn note(place: Place, address: u64, len: u64, stride: u64, count: u32) {
     if counters::armed() && enabled() {
         note_armed(place, address, len, stride, count);
+    }
+}
+
+/// A command being recorded names `[address, address + len)` as `place`: a side of a copy or an index buffer. Only large ranges are noted.
+#[inline]
+pub(crate) fn note_place(place: Place, address: u64, len: u64) {
+    if counters::armed() && enabled() && counters::watching().holds_large(address, len) {
+        WIDE.store(true, Relaxed);
+        note_armed(place, address, len, 0, 1);
     }
 }
 
@@ -87,47 +101,12 @@ pub(super) fn inside(start: u64, len: u64) -> bool {
     ANY.load(Relaxed) && NOTES.lock().as_ref().is_some_and(|n| n.values().any(|&(a, _)| a >= start && a < start + len))
 }
 
-/// The buffer and offset `command` reads its arguments from (`count`: its count word).
-fn place_mut(command: &mut Command, count: bool) -> Option<(&mut handles::Buffer, &mut u64)> {
-    match command {
-        Command::DrawIndirect { buffer, offset, .. }
-        | Command::DrawIndexedIndirect { buffer, offset, .. }
-        | Command::DrawMeshTasksIndirect { buffer, offset, .. }
-        | Command::DispatchIndirect { buffer, offset } => (!count).then_some((buffer, offset)),
-        Command::DrawIndirectCount { buffer, offset, count_buffer, count_offset, .. }
-        | Command::DrawIndexedIndirectCount { buffer, offset, count_buffer, count_offset, .. }
-        | Command::DrawMeshTasksIndirectCount { buffer, offset, count_buffer, count_offset, .. } => {
-            Some(if count { (count_buffer, count_offset) } else { (buffer, offset) })
-        }
-        _ => None,
-    }
-}
-
-fn place(command: &Command, count: bool) -> Option<Place> {
-    let (buffer, offset) = match command {
-        Command::DrawIndirect { buffer, offset, .. }
-        | Command::DrawIndexedIndirect { buffer, offset, .. }
-        | Command::DrawMeshTasksIndirect { buffer, offset, .. }
-        | Command::DispatchIndirect { buffer, offset }
-            if !count =>
-        {
-            (buffer, offset)
-        }
-        Command::DrawIndirectCount { buffer, offset, count_buffer, count_offset, .. }
-        | Command::DrawIndexedIndirectCount { buffer, offset, count_buffer, count_offset, .. }
-        | Command::DrawMeshTasksIndirectCount { buffer, offset, count_buffer, count_offset, .. } => {
-            if count { (count_buffer, count_offset) } else { (buffer, offset) }
-        }
-        _ => return None,
-    };
-    Some((handles::buffer_raw(*buffer), *offset))
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Use {
     stream: usize,
     command: usize,
-    count: bool,
+    /// Which of the command's places (`places.rs`).
+    which: u8,
     range: Range,
 }
 
@@ -144,25 +123,26 @@ pub(crate) fn named(streams: &[Stream]) -> Named {
     if bans::now_ms().saturating_sub(LAST_MS.load(Relaxed)) > KEEP_MS {
         *held = None;
         ANY.store(false, Relaxed);
+        WIDE.store(false, Relaxed);
     }
-    let named = held.as_ref().map(|n| find(streams, n)).unwrap_or_default();
+    let named = held.as_ref().map(|n| find(streams, n, WIDE.load(Relaxed))).unwrap_or_default();
     NAMED.fetch_add(named.0.len() as u64, Relaxed);
     named
 }
 
-fn find(streams: &[Stream], notes: &FxHashMap<Place, Range>) -> Named {
+fn find(streams: &[Stream], notes: &FxHashMap<Place, Range>, wide: bool) -> Named {
     let mut out = Vec::new();
     for (stream, s) in streams.iter().enumerate() {
         let mut look = |command: usize, c: &Command| {
-            for count in [false, true] {
-                if let Some(&range) = place(c, count).and_then(|p| notes.get(&p)) {
-                    out.push(Use { stream, command, count, range });
+            for which in 0..2 {
+                if let Some(&range) = place(c, which).and_then(|p| notes.get(&p)).filter(|r| fits(c, r.1)) {
+                    out.push(Use { stream, command, which, range });
                 }
             }
         };
         match s.index() {
-            Some(index) => index.indirect().iter().for_each(|&i| look(i as usize, &s.commands()[i as usize])),
-            None => s.commands().iter().enumerate().for_each(|(i, c)| look(i, c)),
+            Some(index) if !wide => index.indirect().iter().for_each(|&i| look(i as usize, &s.commands()[i as usize])),
+            _ => s.commands().iter().enumerate().for_each(|(i, c)| look(i, c)),
         }
     }
     Named(out)
@@ -196,7 +176,7 @@ impl Named {
             let due: Vec<(&Use, Place)> = uses
                 .iter()
                 .filter_map(|u| Some((u, live(u.range)?)))
-                .filter(|(u, to)| place(&stream.commands()[u.command], u.count) != Some(*to))
+                .filter(|(u, to)| place(&stream.commands()[u.command], u.which) != Some(*to))
                 .collect();
             if due.is_empty() {
                 continue;
@@ -206,10 +186,7 @@ impl Named {
             let widened = old.take_widened_indirect_ordinals();
             let mut commands = old.into_commands();
             for (u, to) in &due {
-                if let Some((buffer, offset)) = place_mut(&mut commands[u.command], u.count) {
-                    (*buffer, *offset) = (handles::buffer(to.0), to.1);
-                    n += 1;
-                }
+                n += u64::from(set_place(&mut commands[u.command], u.which, *to));
             }
             *stream = Stream::from_commands(commands);
             stream.set_widened_indirect_ordinals(widened);
@@ -218,10 +195,14 @@ impl Named {
     }
 }
 
-/// Where a live shadow whose move was watched holds the whole range (the rule of `small_device`: tables and arguments go together).
+/// Where a live shadow whose move was watched holds the whole range (the rule of `moved_device`: tables and arguments go together).
 fn live((address, len): Range) -> Option<Place> {
+    #[cfg(test)]
+    if let Some((place, _)) = super::large_move::stand_in::serves(address, len, true) {
+        return Some(place);
+    }
     let (plan, id) = PUBLISHED.load().at(address)?;
-    if !(plan.is_small() || counters::watches_medium(plan.len())) || plan.cover(address, len) != Cover::Inside {
+    if !super::moves_watched(&plan) || plan.cover(address, len) != Cover::Inside {
         return None;
     }
     let sh = shadow(id)?;

@@ -116,6 +116,8 @@ static HELD_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Every range proposed as a small shadow, sorted by start. A range may move again, so one goes only for want of room ([`insert`]).
 static WATCH: LazyLock<ArcSwap<Watch>> = LazyLock::new(Default::default);
 static WRITE: Mutex<()> = Mutex::new(());
+/// Large ranges watched at once (`large_move.rs`); those over it wait for a later tick.
+const LARGE_MOST: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Watched {
@@ -135,6 +137,9 @@ const PAGE_BITS: usize = 1 << 14;
 #[derive(Default)]
 pub(crate) struct Watch {
     ranges: Vec<Watched>,
+    /// Those of [`LONGEST`] and more that are about to move or just did, sorted by start, and the longest one.
+    large: Vec<Watched>,
+    large_most: u64,
     /// A bit for every 64 KiB page (folded) that holds bytes of a range: nearly every view is told apart by this alone. Empty: no range.
     pages: Vec<u64>,
     /// A hash of the ranges' bounds: two watches with the same one hold the same views.
@@ -147,16 +152,17 @@ fn page_bit(page: u64) -> (usize, u64) {
 }
 
 impl Watch {
-    fn of(ranges: Vec<Watched>) -> Watch {
+    fn of(ranges: Vec<Watched>, large: Vec<Watched>) -> Watch {
         let mut pages = vec![0; PAGE_BITS / 64];
         for page in ranges.iter().flat_map(|r| r.start >> 16..=r.end.saturating_sub(1).max(r.start) >> 16) {
             let (word, bit) = page_bit(page);
             pages[word] |= bit;
         }
-        let names = ranges.iter().fold(ranges.len() as u64, |h, r| {
+        let names = ranges.iter().chain(&large).fold(ranges.len() as u64, |h, r| {
             [r.start, r.end].iter().fold(h, |h, v| (h.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15))
         });
-        Watch { ranges, pages, names }
+        let large_most = large.iter().map(|r| r.end - r.start).max().unwrap_or(0);
+        Watch { ranges, large, large_most, pages, names }
     }
 
     pub(crate) fn names(&self) -> u64 {
@@ -167,7 +173,18 @@ impl Watch {
     #[inline]
     pub(crate) fn holds(&self, start: u64, len: u64) -> bool {
         let (word, bit) = page_bit(start >> 16);
-        self.pages.get(word).is_some_and(|w| w & bit != 0) && contains(&self.ranges, start, start.saturating_add(len))
+        self.pages.get(word).is_some_and(|w| w & bit != 0) && contains(&self.ranges, LONGEST, start, start.saturating_add(len)) || self.holds_large(start, len)
+    }
+
+    /// Whether it lies in a watched large range.
+    #[inline]
+    pub(crate) fn holds_large(&self, start: u64, len: u64) -> bool {
+        !self.large.is_empty() && contains(&self.large, self.large_most, start, start.saturating_add(len))
+    }
+
+    /// The longest view that can lie in a watched range.
+    pub(crate) fn most(&self) -> u64 {
+        self.large_most.max(LONGEST)
     }
 }
 
@@ -221,9 +238,10 @@ fn insert(all: &[Watched], start: u64, end: u64, now: u64, keep_ms: u64, served:
     Some(v)
 }
 
-fn contains(all: &[Watched], start: u64, end: u64) -> bool {
-    // No range is longer than this: only those that start within it before `start` can hold `start`.
-    let lo = all.partition_point(|r| r.start + LONGEST < start);
+/// `longest`: no range of `all` is longer.
+fn contains(all: &[Watched], longest: u64, start: u64, end: u64) -> bool {
+    // only those that start within it before `start` can hold `start`.
+    let lo = all.partition_point(|r| r.start + longest < start);
     all[lo..].iter().take_while(|r| r.start <= start).any(|r| end <= r.end)
 }
 
@@ -251,8 +269,10 @@ pub(crate) fn lost(view: Option<(u64, u64)>) {
     match view {
         None => LOST_ALL.store(now, Relaxed),
         Some((start, len)) => {
-            if let Some(v) = with_loss(&WATCH.load().ranges, start, start.saturating_add(len), now) {
-                WATCH.store(std::sync::Arc::new(Watch::of(v)));
+            let (old, end) = (WATCH.load(), start.saturating_add(len));
+            let (small, large) = (with_loss(&old.ranges, start, end, now), with_loss(&old.large, start, end, now));
+            if small.is_some() || large.is_some() {
+                WATCH.store(std::sync::Arc::new(Watch::of(small.unwrap_or_else(|| old.ranges.clone()), large.unwrap_or_else(|| old.large.clone()))));
             }
         }
     }
@@ -280,12 +300,51 @@ pub(super) fn begin(start: u64, len: u64) -> Option<Moving> {
     })
 }
 
+/// A move that goes ahead although its lists were not looked at (`large_move.rs`).
+pub(super) fn begin_unseen() -> Moving {
+    crate::list::roots::stamp_trace::locked(|| MOVING.store(true, Relaxed));
+    Moving(())
+}
+
+/// Whether a move that [`begin`] let go is under way.
+pub(super) fn is_moving() -> bool {
+    MOVING.load(Relaxed)
+}
+
+/// The large range `[start, start + len)` is due to move, or just did: its lists are looked at from now on, for [`AFTER_MS`].
+pub(super) fn look_at_large(start: u64, len: u64) {
+    let _one = WRITE.lock();
+    let now = super::bans::now_ms();
+    let old = WATCH.load();
+    if let Some(large) = with_large(&old.large, start, start + len, now) {
+        WATCH.store(std::sync::Arc::new(Watch::of(old.ranges.clone(), large)));
+    }
+    arm(now, AFTER_MS);
+}
+
+/// `all` with `[start, end)` asked for at `now`, without those nobody asked for lately. `None`: no room.
+fn with_large(all: &[Watched], start: u64, end: u64, now: u64) -> Option<Vec<Watched>> {
+    let mut v: Vec<Watched> = all.iter().copied().filter(|w| (w.start, w.end) == (start, end) || w.last + 2 * AFTER_MS >= now).collect();
+    if let Some(w) = v.iter_mut().find(|w| (w.start, w.end) == (start, end)) {
+        w.last = now;
+        return Some(v);
+    }
+    if v.len() >= LARGE_MOST {
+        return None;
+    }
+    let at = v.partition_point(|w| (w.start, w.end) < (start, end));
+    v.insert(at, Watched { start, end, since: now, last: now, lost: 0 });
+    Some(v)
+}
+
 /// Whether the small range may move now: a list recorded before the move and issued after it can be repaired only if its tables were
 /// looked at. w303: after a ban the counter of `151fe94a` moved back 0 ms into somebody else's watch, the lists on their way
 /// added to the old copy, and it went home again, for the run: 2.5 ms a frame there and 1.2 in its two neighbours.
 pub(crate) fn may_move(start: u64, len: u64) -> bool {
     let ready = armed() && crate::list::roots::stamp_trace::covers();
-    let (ok, but_for_losses) = looked(&WATCH.load().ranges, start, start + len, SINCE.load(Relaxed), LOST_ALL.load(Relaxed), super::bans::now_ms());
+    let watch = WATCH.load();
+    let all = if super::large_move::watches(len) { &watch.large } else { &watch.ranges };
+    let (ok, but_for_losses) = looked(all, start, start + len, SINCE.load(Relaxed), LOST_ALL.load(Relaxed), super::bans::now_ms());
     EARLY.fetch_add(u64::from(!(ready && ok)), Relaxed);
     PUT_OFF.fetch_add(u64::from(ready && !ok && but_for_losses), Relaxed);
     ready && ok
@@ -312,8 +371,9 @@ pub(super) fn still_waiting(start: u64, len: u64) {
 fn watch(start: u64, len: u64, delay_ms: u64) {
     let _one = WRITE.lock();
     let now = super::bans::now_ms();
-    if let Some(v) = insert(&WATCH.load().ranges, start, start + len, now, super::delay_ms() + AFTER_MS, super::serves) {
-        WATCH.store(std::sync::Arc::new(Watch::of(v)));
+    let old = WATCH.load();
+    if let Some(v) = insert(&old.ranges, start, start + len, now, super::delay_ms() + AFTER_MS, super::serves) {
+        WATCH.store(std::sync::Arc::new(Watch::of(v, old.large.clone())));
     }
     // The watch is published first: a table recorded while armed is compared with it.
     arm(now, delay_ms + AFTER_MS);
@@ -369,8 +429,8 @@ mod tests {
             (0x1400, 0x1404, false),
             (0x4000, 0x4004, false),
         ] {
-            assert_eq!(contains(&all, s, e), want, "{s:#x}..{e:#x}");
-            assert_eq!(Watch::of(all.clone()).holds(s, e - s), want, "{s:#x}..{e:#x}");
+            assert_eq!(contains(&all, LONGEST, s, e), want, "{s:#x}..{e:#x}");
+            assert_eq!(Watch::of(all.clone(), Vec::new()).holds(s, e - s), want, "{s:#x}..{e:#x}");
         }
     }
 
@@ -384,7 +444,7 @@ mod tests {
         let served = |s: u64, _| s <= 0x2000;
         let v = insert(&all, 0x10, 0x20, 10_000, 5_000, served).unwrap();
         assert_eq!(v.len(), WATCH_MOST - WATCH_MOST / 4 + 1);
-        assert!(contains(&v, 0x1000, 0x1004) && contains(&v, 0x2000, 0x2004) && !contains(&v, 0x3000, 0x3004) && contains(&v, 0x10, 0x20));
+        assert!(contains(&v, LONGEST, 0x1000, 0x1004) && contains(&v, LONGEST, 0x2000, 0x2004) && !contains(&v, LONGEST, 0x3000, 0x3004) && contains(&v, LONGEST, 0x10, 0x20));
         assert_eq!(insert(&all, 0x10, 0x20, 1_000, 5_000, served), None, "all of them proposed lately");
     }
 

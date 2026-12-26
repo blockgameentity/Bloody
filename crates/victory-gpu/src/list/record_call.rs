@@ -399,6 +399,9 @@ pub(super) fn copy_buffer(
         refused_copy("overlapping copy within one buffer", src, dst, size);
         return;
     }
+    for (span, base, offset) in [(from, src, src_offset), (to, dst, dst_offset)] {
+        crate::phys::vram_shadow::args::note_place((span.0, span.1), base + offset, size);
+    }
     record(
         this,
         Command::CopyBuffer {

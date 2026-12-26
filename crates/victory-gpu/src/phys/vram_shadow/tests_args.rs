@@ -1,4 +1,5 @@
 use super::*;
+use victory_vulkan::stream::handles;
 
 const HOST: u64 = 0x11;
 const VRAM: u64 = 0x22;
@@ -44,12 +45,12 @@ fn the_bad_records_of_the_logs_are_the_edge_poison() {
 fn every_indirect_command_reads_its_arguments_and_its_count_from_the_shadow() {
     let mut streams = vec![Stream::default(), Stream::from_commands(every_kind())];
     let n = notes(&[((HOST, 0x100), (LIST, 12)), ((HOST, 0x200), (LIST + 0x400, 4))]);
-    let named = find(&streams, &n);
+    let named = find(&streams, &n, false);
     assert_eq!(named.0.len(), 7 + 3);
     assert_eq!(named.repair_with(&mut streams, shadowed), 10);
     for c in streams[1].commands() {
-        assert_eq!(place(c, false), Some((VRAM, 0x20)), "{}", c.name());
-        assert!(place(c, true).is_none_or(|p| p == (VRAM, 0x420)), "{}", c.name());
+        assert_eq!(place(c, 0), Some((VRAM, 0x20)), "{}", c.name());
+        assert!(place(c, 1).is_none_or(|p| p == (VRAM, 0x420)), "{}", c.name());
     }
     assert_eq!(named.repair_with(&mut streams, shadowed), 0, "nothing left to do");
 }
@@ -64,10 +65,10 @@ fn what_no_shadow_serves_or_nobody_noted_stays() {
     ])];
     // The first lies in no shadow, the second was not noted, the last is another buffer.
     let n = notes(&[((HOST, 0x100), (LIST + 32_768 - 8, 12))]);
-    let named = find(&streams, &n);
+    let named = find(&streams, &n, false);
     assert_eq!(named.0.len(), 1);
     assert_eq!(named.repair_with(&mut streams, shadowed), 0);
-    assert_eq!(place(&streams[0].commands()[0], false), Some((HOST, 0x100)));
+    assert_eq!(place(&streams[0].commands()[0], 0), Some((HOST, 0x100)));
 }
 
 #[test]
@@ -79,7 +80,7 @@ fn a_repair_keeps_the_order_of_the_commands_and_the_widened_barriers() {
     ]);
     s.set_widened_indirect_ordinals(vec![3, 5]);
     let mut streams = vec![s];
-    let named = find(&streams, &notes(&[((HOST, 0x100), (LIST, 12))]));
+    let named = find(&streams, &notes(&[((HOST, 0x100), (LIST, 12))]), false);
     assert_eq!(named.repair_with(&mut streams, shadowed), 1);
     assert_eq!(streams[0].widened_indirect_ordinals(), [3, 5]);
     let c = streams[0].commands();
@@ -89,7 +90,7 @@ fn a_repair_keeps_the_order_of_the_commands_and_the_widened_barriers() {
 #[test]
 fn a_submission_is_held_only_for_the_range_its_arguments_lie_in() {
     let streams = [Stream::from_commands(every_kind())];
-    let named = find(&streams, &notes(&[((HOST, 0x100), (LIST + 0x40, 12))]));
+    let named = find(&streams, &notes(&[((HOST, 0x100), (LIST + 0x40, 12))]), false);
     assert!(named.touches(LIST, LIST + 32_768) && named.touches(LIST + 0x4b, LIST + 0x100));
     assert!(!named.touches(LIST, LIST + 0x40) && !named.touches(LIST + 0x4c, LIST + 0x100));
     assert!(!Named::default().touches(0, u64::MAX));
@@ -121,8 +122,8 @@ fn the_index_names_what_a_walk_names() {
     let walked = [Stream::default(), Stream::from_commands(s.commands().to_vec())];
     let indexed = [Stream::default(), s];
     assert!(indexed[1].index().is_some() && walked[1].index().is_none());
-    assert_eq!(find(&indexed, &n).0, find(&walked, &n).0);
-    assert_eq!(find(&indexed, &n).0.len(), 50);
+    assert_eq!(find(&indexed, &n, false).0, find(&walked, &n, false).0);
+    assert_eq!(find(&indexed, &n, false).0.len(), 50);
 }
 
 #[test]
@@ -134,7 +135,7 @@ fn args_walk_cost() {
     let n: FxHashMap<Place, Range> = (0..400).map(|i| ((1 + i % 40, i / 40 * 16), (LIST + i * 16, 12))).collect();
     for _ in 0..2 {
         for (name, frame) in [("argument places, every command", &plain), ("argument places, by index", &indexed)] {
-            time(name, || frame.iter().for_each(|s| drop(std::hint::black_box(find(s, &n)))));
+            time(name, || frame.iter().for_each(|s| drop(std::hint::black_box(find(s, &n, false)))));
         }
     }
 }

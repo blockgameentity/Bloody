@@ -24,12 +24,14 @@ pub(super) struct Cand {
     pub(super) asked: bool,
     /// Large, and sighted while the table had no room for it: it needs more hits (`cands_large.rs`).
     pub(super) late: bool,
+    /// Ripe, and waits only for its lists to be looked at (`large_move.rs`).
+    pub(super) due: bool,
 }
 
 impl Cand {
     pub(super) fn new(wide: bool) -> Cand {
         let now = std::time::Instant::now();
-        Cand { hits: 0, first: now, last: now, frame: u64::MAX - 1, said: false, wide, asked: false, late: false }
+        Cand { hits: 0, first: now, last: now, frame: u64::MAX - 1, said: false, wide, asked: false, late: false, due: false }
     }
 
     /// A sighting in `frame` (`u64::MAX` = by thread: every first sighting of a thread counts). Another thread's
@@ -338,6 +340,13 @@ pub(super) fn propose(start: u64, len: u64, frame: u64) {
     c.enter((start, len), || Cand::new(false)).hit(frame);
 }
 
+/// `[start, start + len)`, which [`ripe`] just handed out, is handed out again next tick.
+pub(super) fn keep(start: u64, len: u64) {
+    let mut c = CANDS.lock();
+    let e = c.enter((start, len), || Cand::new(false));
+    (e.due, e.late) = (true, false);
+}
+
 /// The candidates ripe for a shadow now, and whether as a wide one, removed from the list. One that has waited long without the hits is
 /// said once (`verdict::unripe`): the answer to "why was no shadow tried".
 pub(super) fn ripe() -> Vec<(u64, u64, bool)> {
@@ -346,12 +355,12 @@ pub(super) fn ripe() -> Vec<(u64, u64, bool)> {
     // The skinning ring does not wait out the delay: every frame before its shadow is a frame of PCIe writes.
     let ring = crate::phys::vram_tiles::written::ring::fast_track;
     let out: Vec<(u64, u64, bool)> =
-        c.seen.iter().filter(|(k, e)| e.hits >= e.need(hits) && (e.first.elapsed() >= delay || ring(k.0, k.1))).map(|(k, e)| (k.0, k.1, e.wide)).collect();
+        c.seen.iter().filter(|(k, e)| e.due || e.hits >= e.need(hits) && (e.first.elapsed() >= delay || ring(k.0, k.1))).map(|(k, e)| (k.0, k.1, e.wide)).collect();
     for k in &out {
         let late = c.seen.remove(&(k.0, k.1)).is_some_and(|e| e.late);
         cands_large::moved(late);
     }
-    for (k, e) in c.seen.iter_mut().filter(|(_, e)| !e.said && e.hits < hits && e.first.elapsed() >= verdict::unripe_after()) {
+    for (k, e) in c.seen.iter_mut().filter(|(_, e)| !e.said && !e.due && e.hits < hits && e.first.elapsed() >= verdict::unripe_after()) {
         e.said = true;
         verdict::unripe(k.0, k.1, e.hits);
     }
