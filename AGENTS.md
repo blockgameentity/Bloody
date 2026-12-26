@@ -446,6 +446,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   are fetched side by side, as on the console, not one after another behind branches. Skinned depth draws are that chain: 15520833 147 -> 87 serial load rounds on its longest path, 8b5761c2 40 -> 19.
   `=all` (or `all:<n>`) does the same for compute and pixel programs: 40 small compute kernels 1,208 -> 723 serial rounds in all, 20 pixel programs 2,679 -> 1,725 (static count). What may pass a write
   is decided in `resolve_batch_order.rs`: root slots and guard words always, a view record only where the console never loads that table offset after a write, barrier or cache invalidation of its own, data never.
+  No `auto`: no rule the emitter can evaluate separates winners from losers of `=all` (w354; `docs/status/resolve-batch-auto-2026-12-26.md`).
   Needs a warm; read the `mesh` column of `scripts/repeat-probe`. archdiff with the flat guard: `VICTORY_GUARD_FLAT=1 VICTORY_GUARD_TABLE_REGS=1`, `ARCHDIFF_FLAT_HOLES=<n>` refuses pages,
   `ARCHDIFF_SWITCH_ON=<value>` is the A/B of a switch that is off by default.
 - **Indexed register moves (2026-12-26, `VICTORY_MOVREL_NARROW=1`, off, keyed; never run on a device).** `v_movrels/v_movreld` chose among every register up to the program's last, in a loop over the lanes' indices.
