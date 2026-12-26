@@ -7,7 +7,10 @@
 //! barriers, whether it is the state machine, or the refusal, and `zeroed`, the reads of the other half answered 0.
 //! `ARCHDIFF_XCHG_CENSUS=today`: with the switch off, the programs with such a read, or with an exchange nested as
 //! copies that lanes of one workgroup may take apart (`copied`; the second word of the totals line counts the
-//! structured ones). Host wave 32. `ARCHDIFF_HASH=<prefix>,..` splits a run.
+//! structured ones).
+//! `ARCHDIFF_XCHG_CENSUS=refused`: like the default site mode, but prints only programs that *lose* a uniform
+//! collective site under `VICTORY_LDS_NO_SKIP=1` (fast guard: no SPIR-V emit).
+//! Host wave 32. `ARCHDIFF_HASH=<prefix>,..` splits a run.
 
 use victory_shader::gfx10::Fields;
 use victory_shader::native::{NativeProgram, StageIo};
@@ -46,23 +49,26 @@ fn sites(p: &NativeProgram) -> Option<Vec<(usize, bool)>> {
     Some(out)
 }
 
-/// The module's shape, and how many reads of the other half's lanes it answers with 0.
-fn shape(e: &archive::Entry) -> (String, usize) {
+/// The module's shape, barriers (if structured), and how many reads of the other half's lanes it answers with 0.
+fn shape(e: &archive::Entry) -> (String, Option<usize>, usize) {
     // A program is translated again for a second plan: count each time from here.
     ZEROED.set(0);
-    let shape = match victory_shader::emit::with_program(&e.hash, || {
+    let (shape, barriers) = match victory_shader::emit::with_program(&e.hash, || {
         crate::driver::translate_program(&e.program)
     }) {
         Ok(t) => {
             let barriers = crate::emitter::tests::count(&t.spirv, Op::ControlBarrier);
-            format!(
-                "{} barriers {barriers}",
-                if t.machine { "machine" } else { "structured" }
+            (
+                format!(
+                    "{} barriers {barriers}",
+                    if t.machine { "machine" } else { "structured" }
+                ),
+                (!t.machine).then_some(barriers),
             )
         }
-        Err(err) => format!("refused: {err}"),
+        Err(err) => (format!("refused: {err}"), None),
     };
-    (shape, ZEROED.get())
+    (shape, barriers, ZEROED.get())
 }
 
 #[test]
@@ -71,7 +77,7 @@ fn exchange_census() {
         return;
     };
     victory_shader::emit::set_host_max_wave(32);
-    let (mut seen, mut with, mut moved) = (0usize, 0usize, 0usize);
+    let (mut seen, mut with, mut moved, mut refused) = (0usize, 0usize, 0usize, 0usize);
     for e in archive::compute(&data, "", usize::MAX) {
         seen += 1;
         let StageIo::Cs(cs) = &e.program.io else {
@@ -81,7 +87,7 @@ fn exchange_census() {
         if mode == "today" {
             set(false);
             COPIED.set(Some(0));
-            let (shape, zeroed) = shape(&e);
+            let (shape, _, zeroed) = shape(&e);
             let copied = COPIED.get().unwrap_or(0);
             with += usize::from(shape.starts_with("structured") && copied > 0);
             if zeroed > 0 || copied > 0 {
@@ -96,11 +102,19 @@ fn exchange_census() {
                 shape(&e)
             });
             with += 1;
+            let bar_drop = matches!((off.1, on.1), (Some(a), Some(b)) if b < a);
+            let zeroed_up = on.2 > off.2;
             if off != on {
                 moved += 1;
+                let tag = if bar_drop || zeroed_up {
+                    refused += 1;
+                    "module REFUSED"
+                } else {
+                    "module"
+                };
                 println!(
-                    "module {} {} threads {threads} | {} zeroed {} | {} zeroed {}",
-                    e.hash, e.name, off.0, off.1, on.0, on.1
+                    "{tag} {} {} threads {threads} | {} zeroed {} | {} zeroed {}",
+                    e.hash, e.name, off.0, off.2, on.0, on.2
                 );
             }
             continue;
@@ -117,8 +131,15 @@ fn exchange_census() {
             moved += 1;
             let lost: Vec<_> = off.iter().filter(|s| !on.contains(s)).collect();
             let cross = lost.iter().filter(|s| s.1).count();
+            if !lost.is_empty() {
+                refused += 1;
+            }
+            if mode == "refused" && lost.is_empty() {
+                continue;
+            }
+            let tag = if mode == "refused" { "refused" } else { "site" };
             println!(
-                "site {} {} threads {threads} off {} on {} lost {} cross {cross}",
+                "{tag} {} {} threads {threads} off {} on {} lost {} cross {cross}",
                 e.hash,
                 e.name,
                 off.len(),
@@ -127,5 +148,8 @@ fn exchange_census() {
             );
         }
     }
-    println!("exchange census: {seen} programs, {with} with sites, {moved} change");
+    println!("exchange census: {seen} programs, {with} with sites, {moved} change, {refused} refused");
+    if mode == "refused" && std::env::var_os("ARCHDIFF_XCHG_FAIL").is_some() {
+        assert_eq!(refused, 0, "{refused} programs lost uniform collective sites under VICTORY_LDS_NO_SKIP=1");
+    }
 }
