@@ -91,6 +91,7 @@ fn bench_low_stamp() {
             println!("{name}, {mib} MiB cold: off {off:.0} ns, on {on:.0} ns a table (x{:.2}, {:+.0} ns)", off / on, on - off);
         }
     }
+    parts();
     let t = std::time::Instant::now();
     for _ in 0..10_000 {
         std::hint::black_box(low_arena::pieces());
@@ -99,4 +100,40 @@ fn bench_low_stamp() {
     retire_imports(LO, HI);
     retire_imports(HIGH, HIGH + (8 << 20));
     switches_off();
+}
+
+/// What of the walk a vector kernel could take over: warm tables of 8 low views, bound new (decode, notes, writes), bound
+/// again (decode, notes, compare) and only decoded and mapped.
+fn parts() {
+    TEST_ON.with(|t| t.set(Some(true)));
+    const TABLES: usize = 64;
+    let mem = vec![[0u64; 4]; TABLES * SLOTS as usize + 1];
+    let at = |n: usize| ((mem.as_ptr() as u64 + 31) & !31) + n as u64 * SLOTS * 32;
+    let pieces = low_arena::pieces();
+    let mut best = [f64::MAX; 3];
+    for r in 0..2000u64 {
+        for n in 0..TABLES {
+            fill(at(n), r * TABLES as u64 + n as u64, &[]);
+        }
+        for ns in &mut best[..2] {
+            let t = std::time::Instant::now();
+            for n in 0..TABLES {
+                std::hint::black_box(low_pass(at(n), SLOTS as usize));
+            }
+            *ns = ns.min(t.elapsed().as_nanos() as f64 / TABLES as f64);
+        }
+        let t = std::time::Instant::now();
+        for n in 0..TABLES {
+            for i in 0..SLOTS as usize {
+                let words = words_of(at(n), i);
+                let lean = match words[2] >> 30 {
+                    1 => crate::descriptor::constant_view(words).map(|(buf, size)| (buf, size)),
+                    _ => placed_low(words, false).map(|(buf, size, ..)| (buf, size)),
+                };
+                std::hint::black_box(lean.and_then(|(buf, size)| pieces.device(buf, size)));
+            }
+        }
+        best[2] = best[2].min(t.elapsed().as_nanos() as f64 / TABLES as f64);
+    }
+    println!("the walk over 8 low views, best: new {:.0} ns, bound again {:.0} ns, decode and map alone {:.0} ns", best[0], best[1], best[2]);
 }
