@@ -676,6 +676,14 @@ pub(crate) fn with_dispatch_writes<R>(list: usize, f: impl FnOnce(Option<&[(u64,
     out
 }
 
+/// Drops the walk `on_dispatch` left for the hint of `list`, for a hint that answered without it: a later
+/// dispatch that hands nothing over would be answered with these tables. Walks nothing.
+pub(crate) fn discard_handoff(list: usize) {
+    if let Some(r) = walk::take_handoff_box(list) {
+        walk::pool_give_box(r);
+    }
+}
+
 /// What a compute dispatch of `list` may write, for the clamp planner's hint
 /// (`VICTORY_DISPATCH_BARRIERS=precise`): the buffers of its table UAVs and the import windows
 /// of its root UAVs. `None` when nothing could be resolved (the caller says "unknown").

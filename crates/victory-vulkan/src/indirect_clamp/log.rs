@@ -36,6 +36,8 @@ pub(super) static SKIPPED: AtomicU64 = AtomicU64::new(0);
 pub(super) static SKIPPED_NULL: AtomicU64 = AtomicU64::new(0);
 /// Indirect dispatches that joined a span over a barrier or a pass edge ([`super::switches::join`]).
 pub(super) static JOINED: AtomicU64 = AtomicU64::new(0);
+/// Clamp passes `VICTORY_PRECISE_DEEP` saved ([`super::Plan::deep_spared`]).
+pub(super) static DEEP_SPARED: AtomicU64 = AtomicU64::new(0);
 /// Barriers in front of a batch, and behind one, that another batch at the same command stood for
 /// ([`super::switches::share`]).
 pub(super) static PRE_SHARED: AtomicU64 = AtomicU64::new(0);
@@ -69,6 +71,7 @@ pub fn fields() -> Vec<(&'static str, u64)> {
         ("indirect.clamp_skipped_null", SKIPPED_NULL.load(Relaxed)),
         ("indirect.clamp_pre_barrier_elided", super::gpu::ELIDED_PRE.load(Relaxed)),
         ("indirect.clamp_joined", JOINED.load(Relaxed)),
+        ("indirect.clamp_deep_spared", DEEP_SPARED.load(Relaxed)),
         ("indirect.clamp_pre_shared", PRE_SHARED.load(Relaxed)),
         ("indirect.clamp_post_shared", POST_SHARED.load(Relaxed)),
         ("indirect.clamp_pre_range_free", PRE_RANGE_FREE.load(Relaxed)),

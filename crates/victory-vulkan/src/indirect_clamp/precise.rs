@@ -29,6 +29,10 @@ pub enum WriteSet {
     /// the root scan does not read) may name: a heap-indexed UAV can only write memory some UAV
     /// descriptor points at, so it conflicts with a record only if [`DispatchHint::args_in_uav`].
     Heap(Arc<[Range]>),
+    /// Exactly these ranges, as [`WriteSet::Known`], of a program that would be a [`WriteSet::Heap`]
+    /// writer without `VICTORY_PRECISE_DEEP`. Its own name only so the planner can count what it saves
+    /// ([`Writers::spared`]).
+    Deep(Arc<[Range]>),
 }
 
 /// Recorded in front of a dispatch (`Command::DispatchHint`).
@@ -71,6 +75,8 @@ pub struct Writers {
     unknown: bool,
     /// A dispatch of the span writes through heap-indexed UAVs.
     heap: bool,
+    /// A dispatch of the span is a [`WriteSet::Deep`] writer, and no batch was counted as spared since.
+    deep: bool,
     ranges: Vec<Range>,
 }
 
@@ -79,6 +85,7 @@ impl Writers {
     pub fn clear(&mut self) {
         self.unknown = false;
         self.heap = false;
+        self.deep = false;
         self.ranges.clear();
     }
 
@@ -99,6 +106,14 @@ impl Writers {
         }
     }
 
+    /// Whether a batch for `record` is saved only because a writer is [`WriteSet::Deep`]: as a heap writer it would
+    /// have conflicted. True once until the next such writer, as that conflict would have begun a new span.
+    pub fn spared(&mut self, record: Option<&Record>) -> bool {
+        let spared = self.deep && record.is_some_and(|r| r.in_uav) && !self.may_hold(record);
+        self.deep &= !spared;
+        spared
+    }
+
     /// Whether nothing was written.
     pub fn is_empty(&self) -> bool {
         !self.unknown && !self.heap && self.ranges.is_empty()
@@ -111,8 +126,9 @@ impl Writers {
             return;
         }
         match hint.map(|h| &h.writes) {
-            Some(WriteSet::Known(ranges) | WriteSet::Heap(ranges)) => {
+            Some(WriteSet::Known(ranges) | WriteSet::Heap(ranges) | WriteSet::Deep(ranges)) => {
                 self.heap |= matches!(hint.map(|h| &h.writes), Some(WriteSet::Heap(_)));
+                self.deep |= matches!(hint.map(|h| &h.writes), Some(WriteSet::Deep(_)));
                 for &range in ranges.iter().filter(|r| r.1 != 0) {
                     // Repeated indirect dispatches often share a whole UAV
                     // table. Count its coverage once, even across heap hints.

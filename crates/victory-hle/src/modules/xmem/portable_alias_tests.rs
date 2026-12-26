@@ -268,3 +268,36 @@ fn range_alone_lookup_hook_fails_closed_on_unmapped() {
     assert_eq!(range_alone_lookup(0xdead_0000, PAGE as u64), None);
     assert_eq!(range_alone_lookup(0xdead_0000, 0), None);
 }
+
+/// A thread remaps a page between "shown twice" and "not mapped", neither of them alone, while another asks: no
+/// answer may be put together from two states. (Runs and aliases asked under two locks said "alone" when the page
+/// was unmapped in between: the run was seen, its aliases were gone. `VICTORY_PRECISE_DEEP`.)
+#[test]
+fn range_alone_never_joins_two_states_of_the_books() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let backing = super::super::pages::test_backing();
+    let (base, other) = (0x6a00_0000_0000usize, 0x6a00_1000_0000usize);
+    let page = PAGE as u64;
+    books().insert(base, &slice(0, &backing), 1);
+    books().insert(other, &slice(1, &backing), 1);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let asker = s.spawn(|| {
+            let mut asked = 0u32;
+            while !done.load(Relaxed) || asked == 0 {
+                assert_ne!(range_alone_lookup(base as u64, 2 * page), Some(true));
+                asked += 1;
+            }
+        });
+        for _ in 0..20_000 {
+            books().insert(base + PAGE, &slice(1, &backing), 1);
+            books().forget(base + PAGE, PAGE);
+        }
+        done.store(true, Relaxed);
+        asker.join().unwrap();
+    });
+    books().forget(other, PAGE);
+    books().insert(base + PAGE, &slice(1, &backing), 1);
+    assert_eq!(range_alone_lookup(base as u64, 2 * page), Some(true), "shown once: alone");
+    books().forget(base, 2 * PAGE);
+}

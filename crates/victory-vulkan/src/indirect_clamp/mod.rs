@@ -82,6 +82,8 @@ mod tests_table;
 mod tests_big_table;
 #[cfg(test)]
 mod tests_dedup;
+#[cfg(test)]
+mod tests_deep;
 
 pub use log::fields;
 pub use null_skip::enabled as skip_null_enabled;
@@ -305,6 +307,8 @@ pub struct Plan {
     pub skipped_null: u32,
     /// Indirect dispatches that share a batch with one on the other side of a barrier or pass edge.
     pub joined: u32,
+    /// Clamp passes not needed because a writer's deep table slots were proved ([`precise::Writers::spared`]).
+    pub deep_spared: u32,
 }
 
 impl Plan {
@@ -517,6 +521,8 @@ fn place_batches(commands: &[Command], mode: Barriers, may_write: &dyn Fn(u64) -
                     emit(&mut plan, Kind::Dispatch, std::mem::take(&mut disp), Vec::new());
                     writers.clear();
                     wr.clear();
+                } else if precise && !disp.is_empty() {
+                    plan.deep_spared += u32::from(wr.spared(item.record.as_ref()));
                 }
                 plan.joined += u32::from(crossed && !disp.is_empty());
                 crossed = false;

@@ -247,7 +247,7 @@ impl Cache {
                     return;
                 }
                 match h.as_ref().map(|h| &h.writes) {
-                    Some(WriteSet::Known(ranges)) => {
+                    Some(WriteSet::Known(ranges) | WriteSet::Deep(ranges)) => {
                         self.entries.retain(|e| {
                             let Some(rec) = e.record else { return false };
                             !ranges.iter().any(|&w| overlap(w, rec.at))

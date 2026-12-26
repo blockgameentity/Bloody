@@ -134,6 +134,7 @@ impl<'p> Replay<'p> {
     pub fn new(plan: &'p Plan) -> Self {
         super::log::SKIPPED_NULL.fetch_add(u64::from(plan.skipped_null), Relaxed);
         super::log::JOINED.fetch_add(u64::from(plan.joined), Relaxed);
+        super::log::DEEP_SPARED.fetch_add(u64::from(plan.deep_spared), Relaxed);
         Replay {
             plan,
             bases: if plan.batches.is_empty() { Vec::new() } else { vec![None; plan.batches.len()] },

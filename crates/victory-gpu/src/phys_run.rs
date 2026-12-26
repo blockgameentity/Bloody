@@ -78,7 +78,6 @@ static RANGE_ALONE: OnceLock<RangeAloneLookup> = OnceLock::new();
 
 /// Answers whether `[va, va + len)` is fully covered by exclusively mapped physical pages under
 /// a single books read lock (`None` when no hook is registered or coverage is unknown/incomplete).
-#[allow(dead_code)]
 pub(crate) fn range_alone(va: u64, len: u64) -> Option<bool> {
     RANGE_ALONE.get()?(va, len)
 }

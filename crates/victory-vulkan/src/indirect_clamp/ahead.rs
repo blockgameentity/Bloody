@@ -93,7 +93,7 @@ impl Ahead {
                     w
                 };
                 match hint.as_ref().map(|h| &h.writes) {
-                    Some(WriteSet::Known(_) | WriteSet::Heap(_)) => {
+                    Some(WriteSet::Known(_) | WriteSet::Heap(_) | WriteSet::Deep(_)) => {
                         self.ranged.note(may, hint.as_ref());
                     }
                     _ if may => self.since.work(command),
@@ -138,7 +138,7 @@ impl Ahead {
                     return;
                 }
                 match hint.as_ref().map(|h| &h.writes) {
-                    Some(WriteSet::Known(_) | WriteSet::Heap(_)) => {
+                    Some(WriteSet::Known(_) | WriteSet::Heap(_) | WriteSet::Deep(_)) => {
                         self.ranged.note(may_write(self.pipeline), hint.as_ref());
                     }
                     _ if may_write(self.pipeline) => self.since.work(command),

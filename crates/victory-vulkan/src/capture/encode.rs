@@ -264,6 +264,7 @@ pub fn encode(c: &Command) -> Result<CmdRec, Unsupported> {
             writes: match &h.writes {
                 crate::indirect_clamp::precise::WriteSet::Unknown => None,
                 crate::indirect_clamp::precise::WriteSet::Known(r)
+                | crate::indirect_clamp::precise::WriteSet::Deep(r)
                 | crate::indirect_clamp::precise::WriteSet::Heap(r) => Some(r.iter().map(|&(a, b)| [a, b]).collect()),
             },
             args: h.args.map(|(a, b)| [a, b]),

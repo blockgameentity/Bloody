@@ -17,6 +17,8 @@
 //! `VICTORY_PRECISE_HEAP=unknown` also makes every program whose root signature has a resource
 //! heap parameter a heap program (paranoid setting); `VICTORY_PRECISE_BOUND=0` makes heap
 //! programs unknown again (the first `precise`).
+//! `VICTORY_PRECISE_DEEP=1` (off) names the exact writes of a program whose UAVs all sit at fixed table
+//! slots, some past those 16 views ([`deep`]).
 
 use std::sync::Arc;
 use std::sync::{LazyLock, Once, OnceLock};
@@ -28,6 +30,8 @@ use victory_vulkan::stream::Command;
 
 use crate::sharded::Sharded;
 
+mod deep;
+
 /// What the program does with UAVs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -37,6 +41,8 @@ pub(crate) enum Class {
     Roots,
     /// A UAV comes from the resource heap or from far into a table.
     Heap,
+    /// Every UAV sits at one of these fixed table slots, some past the scan (`VICTORY_PRECISE_DEEP`, [`deep`]).
+    Deep(&'static [deep::Uav]),
 }
 
 /// A program's class, and whether it has a UAV that is not a descriptor-table / heap entry (a root
@@ -146,7 +152,7 @@ pub(crate) fn classify(container: &[u8]) -> Info {
             _ => false,
         };
         if !reachable {
-            return Info { class: Class::Heap, root_uav };
+            return Info { class: deep::class(p), root_uav };
         }
     }
     Info { class: if any { Class::Roots } else { Class::None }, root_uav }
@@ -199,13 +205,14 @@ fn fields(out: &mut Vec<(String, u64)>) {
     ] {
         out.push((name.to_owned(), v.get()));
     }
+    deep::fields(out);
     crate::dispatch_access::fields(out);
     let (n, saturated, bufs, textures) = crate::uav_memory::stats();
     out.push(("uav_memory.intervals".to_owned(), n as u64));
     out.push(("uav_memory.saturated".to_owned(), u64::from(saturated)));
     out.push(("uav_memory.buffer_uavs".to_owned(), bufs));
     out.push(("uav_memory.texture_uavs".to_owned(), textures));
-    // The programs behind `heap` / `unresolved`, the most unknown first.
+    // The programs behind `heap` / `unresolved`, the most unknown first, then the most bounded.
     let mut sums = ByHash::default();
     for shard in &BY_HASH {
         for (h, c) in shard.0.lock().iter().flatten() {
@@ -214,7 +221,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         }
     }
     let mut rows: Vec<_> = sums.iter().collect();
-    rows.sort_by_key(|(h, c)| (std::cmp::Reverse(c[1] + c[3]), (*h).clone()));
+    rows.sort_by_key(|(h, c)| (std::cmp::Reverse((c[1] + c[3], c[0] + c[2])), (*h).clone()));
     for (h, c) in rows.into_iter().take(TOP) {
         for (k, name) in ["heap_bounded", "heap_unknown", "unresolved_bounded", "unresolved_unknown"].iter().enumerate() {
             out.push((format!("dispatch_hint.by_hash.{h}.{name}"), c[k]));
@@ -296,14 +303,14 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     if mode == HINT_INIT {
         return None;
     }
-    // Clone `hash` only for `Class::Heap` (which always records into `BY_HASH`); `Class::Roots`
+    // Clone `hash` only for `Class::Heap` and a refused `Class::Deep` (which record into `BY_HASH`); `Class::Roots`
     // only needs it on the rare unresolved path, avoiding atomic refcount traffic on ~73% of dispatches.
     let (info, prog, hash) = bound_shard(list)
         .lock()
         .as_ref()
         .and_then(|m| {
             m.get(&list).map(|(info, h, prog)| {
-                let hash = (info.class == Class::Heap).then(|| Arc::clone(h));
+                let hash = matches!(info.class, Class::Heap | Class::Deep(_)).then(|| Arc::clone(h));
                 (*info, *prog, hash)
             })
         })
@@ -323,12 +330,20 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     }
     // No UAV is a root address: whatever the scan misses is memory a descriptor names.
     let bounded = !info.root_uav && bound_on();
-    let writes = match info.class {
-        Class::None => {
+    let deep = match info.class {
+        Class::Deep(uavs) => deep::writes(list, uavs),
+        _ => None,
+    };
+    let writes = match (info.class, deep) {
+        (_, Some(ranges)) => {
+            KNOWN.add(1);
+            WriteSet::Deep(ranges)
+        }
+        (Class::None, None) => {
             NONE.add(1);
             WriteSet::Known(Arc::clone(&EMPTY_RANGES))
         }
-        Class::Heap => {
+        (Class::Heap | Class::Deep(_), None) => {
             HEAP.add(1);
             if bounded {
                 BOUNDED.add(1);
@@ -340,7 +355,7 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
                 WriteSet::Unknown
             }
         }
-        Class::Roots => {
+        (Class::Roots, None) => {
             let resolved = crate::taint::with_dispatch_writes(list, |r| r.map(arc_ranges));
             match resolved {
                 Some(r) => {

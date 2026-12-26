@@ -141,6 +141,8 @@ pub(crate) fn merge(
                 });
                 if !merged.is_empty() {
                     plan.joined += merged.len() as u32;
+                    let in_uav = merged.iter().flat_map(|&b| plan.batches[b].records.iter().flatten()).find(|r| r.in_uav).copied();
+                    plan.deep_spared += u32::from(wr.spared(in_uav.as_ref()));
                     let entry = plan.at.entry(a).or_default();
                     for b in merged {
                         plan.batches[b].start = a;
@@ -186,7 +188,11 @@ pub(crate) fn merge(
                     let known = precise
                         && matches!(
                             h.map(|h| &h.writes),
-                            Some(super::precise::WriteSet::Known(_) | super::precise::WriteSet::Heap(_))
+                            Some(
+                                super::precise::WriteSet::Known(_)
+                                    | super::precise::WriteSet::Heap(_)
+                                    | super::precise::WriteSet::Deep(_)
+                            )
                         );
                     if known {
                         wr.note(true, h);

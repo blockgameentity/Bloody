@@ -181,6 +181,20 @@ fn a_hint_gets_the_walk_of_its_hook_once_and_only_for_its_list() {
 }
 
 #[test]
+fn a_discarded_handoff_is_gone_and_another_lists_stays() {
+    let _serial = crate::test_serial::lock();
+    let t = table(0x7450, 40, None);
+    let mut c = walk::Cache::new(t.list);
+    c.roots();
+    walk::hand_off(t.list, c);
+    discard_handoff(t.list + 1);
+    assert_eq!(walk::peek_handoff(t.list, |_| ()).is_some(), walk::handoff_enabled(), "of another list");
+    discard_handoff(t.list);
+    assert!(walk::take_handoff(t.list).is_none());
+    crate::list::roots::clear_list(t.list as crate::object::This);
+}
+
+#[test]
 fn with_dispatch_writes_matches_and_keeps_pool_uav_capacity() {
     let _serial = crate::test_serial::lock();
     struct ResetPool;
