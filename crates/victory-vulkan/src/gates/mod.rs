@@ -59,6 +59,7 @@ mod g32_memory;
 mod g32_pipeline_routes;
 mod g33_draw_separators;
 mod g33_fixture;
+mod g34_first_touch;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
