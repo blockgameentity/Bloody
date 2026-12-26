@@ -50,6 +50,7 @@ mod tests_ref_cover_cmp;
 mod tests_ref_modifiers;
 mod tests_ref_more;
 mod tests_hazard;
+mod tests_ray_bins;
 mod tests_ray_chain;
 mod tests_exact_cost;
 mod tests_exact_ab;
