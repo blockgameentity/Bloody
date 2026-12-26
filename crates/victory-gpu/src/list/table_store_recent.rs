@@ -100,8 +100,8 @@ pub(super) enum Got {
 }
 
 pub(super) struct Recent {
-    sets: Box<[Set]>,
-    bodies: Box<[Body]>,
+    sets: &'static [Set],
+    bodies: &'static [Body],
 }
 
 /// `n` all-zero values from the allocator's zeroed pages.
@@ -123,8 +123,22 @@ unsafe fn zeroed<T>(n: usize) -> Box<[T]> {
 impl Recent {
     pub(super) fn new(log2: u32) -> Self {
         let n = 1usize << log2;
-        // SAFETY: both are structs of atomic integers.
-        unsafe { Self { sets: zeroed(n / WAYS), bodies: zeroed(n) } }
+        // Under a block each, so on 2 MiB pages both share one mapping, the sets behind the bodies.
+        // SAFETY: structs of atomic integers, valid as zero bytes.
+        if let Some(all) = unsafe { victory_core::huge::zeroed_static::<Body>(n + n / WAYS / 2) } {
+            let (bodies, rest) = all.split_at(n);
+            // SAFETY: `n / WAYS / 2` bodies of 128 bytes are `n / WAYS` sets of 64 (asserted above), as aligned as a
+            // body, zeroed, never freed, and nobody else holds them.
+            let sets = unsafe { std::slice::from_raw_parts(rest.as_ptr().cast::<Set>(), n / WAYS) };
+            return Self { sets, bodies };
+        }
+        // SAFETY: as above.
+        unsafe { Self { sets: Box::leak(zeroed(n / WAYS)), bodies: Box::leak(zeroed(n)) } }
+    }
+
+    /// The bodies and the sets as addresses, `[start, end)`, when they share one mapping.
+    fn span(&self) -> (usize, usize) {
+        (self.bodies.as_ptr() as usize, self.sets.as_ptr_range().end as usize)
     }
 
     #[inline]
@@ -302,7 +316,9 @@ pub(super) fn array() -> &'static Recent {
     static ARRAY: OnceLock<Recent> = OnceLock::new();
     ARRAY.get_or_init(|| {
         let log2 = std::env::var("VICTORY_TABLE_RECENT_LOG2").ok().and_then(|v| v.trim().parse().ok());
-        Recent::new(log2.map_or(DEFAULT_LOG2, |n: u32| n.clamp(8, 20)))
+        let r = Recent::new(log2.map_or(DEFAULT_LOG2, |n: u32| n.clamp(8, 20)));
+        crate::huge_tables::start(r.span());
+        r
     })
 }
 

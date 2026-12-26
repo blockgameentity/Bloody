@@ -161,6 +161,27 @@ fn format_top_files(vmas: &[Vma], top: &[(u64, usize)]) -> Vec<String> {
         .collect()
 }
 
+/// kB on 2 MiB entries by `"<class>.<backing>"` (the class that holds most of the mapping), and for the parts named in
+/// `spans` (`(name, start, end)`) the kB on 2 MiB entries and resident of the mappings that start in or run into them.
+pub fn huge_by(
+    vmas: &[Vma],
+    overlap: impl Fn(u64, u64) -> [u64; CLASSES],
+    spans: &[(&str, u64, u64)],
+) -> BTreeMap<String, u64> {
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for &(name, start, end) in spans {
+        let of = |pick: fn(&Vma) -> u64| vmas.iter().filter(|v| v.start < end && v.end > start).map(pick).sum::<u64>();
+        out.insert(format!("huge.{name}_kb"), of(|v| v.huge));
+        out.insert(format!("huge.{name}_rss_kb"), of(|v| v.rss));
+    }
+    for v in vmas.iter().filter(|v| v.huge != 0) {
+        let bytes = overlap(v.start, v.end);
+        let class = (0..CLASSES).max_by_key(|&c| bytes[c]).unwrap_or(0);
+        *out.entry(format!("huge.{}.{}_kb", CLASS_NAMES[class], backing(&v.path))).or_default() += v.huge;
+    }
+    out
+}
+
 /// `(rss_kb, pss_kb)` by `"<class>.<backing>"`. `overlap` says how many bytes
 /// of a range lie in each class (the registry's, injected so a test can stand
 /// in for it).
@@ -266,6 +287,17 @@ Pss:                  10 kB
         assert_eq!(v[1].path, "");
         assert_eq!(v[2].path, "[heap]");
         assert_eq!(v[3].start, 0x7f00_0030_0000);
+    }
+
+    #[test]
+    fn huge_pages_are_told_by_class_and_by_named_span() {
+        let _serial = crate::test_serial::lock();
+        let v = parse(TEXT);
+        let got = huge_by(&v, |_, _| [0, 0, 1, 0], &[("a", 0x7f00_0000_0000, 0x7f00_0010_0000), ("b", 0x7f00_0010_0000, 0x7f00_0010_1000)]);
+        assert_eq!(got["huge.cached.memfd_xmem_kb"], 2048);
+        assert_eq!((got["huge.a_kb"], got["huge.a_rss_kb"]), (2048, 512));
+        assert_eq!((got["huge.b_kb"], got["huge.b_rss_kb"]), (0, 100));
+        assert_eq!(got.len(), 5, "{got:?}");
     }
 
     #[test]

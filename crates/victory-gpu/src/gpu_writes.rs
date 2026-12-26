@@ -57,6 +57,14 @@ impl<const N: usize> Book<N> {
 }
 
 static BOOK: Book<WORDS> = Book::new();
+
+/// Where the book lies, `[start, end)`.
+#[cfg(target_os = "linux")]
+pub(crate) fn book_span() -> (usize, usize) {
+    let at = &raw const BOOK as usize;
+    (at, at + size_of::<Book<WORDS>>())
+}
+
 static PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether anyone asks: the tables are copied at the submission.

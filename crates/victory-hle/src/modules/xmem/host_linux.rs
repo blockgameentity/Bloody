@@ -151,11 +151,54 @@ fn map_shared_call(addr: usize, len: usize, backing: &Arc<Backing>, offset: usiz
         if p == libc::MAP_FAILED {
             return false;
         }
-        if len >= 2 * 1024 * 1024 && hugepages_enabled() {
+        // The 32-bit arena (descriptor heap, root tables, constants) is shown in pieces; a piece without the advice
+        // splits the block it shares with its neighbour.
+        let low = addr + len <= 1 << 32 && victory_core::huge::enabled();
+        if (len >= 2 * 1024 * 1024 || low) && hugepages_enabled() {
             libc::madvise(addr as *mut c_void, len, libc::MADV_HUGEPAGE);
+        }
+        if low && hugepages_enabled() {
+            collapse_low(addr, len, offset);
         }
     }
     true
+}
+
+/// `VICTORY_HUGE_TABLES=1`: the 2 MiB blocks that `[addr, addr + len)` completes, on huge pages before anything reads
+/// or pins them (a GPU import pins the arena within half a second, and pinned pages cannot be collapsed). Nothing for a
+/// view whose address and file offset differ modulo 2 MiB: no 2 MiB entry can show it.
+fn collapse_low(addr: usize, len: usize, offset: usize) {
+    use victory_core::huge::{BLOCK, collapse};
+    if let Some(blocks) = low_blocks(addr, len, offset) {
+        let began = std::time::Instant::now();
+        let asked = blocks.len() / BLOCK;
+        // SAFETY: `madvise` of title address space; where a block runs into a neighbour that is not mapped or shows
+        // something else, the kernel refuses it.
+        let made = asked - unsafe { collapse(blocks) }.len();
+        tracing::info!(at = format_args!("{addr:#x}"), asked, made, ms = began.elapsed().as_millis() as u64, "huge tables: the title's low arena");
+    }
+}
+
+fn low_blocks(addr: usize, len: usize, offset: usize) -> Option<std::ops::Range<usize>> {
+    use victory_core::huge::BLOCK;
+    let blocks = addr / BLOCK * BLOCK..(addr + len) / BLOCK * BLOCK;
+    (addr % BLOCK == offset % BLOCK && !blocks.is_empty()).then_some(blocks)
+}
+
+#[cfg(test)]
+mod huge_tests {
+    use super::low_blocks;
+
+    /// The five views of w360, in the order the title maps them.
+    #[test]
+    fn the_descriptor_heap_pieces_complete_each_block_once() {
+        assert_eq!(low_blocks(0xf6d0_0000, 0x2f0_0000, 0), None, "1 MiB off its file offset");
+        assert_eq!(low_blocks(0xf9c0_0000, 0x640_0000, 0x2f0_0000), None);
+        assert_eq!(low_blocks(0xf470_0000, 0xa0_0000, 0x930_0000), Some(0xf460_0000..0xf500_0000));
+        assert_eq!(low_blocks(0xf510_0000, 0x10_0000, 0x9d0_0000), Some(0xf500_0000..0xf520_0000));
+        assert_eq!(low_blocks(0xf520_0000, 0x1b0_0000, 0x9e0_0000), Some(0xf520_0000..0xf6c0_0000));
+        assert_eq!(low_blocks(0xf510_0000, 0x1_0000, 0x9d0_0000), None, "completes nothing");
+    }
 }
 
 /// Fresh zero pages (read-write, no commit charge) at `[addr, addr + len)`.

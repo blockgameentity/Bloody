@@ -138,6 +138,10 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
 - **New defaults this session.** Every one has `=0` to restore the old behaviour, and every translator one is keyed:
   - **Runtime:**
     - `VICTORY_VRAM_POOL` is **off** (`=1` = old). See the first bullet below.
+    - `VICTORY_HUGE_TABLES=1` (2026-12-26, **off**, no warm, never run live): 2 MiB pages for the recent root tables' array, the statics a stamp reads and
+      the title's descriptor heap (its root tables lie in it). Read `huge_tables.blocks_{asked,made}` (made far under asked = the machine had no 2 MiB
+      blocks to give) and `smaps.t<N>.huge.*` (kB on 2 MiB entries by class, `low4g`, `statics`; written with the switch off too).
+      `docs/status/huge-tables-2026-12-26.md`.
     - `VICTORY_IMAGE_SLABS` (default on since 2026-12-26, no warm; `=0` = old): images under 60 KiB share 64 KiB classes (`blocks/slab.rs`);
       rounding 2,458 -> 306 MiB of VRAM (w360, w361: pictures right, no Xid). Read `image_block_{needed,rounding}_bytes` (counted with the switch off too: the most it can give).
     - `VICTORY_STAMP_FILL` on, with `VICTORY_STAMP_FILL_WINDOW_MIB=1` and `_MAX_MIB` bounding the live bytes.

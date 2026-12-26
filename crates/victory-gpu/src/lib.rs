@@ -89,6 +89,7 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 mod gpu_writes;
+mod huge_tables;
 mod hazard;
 pub(crate) mod frame_dump;
 pub(crate) mod shader_traits;

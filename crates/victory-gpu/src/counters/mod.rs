@@ -122,6 +122,14 @@ const STAGE_NAMES: [&str; STAGES] = [
 pub const OVERFLOW_NAME: &str = "other-threads";
 
 static HISTS: [[Hist; THREADS]; STAGES] = [const { [const { Hist::new() }; THREADS] }; STAGES];
+
+/// Where the histograms lie, `[start, end)`.
+#[cfg(target_os = "linux")]
+pub(crate) fn hists_span() -> (usize, usize) {
+    let at = &raw const HISTS as usize;
+    (at, at + size_of_val(&HISTS))
+}
+
 /// A plain counter pair, count and bytes.
 struct Live {
     made: AtomicU64,
@@ -296,6 +304,7 @@ pub fn fields() -> Vec<(String, u64)> {
         // The stage over all threads.
         stage_fields(name, "all", &HISTS[s], &mut out);
     }
+    out.extend(victory_core::huge::fields());
     IMPORTS.fields("import", &mut out);
     out.push(("import.hits".into(), IMPORT_HITS.load(Relaxed)));
     out.push(("import.prefault_calls".into(), PREFAULT_CALLS.load(Relaxed)));

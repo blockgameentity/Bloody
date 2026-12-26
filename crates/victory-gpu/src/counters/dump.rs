@@ -109,6 +109,13 @@ fn sample(t: u64, age: f64) {
         format!("smaps.t{t}.memfd_xmem.huge_kb"),
         vmas.iter().filter(|v| smaps::backing(&v.path) == "memfd_xmem").map(|v| v.huge).sum(),
     ));
+    // The same by class, for the title's 32-bit arena (descriptor heap, root tables, constants) and our own statics.
+    #[cfg(target_os = "linux")]
+    {
+        let (a, b) = crate::huge_tables::bss();
+        let spans = [("low4g", 0x1_0000, 1 << 32), ("statics", a as u64, b as u64)];
+        out.extend(smaps::huge_by(&vmas, memory::overlap, &spans).into_iter().map(|(k, v)| (format!("smaps.t{t}.{k}"), v)));
+    }
     if let Some((rss, commit)) = victory_core::arena::heap_numbers() {
         out.push((format!("smaps.t{t}.mimalloc_rss_mib"), rss as u64));
         out.push((format!("smaps.t{t}.mimalloc_commit_mib"), commit as u64));

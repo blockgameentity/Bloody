@@ -16,6 +16,8 @@ pub mod ab;
 /// `VICTORY_ARENA_MAX`: how many glibc malloc arenas this process may make.
 pub mod arena;
 pub mod heap_sample;
+/// `VICTORY_HUGE_TABLES=1`: hot tables on 2 MiB pages.
+pub mod huge;
 /// `VICTORY_HOST_SLIM=1`: the cuts of our own host memory.
 pub mod slim;
 pub mod config;
