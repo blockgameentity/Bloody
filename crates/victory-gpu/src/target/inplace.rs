@@ -267,6 +267,7 @@ pub(crate) fn remake(
     if !wrote {
         return refuse(5);
     }
+    tracked.gpu_wrote.store(false, Release);
     if let Some(pk) = phys_key {
         phys_cache::record(pk.clone(), &tracked, base, mip_shift, key, true, span);
         made::detach_if_rewritten(key, &pk, &tracked);

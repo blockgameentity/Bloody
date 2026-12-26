@@ -25,6 +25,8 @@ pub(crate) struct TrackedImage {
     pub(crate) vram_bytes: u64,
     /// Hash of the title memory it was filled from, `0` = not noted (`shared_bytes`).
     pub(super) bytes: AtomicU64,
+    /// A copy on the GPU wrote it since it was last filled from memory (`mapped::gpu_writes`).
+    pub(super) gpu_wrote: AtomicBool,
 }
 
 impl TrackedImage {
@@ -36,6 +38,7 @@ impl TrackedImage {
             mip0_bytes,
             vram_bytes,
             bytes: AtomicU64::new(0),
+            gpu_wrote: AtomicBool::new(false),
         })
     }
 }

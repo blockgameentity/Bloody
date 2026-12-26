@@ -134,6 +134,7 @@ pub(super) fn texture_to_texture(
     let mut recorded = super::vulkan(list).ok_or("no list")?;
     recorded.stream_mut().push(Command::CopyImageRegion(region));
     drop(recorded);
+    crate::target::gpu_writes_image(dst.resource as usize);
     if first_seen_pair(from_format, to_format) {
         tracing::info!(
             source = crate::resource::summary(src.resource),
@@ -295,6 +296,7 @@ pub(super) fn copy_resource(list: This, dst: This, src: This) {
         }
     }
     if sub_count > 0 {
+        crate::target::gpu_writes_image(dst as usize);
         static TEX_N: AtomicU64 = AtomicU64::new(0);
         let n = TEX_N.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {

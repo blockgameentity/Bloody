@@ -67,15 +67,55 @@ fn shadow_of(key: usize) -> Option<Arc<Mutex<Shadow>>> {
     SHADOWS.lock().as_ref()?.get(&key).cloned()
 }
 
-/// Notes that the title mapped the texture `key`.
-pub(crate) fn note_mapped(key: usize) {
+/// Notes that the title mapped the texture `key`; whether that is new.
+pub(crate) fn note_mapped(key: usize) -> bool {
     let mut guard = MAPPED.lock();
     let set = guard.get_or_insert_with(FxHashSet::default);
-    if set.insert(key) {
+    let new = set.insert(key);
+    if new {
         let len = set.len();
         MAPPED_SINGLE.store(if len == 1 { key } else { 0 }, Ordering::Release);
         MAPPED_COUNT.store(len, Ordering::Release);
     }
+    new
+}
+
+/// The title maps the texture `key`. One that has an image already (`tex-prep` makes them early) was
+/// uploaded without a shadow: from here on the CPU may write it, and what it wrote is found only if
+/// the shadow exists. It says "not known", so the image is written once; [`due`] keeps that off an
+/// image the GPU wrote, which a title maps to read back.
+pub(crate) fn note_map(key: usize, desc: &ResourceDesc) {
+    // Mapped before the record is looked up: an upload that ends meanwhile sees one or the other.
+    if !note_mapped(key) || desc.gpu_writable() || !packed(desc) {
+        return;
+    }
+    let Some((start, end)) = super::made::span_of(key) else { return };
+    unknown(key, start, end - start);
+    // Caches that skip a bind may hold it, and the refresh runs at binds.
+    crate::list::table_cache::bump_texture(key);
+}
+
+/// Gives `key` a shadow that knows nothing, unless it has one: that is of a thread that made the image meanwhile.
+fn unknown(key: usize, start: u64, len: u64) {
+    let mut guard = SHADOWS.lock();
+    let map = guard.get_or_insert_with(FxHashMap::default);
+    if !map.contains_key(&key) {
+        insert(map, key, Shadow::new(start, len as usize, None));
+    }
+}
+
+/// Whether the texels of `key`'s image are the GPU's, or the memory no longer holds them: writing all
+/// of it from memory would undo that.
+fn gpu_owns(key: usize) -> bool {
+    !super::UPLOADED.contains(key)
+        || crate::hazard::gpu_written(key)
+        || TARGETS.with_ref(key, |t| t._tracked.gpu_wrote.load(Ordering::Acquire)).unwrap_or(false)
+        || super::made::span_of(key).is_some_and(|(s, e)| crate::devmem::released_overlaps(s, e))
+}
+
+/// A command that writes `key`'s image on the GPU is recorded.
+pub(crate) fn gpu_writes(key: usize) {
+    TARGETS.with_ref(key, |t| t._tracked.gpu_wrote.store(true, Ordering::Release));
 }
 
 /// Whether the title has mapped the texture `key` (its image is refreshed from
@@ -228,14 +268,8 @@ impl Upload {
 
 /// `key` was handed an image filled earlier for another address: what the memory held then is not known.
 pub(super) fn reused(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
-    if !is_mapped(key) || !packed(desc) {
-        return;
-    }
-    let mut guard = SHADOWS.lock();
-    let map = guard.get_or_insert_with(FxHashMap::default);
-    // One that is there is of a thread that made the image meanwhile.
-    if !map.contains_key(&key) {
-        insert(map, key, Shadow::new(start, len as usize, None));
+    if is_mapped(key) && packed(desc) {
+        unknown(key, start, len);
     }
 }
 
@@ -330,7 +364,7 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
     if !refresh_enabled() {
         return;
     }
-    let Some((snapshot, changed)) = rewritten(&shadow) else { return };
+    let Some((snapshot, changed)) = due(key, &shadow) else { return };
     let result = write_rows(device, key, &snapshot, changed);
     finish(key, &shadow, matches!(result, Some(Ok(_))).then_some(snapshot));
     match result {
@@ -352,6 +386,17 @@ pub(crate) fn refresh_mapped(device: &victory_vulkan::device::Device, key: usize
         }
         None => {}
     }
+}
+
+/// [`rewritten`], but an image of unknown bytes that the GPU wrote is left alone from now on.
+#[allow(clippy::type_complexity)]
+fn due(key: usize, shadow: &Mutex<Shadow>) -> Option<(Vec<u8>, Option<(usize, usize)>)> {
+    let is_unknown = shadow.try_lock()?.bytes.is_none();
+    if is_unknown && gpu_owns(key) {
+        forget_shadow(key);
+        return None;
+    }
+    rewritten(shadow)
 }
 
 /// The memory now and the first and last byte the image lacks (`None`: all of mip 0), or `None` when
@@ -450,7 +495,7 @@ fn write_rows(
 pub(super) fn next_write(key: usize) -> Option<Option<(usize, usize)>> {
     std::thread::sleep(Duration::from_millis(6));
     let shadow = shadow_of(key)?;
-    let (_, changed) = rewritten(&shadow)?;
+    let (_, changed) = due(key, &shadow)?;
     finish(key, &shadow, None);
     Some(changed)
 }
@@ -477,6 +522,7 @@ mod tests {
         // SAFETY: `memory` lives to the end of the test and nothing else borrows it.
         let write = |v: u8| unsafe { std::ptr::write_volatile((start as *mut u8).add(0x100), v) };
         note_mapped(key);
+        super::super::UPLOADED.insert(key);
         for check_ends_first in [true, false] {
             forget_shadow(key);
             Upload::begin(key, start, 0x4000, &desc()).end(true);
@@ -498,6 +544,7 @@ mod tests {
             }
             assert_eq!(next_write(key), Some(None), "all of it is written again");
         }
+        super::super::UPLOADED.remove(key);
         forget_shadow(key);
         forget_mapped(key);
         drop(memory);

@@ -171,6 +171,7 @@ fn a_mapped_image_of_unknown_bytes_is_written_whole() {
             return;
         }
         let desc = &desc.with_layout(1);
+        crate::target::UPLOADED.insert(key);
         // Mapped while the upload ran.
         let fill = filling(key, start, LEN, desc, None, false);
         mapped::note_mapped(key);
@@ -186,12 +187,56 @@ fn a_mapped_image_of_unknown_bytes_is_written_whole() {
         // An image filled for another address, some time ago.
         retire(key);
         assert_eq!(mapped::next_write(key), None);
+        crate::target::UPLOADED.insert(key);
         mapped::reused(key, start, LEN, desc);
         assert_eq!(mapped::next_write(key), Some(None));
         // One upload, no write: nothing to do. A failed one leaves the shadow as it was.
         filling(key, start, LEN, desc, None, false).done();
         assert_eq!(mapped::next_write(key), None);
         drop(filling(key, start, LEN, desc, None, false));
+        assert_eq!(mapped::next_write(key), None);
+        mapped::forget_mapped(key);
+    });
+}
+
+/// `tex-prep` made the image before the title mapped the texture to write it.
+#[test]
+fn a_texture_first_mapped_after_its_upload_is_refreshed() {
+    let key = 0xC0DE_1009;
+    with_orders(key, |_, write, start, desc| {
+        let desc = &desc.with_layout(1);
+        uploaded_with_phys(key, start, LEN, desc, None, false);
+        mapped::note_map(key, desc);
+        write();
+        assert_eq!(mapped::next_write(key), Some(None));
+        mapped::forget_mapped(key);
+    });
+}
+
+/// A map to read back what the GPU wrote must not put the memory over it.
+#[test]
+fn a_first_map_of_an_image_the_gpu_wrote_leaves_it_alone() {
+    let key = 0xC0DE_100A;
+    with_orders(key, |_, _, start, desc| {
+        let linear = &desc.with_layout(1);
+        uploaded_with_phys(key, start, LEN, linear, None, false);
+        crate::target::copied::written_by_copy(key);
+        mapped::note_map(key, linear);
+        assert_eq!(mapped::next_write(key), None);
+        mapped::forget_mapped(key);
+        retire(key);
+        // The copy comes after the map, before the first check.
+        uploaded_with_phys(key, start, LEN, linear, None, false);
+        mapped::note_map(key, linear);
+        crate::target::copied::written_by_copy(key);
+        assert_eq!(mapped::next_write(key), None);
+        mapped::forget_mapped(key);
+        retire(key);
+        // A render target: its memory is never what it shows.
+        let target = &linear.with_mips_and_flags(1, 1);
+        insert_made(key, start, start + LEN, None, false, true, None);
+        crate::target::UPLOADED.insert(key);
+        mapped::note_map(key, target);
         assert_eq!(mapped::next_write(key), None);
         mapped::forget_mapped(key);
     });

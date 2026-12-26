@@ -4079,7 +4079,7 @@ extern "win64" fn map(this: This, sub: u32, read: *const c_void, out: *mut *mut 
     // A texture the CPU can write: its image is checked against its memory
     // (`target::refresh_mapped`), since no call says when the title writes it.
     if resource(this).desc.dimension != BUFFER {
-        crate::target::note_mapped(this as usize);
+        crate::target::note_map(this as usize, &resource(this).desc);
         if sub == 0 {
             readback = crate::list::map_readback::mapped(this, &resource(this).desc, read as u64, out as u64);
         }

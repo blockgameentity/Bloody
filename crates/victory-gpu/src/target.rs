@@ -181,7 +181,9 @@ pub(crate) use made::{
     dirty_snapshot, is_dirty, note_bound_storage_slot, prefetch_dirty, retire, retire_resource, stale, touch,
 };
 pub(crate) use phys_cache::invalidate_written_range as invalidate_written_phys;
-pub(crate) use mapped::{forget_shadow as gpu_owns_mapped, is_mapped, note_mapped, refresh_mapped};
+pub(crate) use mapped::{forget_shadow as gpu_owns_mapped, gpu_writes as gpu_writes_image, is_mapped, note_map, refresh_mapped};
+#[cfg(test)]
+pub(crate) use mapped::note_mapped;
 #[cfg(test)]
 pub(crate) fn test_mark_uploaded(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
     made::uploaded(key, start, len, desc);
