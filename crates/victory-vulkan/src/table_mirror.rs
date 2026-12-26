@@ -187,7 +187,14 @@ pub fn open(device: &crate::device::Device) -> Result<bool, String> {
 /// caller's own, written and not yet issued, so nothing reads it while it is patched. `false` when the ring
 /// does not exist or a slot is outside the slice's root words.
 pub fn patch_slice(offset: u32, words: &[(u32, u64)]) -> bool {
-    crate::pipeline::parameters_base().is_some_and(|base| patch_at(base, offset, words))
+    let done = crate::pipeline::parameters_base().is_some_and(|base| patch_at(base, offset, words));
+    if done {
+        // `VICTORY_SLICE_LINES` must know these lines, or the root address stays in a later slice.
+        for &(slot, _) in words {
+            crate::pipeline::parameters_patched(offset as usize + slot as usize * 8);
+        }
+    }
+    done
 }
 
 /// [`patch_slice`] over the ring mapped at `base`.

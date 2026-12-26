@@ -394,6 +394,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   switches were priced and left off: `docs/status/zero-redirect-known-range-2026-12-25.md`.
 - **A run could lose 3.7 ms a frame by luck (2026-12-25, fixed): counters whose host copy was rewritten once went back to system memory for the run.** Read `vram_shadow.demoted.edge_write` and
   `vram_shadow.shared.*` before you compare two runs. Constants in system memory cost nothing (gate G29), and the title heap cannot live in video memory (G24: CPU reads 55 MB/s). `docs/status/counter-luck-2026-12-25.md`.
+- **Whoever writes the parameter ring tells `pipeline_slice_lines.rs` (2026-12-26).** `VICTORY_SLICE_LINES=1` (off, runtime, not run live) writes only the lines of a
+  slice that are non-zero in the ring or in the new slice; a writer that does not say so leaves an old root address in a later slice. Judge it by
+  `flush_slice + flush_bind + record` together. `slice_lines_copied / slice_lines_writes` in the GPU stats = lines of 16 a slice.
 - **`cargo xtask build-pgo` gave no gain (w281/w282, 2026-12-25): the record hooks wait for memory, not for instructions.** Exact execution counts of our own functions: load its
   `generate` build, then `llvm-profdata show --counts --all-functions`.
 - **Looking inside a kernel:** `scripts/sass <out> <hash>...` = the driver's machine code, its mix and longest path. `VICTORY_REPEAT_PROBE=<n>

@@ -842,7 +842,7 @@ impl ParametersBase {
     }
 }
 
-/// The mapped base of the parameters ring (`table_mirror::patch_slice`).
+/// The mapped base of the parameters ring (`table_mirror::patch_slice`). Who writes through it tells `slice_lines`.
 pub(crate) fn parameters_base() -> Option<usize> {
     PARAMETERS.get()
 }
@@ -1069,6 +1069,7 @@ pub fn restore_parameters(bytes: &[u8]) -> bool {
     }
     // SAFETY: the ring is mapped for the process's life with `PARAMETERS_BYTES` bytes.
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len()) };
+    slice_lines::restored(bytes.len());
     true
 }
 
@@ -1274,10 +1275,16 @@ fn write_slice(words: &[(u32, u64)]) -> u32 {
         if slice_compose() {
             let mut staged = [0u64; (PARAMETERS_SLICE_BYTES / 8) as usize];
             fill_slice(staged.as_mut_ptr(), words, seq_index, is_stamping, serial);
-            std::ptr::copy_nonoverlapping(staged.as_ptr(), slice_ptr.cast::<u64>(), staged.len());
+            if slice_lines::enabled() {
+                slice_lines::write(idx as usize, slice_ptr, &staged);
+            } else {
+                std::ptr::copy_nonoverlapping(staged.as_ptr(), slice_ptr.cast::<u64>(), staged.len());
+                slice_lines::whole(idx as usize);
+            }
         } else {
             std::ptr::write_bytes(slice_ptr, 0, PARAMETERS_SLICE_BYTES as usize);
             fill_slice(slice_ptr.cast::<u64>(), words, seq_index, is_stamping, serial);
+            slice_lines::whole(idx as usize);
         }
     }
     byte_offset as u32
@@ -1404,6 +1411,7 @@ impl Bound {
             // reads or writes them.
             Ok(pointer) => {
                 unsafe { std::ptr::write_bytes(pointer.cast::<u8>(), 0, needs.size as usize) };
+                slice_lines::forget();
                 PARAMETERS.set(pointer as usize);
             }
             Err(e) => {
@@ -2413,9 +2421,19 @@ impl Drop for Pipeline {
     }
 }
 
+#[path = "pipeline_slice_lines.rs"]
+mod slice_lines;
+pub(crate) use slice_lines::counts as slice_line_counts;
+/// The 8 bytes at ring byte `at` were rewritten (`table_mirror::patch_slice`). Call after the write.
+pub(crate) fn parameters_patched(at: usize) {
+    slice_lines::patched(at);
+}
 #[cfg(test)]
 #[path = "pipeline_slice_tests.rs"]
 mod slice_tests;
+#[cfg(all(test, target_arch = "x86_64"))]
+#[path = "pipeline_slice_lines_bench.rs"]
+mod slice_lines_bench;
 #[path = "pipeline_compute.rs"]
 mod compute;
 pub use compute::{Probe, probe_supported};

@@ -331,6 +331,10 @@ fn json() -> String {
         ("slice_abandoned", crate::slice_carry::counts().1),
         ("slice_carried_stale", crate::slice_carry::counts().2),
         ("slice_forced_pending", crate::slice_carry::counts().3),
+        // `VICTORY_SLICE_LINES`: lines / writes = lines of 16 a slice costs.
+        ("slice_lines_writes", crate::pipeline::slice_line_counts().0),
+        ("slice_lines_copied", crate::pipeline::slice_line_counts().1),
+        ("slice_lines_overtaken", crate::pipeline::slice_line_counts().2),
         ("texture_binds", BINDS.total.load(Relaxed)),
         ("texture_binds_max_per_submission", BINDS.max.load(Relaxed)),
         ("slot_rebinds", SLOT_REBINDS.load(Relaxed)),
