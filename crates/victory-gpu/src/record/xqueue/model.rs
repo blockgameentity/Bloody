@@ -132,6 +132,8 @@ struct Lane {
 struct Queue<P> {
     pos: Point,
     hold: Option<(FenceId, u64)>,
+    /// The number of the hold in `hold` (`Model::hold_id`).
+    hold_id: u64,
     backlog: VecDeque<Item<P>>,
     issuing: bool,
     ready: bool,
@@ -141,7 +143,7 @@ struct Queue<P> {
 
 impl<P> Default for Queue<P> {
     fn default() -> Self {
-        Queue { pos: [0, 0], hold: None, backlog: VecDeque::new(), issuing: false, ready: false, lbl: [0, 0] }
+        Queue { pos: [0, 0], hold: None, hold_id: 0, backlog: VecDeque::new(), issuing: false, ready: false, lbl: [0, 0] }
     }
 }
 
@@ -383,7 +385,9 @@ impl<P> Model<P> {
                 }
                 self.stats.holds += 1;
                 self.note_hold(fence);
-                self.queues.entry(queue).or_default().hold = Some((fence, value));
+                let q = self.queues.entry(queue).or_default();
+                q.hold = Some((fence, value));
+                q.hold_id = self.stats.holds;
                 self.held_count += 1;
                 true
             }
@@ -502,6 +506,7 @@ impl<P> Model<P> {
                         self.note_hold(fence);
                         let q = self.queues.get_mut(&id).expect("ready queue");
                         q.hold = Some((fence, value));
+                        q.hold_id = self.stats.holds;
                         self.held_count += 1;
                         q.ready = false;
                         self.ready.pop_front();
@@ -569,6 +574,11 @@ impl<P> Model<P> {
     /// Whether `queue` is currently held (zero allocation).
     pub fn is_held(&self, queue: QueueId) -> bool {
         self.queues.get(&queue).is_some_and(|q| q.hold.is_some())
+    }
+
+    /// The number of the hold `queue` is in (each hold has its own), `None` when it is not held.
+    pub fn hold_id(&self, queue: QueueId) -> Option<u64> {
+        self.queues.get(&queue).filter(|q| q.hold.is_some()).map(|q| q.hold_id)
     }
 
     /// The point `queue`'s next work follows.

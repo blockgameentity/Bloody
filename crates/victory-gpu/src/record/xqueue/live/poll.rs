@@ -64,10 +64,8 @@ impl<P: Send + 'static> Live<P> {
         let mut st = self.st();
         loop {
             if !st.model.has_holds() {
-                st.since.clear();
-                if st.model.shrink_enabled() && st.since.capacity() > SINCE_SHRINK_CAP {
-                    st.since.shrink_to(SINCE_KEEP);
-                }
+                let shrink = st.model.shrink_enabled();
+                st.clocks.idle(shrink);
                 st.poll_waiters += 1;
                 self.poll_wake.wait(&mut st);
                 st.poll_waiters -= 1;
@@ -97,39 +95,26 @@ impl<P: Send + 'static> Live<P> {
     /// Reads every held fence (outside the lock) and ends the holds it can.
     /// Answers whether a hold was force-released (possibly freeing waiting state).
     pub(super) fn poll(&self, st: &mut MutexGuard<'_, State<P>>) -> bool {
-        let holds = st.model.holds();
-        let read: smallvec::SmallVec<[(QueueId, FenceId, u64, Option<u64>); 8]> =
-            MutexGuard::unlocked(st, || holds.into_iter().map(|(q, f, v)| (q, f, v, crate::list::label_value(f).or_else(|| crate::fence::value_if_live(f)))).collect());
-        let now = Instant::now();
-        let mut forced = false;
-        for (q, f, v, cur) in read {
-            let since = *st.since.entry(q).or_insert(now);
-            let age = now.saturating_duration_since(since);
-            MAX_HOLD_US.fetch_max(age.as_micros() as u64, Relaxed);
-            match cur {
-                Some(c) if c >= v && self.precise && labels::unattributed(f) => {}
-                Some(c) if c >= v => {
-                    if st.model.cpu_reached(f, c) > 0 {
-                        POLL_RESOLVED.fetch_add(1, Relaxed);
-                        POLL_AGE_US.fetch_add(age.as_micros() as u64, Relaxed);
-                        released_now();
-                    }
-                }
-                None => {
-                    forced |= st.model.force_release(q);
-                    tracing::warn!(fence = f, value = v, "xqueue: a held queue's fence was released; the hold ends");
-                }
-                Some(c) if age > hold_limit() => {
-                    forced |= st.model.force_release(q);
-                    tracing::warn!(fence = f, value = v, now = c, held_ms = age.as_millis() as u64, "xqueue: a hold outlived its limit; the queue runs on out of order");
-                }
-                Some(_) => {}
-            }
-        }
-        let State { model, since, .. } = &mut **st;
-        if !since.is_empty() {
-            since.retain(|&q, _| model.is_held(q));
-        }
+        let holds: smallvec::SmallVec<[_; 8]> =
+            st.model.holds().into_iter().map(|(q, f, v)| (q, f, v, st.model.hold_id(q))).collect();
+        let read_at = Instant::now();
+        let read: smallvec::SmallVec<[hold_clock::Read; 8]> = MutexGuard::unlocked(st, || {
+            holds
+                .into_iter()
+                .map(|(queue, fence, value, hold)| {
+                    let now = crate::list::label_value(fence).or_else(|| crate::fence::value_if_live(fence));
+                    hold_clock::Read { queue, fence, value, hold, now }
+                })
+                .collect()
+        });
+        let judge = hold_clock::Judge {
+            read_at,
+            now: Instant::now(),
+            limit: hold_limit(),
+            per_hold: hold_clock::per_hold_on(),
+            precise: self.precise,
+        };
+        let forced = st.settle(&read, judge);
         self.publish(st);
         forced
     }

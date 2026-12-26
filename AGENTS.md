@@ -346,6 +346,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   `=auto` grows 3 -> 8 while the ring runs the GPU dry); 6 and 8 ran clean live but only title-bound. The most a ring can give on
   w123 is 19 of 109 ms/frame (replay K=8 99, K=inf 90). Read `perf queue    ring:` (`ring.in_flight_*` counters) for the depth a
   run really had; the clock join over-reads title-bound runs. Details and the A/B: `docs/status/queue-inflight-2026-12-19.md`.
+- **The hold limit (`VICTORY_QUEUE_HOLD_MAX_MS`, 2 s) counts one hold, not a queue's run of holds (2026-12-26, default on, runtime, CPU-proved only;
+  `VICTORY_QUEUE_HOLD_CLOCK=0` = old).** Slow runs forced 3-21 holds out of order while frames went on. Read `xqueue.hold_timeout_real` (one hold outlived the
+  limit and was ended), `xqueue.hold_timeout_false` (the old age would have ended a hold that was moving) and `xqueue.poll_read_max_us` (a late poll).
 - **Retired imports are freed on a `retire-free` thread (2026-12-22, CPU-proved only; runtime switch, no warm).** `VICTORY_RETIRE_FREE_THREAD`
   (default on, `=0` = the submitting thread frees; `remap_free.rs`): w232 spent ~4 ms/frame of the submitting thread in `issue.free_retired`,
   ~2.4 of it with the GPU idle. What may be freed is decided as before. Read `phys.retire_free_{handed,inline,us,max_us}` (`inline` > 0 = the

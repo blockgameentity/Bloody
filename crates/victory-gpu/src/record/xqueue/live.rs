@@ -15,6 +15,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard};
 use super::model::{Admit, Callback, FenceId, Model, Next, Point, QueueId, Stats, Ticket, Told};
 use crate::record::submit2::QueueLane;
 
+mod hold_clock;
 mod labels;
 mod poll;
 mod present;
@@ -28,8 +29,8 @@ pub(super) use submit::Mode;
 /// How often held fences are read while a queue is held.
 const POLL: Duration = Duration::from_millis(1);
 
-/// A hold older than this is ended without its fence (a fence moved by a path
-/// nothing tells, or a title that would deadlock on the console): the run goes
+/// One hold (not a queue's run of holds: `hold_clock`) older than this is
+/// ended without its fence (a fence moved by a path nothing tells, or a title that would deadlock on the console): the run goes
 /// on, out of order, and says so (`xqueue.resolved_by_force`).
 #[inline]
 fn hold_limit() -> Duration {
@@ -169,7 +170,7 @@ pub(super) fn fast_wake_on() -> bool {
 }
 
 /// `VICTORY_XQUEUE_SHRINK` (default ON, `=0` reverts): shrink idle/evicted `xqueue` containers
-/// (`backlog`, `ready`, `fences`, `since`) back from high-water spikes.
+/// (`backlog`, `ready`, `fences`, `clocks`) back from high-water spikes.
 #[inline]
 pub(super) fn shrink_on() -> bool {
     static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -200,18 +201,30 @@ fn init_default_on(slot: &std::sync::atomic::AtomicU8, name: &str) -> bool {
     on
 }
 
-const SINCE_SHRINK_CAP: usize = 64;
-const SINCE_KEEP: usize = 8;
-
 struct State<P> {
     model: Model<P>,
-    since: FxHashMap<QueueId, Instant>,
+    clocks: hold_clock::Clocks,
     space_waiters: usize,
     drained_waiters: usize,
     wake_waiters: usize,
     poll_waiters: usize,
     published_stats: Option<Stats>,
     published_lstats: Option<super::model::LabelStats>,
+}
+
+impl<P> State<P> {
+    fn new(model: Model<P>) -> Self {
+        State {
+            model,
+            clocks: Default::default(),
+            space_waiters: 0,
+            drained_waiters: 0,
+            wake_waiters: 0,
+            poll_waiters: 0,
+            published_stats: None,
+            published_lstats: None,
+        }
+    }
 }
 
 /// See the module doc. `issue` runs a ticket (and must call [`Live::issued`]);
@@ -243,23 +256,12 @@ impl<P: Send + 'static> Live<P> {
     }
 
     pub fn new(holds: bool, issue: fn(Ticket<P>), tell: fn(FenceId, u64, Point)) -> Self {
+        let mut m = Model::new();
+        m.set_precise(label_points_on());
+        m.set_label_wait(label_wait_on());
+        m.set_shrink(shrink_on());
         Live {
-            state: Mutex::new(State {
-                model: {
-                    let mut m = Model::new();
-                    m.set_precise(label_points_on());
-                    m.set_label_wait(label_wait_on());
-                    m.set_shrink(shrink_on());
-                    m
-                },
-                since: FxHashMap::default(),
-                space_waiters: 0,
-                drained_waiters: 0,
-                wake_waiters: 0,
-                poll_waiters: 0,
-                published_stats: None,
-                published_lstats: None,
-            }),
+            state: Mutex::new(State::new(m)),
             wake: Condvar::new(),
             poll_wake: Condvar::new(),
             poller_started: std::sync::Once::new(),
@@ -410,7 +412,8 @@ impl<P: Send + 'static> Live<P> {
         // A label's writer that is not recorded yet: hold, `label_written` or the next poll ends it.
         let cpu = if self.precise && self.holds && labels::unattributed(fence) { 0 } else { cpu };
         if st.model.wait(queue, fence, value, cpu, self.holds) {
-            st.since.entry(queue).or_insert_with(Instant::now);
+            let hold = st.model.hold_id(queue);
+            st.clocks.see(queue, hold, Instant::now());
         }
         self.kick(&mut st);
     }
@@ -440,7 +443,7 @@ impl<P: Send + 'static> Live<P> {
     pub fn forget_queue(&self, queue: QueueId) {
         let mut st = self.st();
         let dropped = st.model.forget_queue(queue);
-        st.since.remove(&queue);
+        st.clocks.forget(queue);
         if dropped > 0 {
             tracing::warn!(dropped, "xqueue: a queue was released with work held behind a wait; it never runs");
         }
@@ -471,10 +474,8 @@ impl<P: Send + 'static> Live<P> {
                         self.drained.notify_all();
                     }
                     if !st.model.has_holds() {
-                        st.since.clear();
-                        if st.model.shrink_enabled() && st.since.capacity() > SINCE_SHRINK_CAP {
-                            st.since.shrink_to(SINCE_KEEP);
-                        }
+                        let shrink = st.model.shrink_enabled();
+                        st.clocks.idle(shrink);
                         st.model.shrink_idle();
                     }
                     if !trimmed && xqueue_trim_on() && victory_core::arena::trim_thread_due() {
@@ -593,6 +594,7 @@ pub fn counts() -> Vec<(&'static str, u64)> {
     .chain(present::counts())
     .chain(labels::counts())
     .chain(release::counts())
+    .chain(hold_clock::counts())
     .collect()
 }
 
