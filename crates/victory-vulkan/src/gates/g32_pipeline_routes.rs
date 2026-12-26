@@ -7,7 +7,9 @@
 //!
 //! Run one at a time, on the GPU lock (`VICTORY_G14_SPV_CACHE` = a SPIR-V folder that exists):
 //! `scripts/gpu env VICTORY_GATES=G32 __GL_SHADER_DISK_CACHE=0 VICTORY_G14_SPV_CACHE=<dir> cargo nextest run
-//! -p victory-vulkan -j 1 g32_ --no-capture`. `VICTORY_G32_N` = objects a route (48). With `VICTORY_SHADER_STATS=1` the
+//! -p victory-vulkan -j 1 g32_ --no-capture`. `VICTORY_G32_N` = objects a route (48).
+//! `VICTORY_G32_DISK_CACHE=1` instead of `__GL_SHADER_DISK_CACHE=0`: the driver's disk cache is on, as in a game load, in an
+//! empty folder of each route's own. With `VICTORY_SHADER_STATS=1` the
 //! creates also carry the statistics capture flag. `g32_parts_destroyed_under_links` is the class that crashed the driver
 //! twice in a run: it needs `VICTORY_G32_DESTROY_PARTS=1` too, and goes last.
 
@@ -43,11 +45,20 @@ fn rig(store: bool) -> Option<Rig> {
         say("G32", "SKIP", "opt-in: VICTORY_GATES=G32 (set __GL_SHADER_DISK_CACHE=0)");
         return None;
     }
-    if std::env::var("__GL_SHADER_DISK_CACHE").as_deref() != Ok("0") {
+    let own_disk_cache = std::env::var("VICTORY_G32_DISK_CACHE").as_deref() == Ok("1");
+    if !own_disk_cache && std::env::var("__GL_SHADER_DISK_CACHE").as_deref() != Ok("0") {
         say("G32", "SKIP", "set __GL_SHADER_DISK_CACHE=0: the driver's disk cache would answer every create");
         return None;
     }
     let dir = tempfile::tempdir().expect("a temporary directory");
+    if own_disk_cache {
+        // SAFETY: as below. An empty cache of this route's own: no create of another route or run answers this one's.
+        unsafe {
+            std::env::set_var("__GL_SHADER_DISK_CACHE", "1");
+            std::env::set_var("__GL_SHADER_DISK_CACHE_PATH", dir.path().join("gl"));
+        }
+        std::fs::create_dir_all(dir.path().join("gl")).expect("the driver's cache folder");
+    }
     // SAFETY: nextest runs this test alone in its process, and nothing has started a thread yet.
     unsafe {
         std::env::set_var("VICTORY_PIPELINE_STORE", if store { "binary" } else { "cache" });
@@ -70,6 +81,16 @@ fn rig(store: bool) -> Option<Rig> {
     let layout = Layout::new(&dev).expect("layout");
     let n = std::env::var("VICTORY_G32_N").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(48);
     Some(Rig { layout, dev, dir, n })
+}
+
+/// What the store holds for `n` objects: an entry with the driver's dictionary is over 2 MiB.
+fn store_bytes(r: &Rig, route: &str, n: usize) {
+    fn total(p: &std::path::Path) -> u64 {
+        let Ok(dir) = std::fs::read_dir(p) else { return p.metadata().map_or(0, |m| m.len()) };
+        dir.flatten().map(|e| total(&e.path())).sum()
+    }
+    let bytes = total(&r.dir.path().join("binaries"));
+    say("G32", "ROUTE", &format!("{route} | store entries hold {} KiB each", bytes / 1024 / n as u64));
 }
 
 fn spirv(hash: &str) -> Option<Vec<u8>> {
@@ -173,6 +194,7 @@ fn g32_compute_store() {
     let first = computes(&r, &cs, null);
     row("compute compiled with capture, then released", "live", base, r.n, ms(t));
     drop(first);
+    store_bytes(&r, "compute from binary", r.n);
     assert_eq!(count("published"), r.n as u64, "the driver gave two modules one key: unique() does not reach it, no route here is valid");
     let base = row("compute compiled with capture, then released", "destroyed", base, r.n, 0.0);
     let t = Instant::now();
@@ -238,6 +260,7 @@ fn g32_parts_store() {
     let (Some(vs), Some(ps)) = (spirv(VS), spirv(PS)) else { return };
     let null = vk::PipelineCache::null();
     drop(parts(&r, &vs, &ps, null));
+    store_bytes(&r, "parts from binary", 2 * r.n);
     assert_eq!(count("published"), 2 * r.n as u64, "each part is a store entry of its own");
     graphics(&r, "parts from binary", &vs, &ps, null);
     assert_eq!(count("hits"), 2 * r.n as u64, "every part came from the store");

@@ -93,7 +93,8 @@ pub fn identity_in(dir: &Path, binary: bool) -> String {
 /// compiles to (dynamic states, linking): every index of built pipelines carries it, and `scripts/warmd` reads it from this line.
 /// 2 = cull mode and front face are dynamic states (2026-12-25).
 /// 3 = the title layout declares the push range of `wg_fold` (2026-12-26): every pipeline is built against another layout.
-pub const STATE_VERSION: &str = "warm-state-3";
+/// 4 = stores without the driver's dictionary (`pipeline_binary::driver_cache`, 2026-12-26): `warmd` cannot see that the store is another.
+pub const STATE_VERSION: &str = "warm-state-4";
 
 /// The index file `base` (`warm-spirv.idx`, `warm-built.idx`, ...) of a store:
 /// the binary store keeps its own (`warm-spirv.binary.idx`), so switching the

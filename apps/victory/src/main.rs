@@ -294,6 +294,8 @@ fn main() -> Result<()> {
     #[allow(unexpected_cfgs)]
     #[cfg(victory_pgo)]
     pgo::start();
+    // SAFETY: nothing has started a thread or loaded Vulkan yet.
+    unsafe { victory_vulkan::pipeline_binary::driver_cache::turn_off_for_store() };
 
     // PLAN §16 P10: glibc gives each thread its own arena and the soak measured
 

@@ -31,6 +31,8 @@ pub(super) fn compare(p: &NativeProgram, regs: &[u8], host: u32) {
     wg::WIDE_HOST.set(true);
     let result = wg::compare(p, 7, host, Some(&live));
     wg::WIDE_HOST.set(false);
+    // The simulator silences panics: say the verdict before the assert.
+    eprintln!("host {host}: {result:?}");
     assert!(
         matches!(result, WgVerdict::Match { registers, .. } if registers == regs.len() * 128),
         "host {host}: {result:?}"

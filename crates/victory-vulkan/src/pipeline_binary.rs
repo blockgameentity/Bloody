@@ -25,6 +25,7 @@
 //! capture, refused export) ends in the ordinary create: no pipeline depends
 //! on a binary.
 
+pub mod driver_cache;
 mod export;
 mod import;
 mod share;
@@ -132,6 +133,7 @@ impl Shared {
             state.extend_from_slice(b" global=");
             state.extend_from_slice(&import::global_key(device, &api)?);
         }
+        state.extend_from_slice(driver_cache::identity_word());
         let driver = Driver::identify(&ids.driver_uuid, &p.pipeline_cache_uuid, &state);
         tracing::info!(state = %String::from_utf8_lossy(&state), "pipeline binary store identity");
         let family = Driver::identify(&ids.driver_uuid, &p.pipeline_cache_uuid, &p.driver_version.to_le_bytes());
