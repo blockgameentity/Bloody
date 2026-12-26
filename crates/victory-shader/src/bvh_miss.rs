@@ -17,7 +17,7 @@
 //!   refusal with that off): the old default.
 //! * unset (or any other value): the miss unless the builder is on.
 
-use crate::code_patch::taa_width;
+use crate::code_patch::{pyramid_4x3, taa_width};
 
 /// The builder's switches: either set to `1` binds the BVH builder's programs
 /// (`victory_gpu::pipeline::binary_shaders_enabled`).
@@ -61,6 +61,9 @@ pub fn key_value(name: &str, get: impl Fn(&str) -> Option<String>) -> Option<Str
     }
     if name == taa_width::SWITCH {
         return None; // Its effect is in the value above.
+    }
+    if name == pyramid_4x3::SWITCH {
+        return pyramid_4x3::key_in(get);
     }
     get(name)
 }

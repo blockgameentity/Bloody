@@ -49,6 +49,11 @@ fn width_in(get: impl Fn(&str) -> Option<String>) -> Option<f32> {
     (w * 9 != h * 16).then(|| HEIGHT * w as f32 / h as f32)
 }
 
+/// Whether `VICTORY_OUTPUT` asks for a usable size that is not 16:9.
+pub(super) fn wide_in(get: impl Fn(&str) -> Option<String>) -> bool {
+    matches!(victory_core::output::parse_switch(get(OUTPUT).as_deref()), Ok(Some((w, h))) if w * 9 != h * 16)
+}
+
 /// What a cache key holds for `VICTORY_OUTPUT`: the width written, `None` where nothing is.
 pub fn key_in(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     width_in(get).map(|w| w.to_string())

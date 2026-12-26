@@ -161,13 +161,14 @@ fn the_output_size_keys_only_a_run_it_changes() {
         let v = env(p);
         crate::fast_cache::probe_suffix(|k| v.get(k).cloned())
     };
-    let same: [&[(&str, &str)]; 6] = [
+    let same: [&[(&str, &str)]; 7] = [
         &[("VICTORY_OUTPUT", "off")],
         &[("VICTORY_OUTPUT", "2560x1440")],
         &[("VICTORY_OUTPUT", "3840x2160")],
         &[("VICTORY_OUTPUT", "junk")],
         &[("VICTORY_TAA_WIDTH", "0")],
-        &[("VICTORY_OUTPUT", "3440x1440"), ("VICTORY_TAA_WIDTH", "0")],
+        &[("VICTORY_OUTPUT", "3440x1440"), ("VICTORY_TAA_WIDTH", "0"), ("VICTORY_PYRAMID_4X3", "0")],
+        &[("VICTORY_PYRAMID_4X3", "0")],
     ];
     for p in same {
         assert_eq!(emit(p), emit(&[]), "{p:?}");
@@ -178,6 +179,9 @@ fn the_output_size_keys_only_a_run_it_changes() {
     assert_ne!(fast(&wide), fast(&[]));
     assert_ne!(emit(&wide), emit(&[("VICTORY_OUTPUT", "2560x1080")]));
     assert_ne!(fast(&wide), fast(&[("VICTORY_OUTPUT", "2560x1080")]));
+    // Each of the two rules of such a size has its own part of the key.
+    assert_ne!(fast(&[("VICTORY_OUTPUT", "3440x1440"), ("VICTORY_TAA_WIDTH", "0")]), fast(&[]));
+    assert_ne!(fast(&[("VICTORY_OUTPUT", "3440x1440"), ("VICTORY_PYRAMID_4X3", "0")]), fast(&wide));
     // The same aspect puts in the same width.
     assert_eq!(fast(&[("VICTORY_OUTPUT", "1720x720")]), fast(&wide));
 }

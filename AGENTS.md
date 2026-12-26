@@ -182,8 +182,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       change, 69 leave the exact plan; `9e89c994` (fog volumes) 28 barriers -> 0.
     - `VICTORY_SAMPLER_PICK_REUSE=1` (2026-12-26, **off**, CPU-proved only, needs a warm): one sampler hash for all samples through the same
       sampler. 272 cached modules: 8,541 -> 1,678 hashes, SPIR-V -7.5 %; `emitter/pick_reuse.rs`.
-    - `VICTORY_TAA_WIDTH` (2026-12-26, on only with a `VICTORY_OUTPUT` that is not 16:9; `=0` = the title's 2560) and `VICTORY_PYRAMID_4X3=1`
-      (**off**: the 4x3 depth pyramid reads all 12 texels): CPU-proved only. `VICTORY_OUTPUT` is in the key as the width written, so an
+    - `VICTORY_TAA_WIDTH` (2026-12-26, on only with a `VICTORY_OUTPUT` that is not 16:9; `=0` = the title's 2560) and `VICTORY_PYRAMID_4X3`
+      (the same rule; the 4x3 depth pyramid reads all 12 texels, so nothing seen through a gap is culled): CPU-proved only. `VICTORY_OUTPUT` is in the key as the width written, so an
       ultrawide run warms a folder of its own and a normal run's does not move. `docs/ultrawide.md`.
     - `VICTORY_SAMPLE_C_PCF`: z-compare of `image_sample_c*` when `SAMPLER_STATE` is off; it used to return raw depth.
     - `VICTORY_GATHER_LEVEL`, `VICTORY_CS_SAMPLE_GRAD`, `VICTORY_A16_BIAS`, `VICTORY_CUBE_FACE_COORD`.

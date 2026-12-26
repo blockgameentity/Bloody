@@ -1,5 +1,5 @@
-//! `VICTORY_PYRAMID_4X3=1` (off by default, NOT PROVED: its tests are unfinished): the 4x3 start of the depth pyramid reads all 12 depth
-//! texels of a tile.
+//! `VICTORY_PYRAMID_4X3` (on with a `VICTORY_OUTPUT` that is not 16:9; CPU-proved at 3440x1440, `archdiff/tests_pyramid.rs`; no
+//! run yet): the 4x3 start of the depth pyramid reads all 12 depth texels of a tile.
 //!
 //! `depth_pyramid:CS_InitDepthPyramid4x3` (ours 3935a8f814c8dd55) and
 //! `CS_InitDepthPyramidWithCpuOcclusion4x3` (3a614259d280901e) reduce 4x3 depth texels to one, the
@@ -8,7 +8,9 @@
 //! never sampled: ten samples, the missing two being those a `y * 3 + x` index into the row of four
 //! overwrites with (0, 1) and (0, 2). The console's code does this too: its fault, not the
 //! translation's. A gap that shows only through one of the two is lost, the tile reads nearer than
-//! it is, and what is seen through the gap can be culled.
+//! it is, and what is seen through the gap can be culled. At 3440x1440 the first level is 1024x512,
+//! so tiles overlap in what they sample: only things one depth texel wide and at most two high are
+//! lost to every tile.
 //!
 //! The rule branches at the first sample to code appended behind the program, which samples the two
 //! texels as the title samples the others (issued before them, so each `s_waitcnt vmcnt` of the
@@ -80,9 +82,25 @@ pub const PROGRAMS: &[Program] = &[
     },
 ];
 
-/// `VICTORY_PYRAMID_4X3=1`.
+/// `VICTORY_PYRAMID_4X3`: on with a `VICTORY_OUTPUT` that is not 16:9 (only there does the title run these programs), `=1` on, `=0` off.
+pub const SWITCH: &str = "VICTORY_PYRAMID_4X3";
+
+/// [`enabled`] by `get` (an env lookup).
+pub fn enabled_in(get: impl Fn(&str) -> Option<String>) -> bool {
+    match get(SWITCH).as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => super::taa_width::wide_in(get),
+    }
+}
+
+/// What a cache key holds for the switch: its answer, so a plain run and a 16:9 one share theirs.
+pub fn key_in(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    enabled_in(get).then(|| "1".to_owned())
+}
+
 pub fn enabled() -> bool {
-    std::env::var_os("VICTORY_PYRAMID_4X3").is_some_and(|v| v == "1")
+    enabled_in(|n| std::env::var(n).ok())
 }
 
 /// Which program `code` (as stored) is, by its length and its hash.

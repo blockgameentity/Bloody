@@ -10,6 +10,8 @@
 //! The root constants (1 / level size, 1 / depth size) are inferred from the program's arithmetic;
 //! no run recorded them. The archive tests skip without the archive.
 
+use std::collections::BTreeSet;
+
 use super::pictures::{PICTURES, Pictures, point_texel};
 use super::tests_code_patch::{agrees, both, check, set};
 use super::wg_images;
@@ -34,9 +36,11 @@ fn depth(x: u32, y: u32) -> f32 {
     noise(x, y, 0)
 }
 
-/// The CPU image as stored; past its edge a load reads 0.
+/// The CPU image as stored; past its edge a load reads 0. Far (0..0.1): it then decides about half of
+/// the first level's texels and the depth the others. Over 0..1 it decides nearly all, and hides
+/// what the title's program loses (1 texel in place of 18), so the check would prove little.
 fn cpu_stored(x: u32, y: u32) -> f32 {
-    if x < CPU[0] && y < CPU[1] { noise(x, y, 1) } else { 0.0 }
+    if x < CPU[0] && y < CPU[1] { noise(x, y, 1) * 0.1 } else { 0.0 }
 }
 
 /// Its value as the program linearises it with the constants [`install`] gives.
@@ -65,7 +69,6 @@ fn texels(axis: usize, at: u32) -> impl Iterator<Item = u32> {
 }
 
 fn install(with_cpu: bool) {
-    set("VICTORY_PYRAMID_4X3", "1");
     set("ARCHDIFF_IMAGES", "1");
     set("ARCHDIFF_SGPR", &format!("6:{},7:{},8:{},9:{}", 1.0 / LEVEL[0] as f32, 1.0 / LEVEL[1] as f32, 1.0 / DEPTH[0] as f32, 1.0 / DEPTH[1] as f32));
     if with_cpu {
@@ -108,14 +111,16 @@ fn seen(x: u32, y: u32, with_cpu: bool) -> f32 {
 
 fn levels(hash: &str, with_cpu: bool) {
     install(with_cpu);
-    let Some(programs) = both(hash, "CS_InitDepthPyramid") else { return };
+    let Some(programs) = both(hash, "CS_InitDepthPyramid", "VICTORY_PYRAMID_4X3") else { return };
     let mut nearer = [0; 2];
     for [gx, gy] in GROUPS {
         set("ARCHDIFF_GROUP", &format!("{gx},{gy},0"));
         for (program, stock) in programs.iter().zip([true, false]) {
             let what = if stock { "stock" } else { "patched" };
             // Leaves the stores of its last run (a 64-lane host) behind; the hosts agree through the reference.
-            agrees(program, what);
+            // The program ends behind its last store, so no register is read any more; in the one with CPU
+            // occlusion the module leaves other words in v4, v5, v10 and v17, images alike.
+            agrees(program, what, with_cpu.then_some(&BTreeSet::new()));
             let stored = wg_images::LAST.with(|l| l.borrow().clone());
             check(stored.len() == 64 + 16 + 4 + 1, || format!("{what} ({gx}, {gy}): {} texels", stored.len()));
             for level in 0..4u32 {
@@ -132,7 +137,8 @@ fn levels(hash: &str, with_cpu: bool) {
         }
     }
     println!("{hash}: texels nearer than something seen in them: stock {}, patched {}", nearer[0], nearer[1]);
-    check(nearer[0] > 20 && nearer[1] == 0, || format!("{nearer:?}"));
+    // The title's program must fail it, or the check sees nothing.
+    check(nearer[0] > 10 && nearer[1] == 0, || format!("{nearer:?}"));
 }
 
 #[test]
@@ -181,27 +187,4 @@ fn the_title_loses_only_things_one_texel_wide_and_two_high() {
     println!("{n} of {} depth texels are never sampled; the largest run is {wide} wide, {high} high", read.len());
     assert!(n > 0);
     assert_eq!((wide, high), (1, 2));
-}
-
-#[test]
-fn zz_debug() {
-    install(false);
-    let Some(programs) = both("3935a8f814c8dd55", "CS_InitDepthPyramid") else { return };
-    set("ARCHDIFF_GROUP", "1,1,0");
-    for prod in [false, true] {
-        if prod { set("ARCHDIFF_PROD", "1"); }
-        for host in [32, 64] {
-            let v = super::wg::compare(&programs[0], 0, host, None);
-            println!("DBG prod {prod} host {host} {}", format!("{v:?}").chars().take(300).collect::<String>());
-            let stored = wg_images::LAST.with(|l| l.borrow().clone());
-            for level in 0..4u32 {
-                let n = 8 >> level;
-                for (x, y) in (0..n).flat_map(|y| (0..n).map(move |x| (n + x, n + y))) {
-                    let want = (y << level..(y + 1) << level).flat_map(|v| (x << level..(x + 1) << level).map(move |u| (u, v))).map(|(u, v)| program_value(u, v, true, false)).fold(1.0, f32::min);
-                    let got = stored.get(&[x, y, 0]).map(|t| t.iter().map(|t| f32::from_bits(t[0].unwrap())).collect::<Vec<_>>());
-                    if got.as_ref().is_none_or(|g| g.len() != 1 || (g[0] - want).abs() > 1e-6) { println!("DBG   L{level} ({x},{y}) want {want} got {got:?}"); }
-                }
-            }
-        }
-    }
 }

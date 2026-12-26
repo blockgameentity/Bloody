@@ -75,11 +75,14 @@ refused). Ported from [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) (M
   the title's number, for comparison. In the shader cache's key only as the width written: a run without
   `VICTORY_OUTPUT`, or at 16:9, has the plain key. An ultrawide run therefore has a SPIR-V folder of its own and needs
   its own warm (`scripts/load --warm`). CPU-proved only. Code: `victory-shader/src/code_patch/taa_width.rs`.
-- **Depth pyramid, `VICTORY_PYRAMID_4X3=1` (off):** at this width the title starts its occlusion pyramid with
+- **Depth pyramid, `VICTORY_PYRAMID_4X3` (on with a `VICTORY_OUTPUT` that is not 16:9, `=0` = the title's):** at this width the title starts its occlusion pyramid with
   `CS_InitDepthPyramid4x3` or its twin with CPU occlusion, which sample 10 of the 12 depth texels of a tile: (3, 0)
   and (3, 1) never, (0, 1) and (0, 2) counted in their place. The console does the same: the title's fault. What shows only
-  through a gap at one of those two texels can be culled. The switch reads all 12, at two more samples a pixel. It is keyed (own warm),
-  CPU-proved only, and not shown to be why a wall panel was missing in w325. Code: `code_patch/pyramid_4x3.rs`.
+  through a gap at one of those two texels can be culled. The switch reads all 12, at two more samples a pixel.
+  CPU-proved at 3440x1440 (`archdiff/tests_pyramid.rs`, 1024x512 first level): with it no texel of the four
+  levels is nearer than any depth texel in it, with and without CPU occlusion. It is **not** why a wall panel was missing in w325:
+  what the title loses is one depth texel wide and at most two high. Its answer is in the cache key,
+  so a plain or 16:9 run keeps its folder. Not run yet. Code: `code_patch/pyramid_4x3.rs`.
 
 ## Rounding of the other passes at 3440x1440 (2026-12-26, read from the listings, no program run)
 
