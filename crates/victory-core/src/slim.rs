@@ -19,13 +19,16 @@ fn decide(own: Option<&str>, all: Option<&str>) -> bool {
 
 /// As [`wanted`] for a cut that is off until its own variable or `VICTORY_HOST_SLIM=1` asks for it.
 pub fn asked(name: &str) -> bool {
-    let all = std::env::var("VICTORY_HOST_SLIM").ok();
-    decide(std::env::var(name).ok().as_deref(), Some(all.as_deref().unwrap_or("0")))
+    decide_asked(std::env::var(name).ok().as_deref(), std::env::var("VICTORY_HOST_SLIM").ok().as_deref())
+}
+
+fn decide_asked(own: Option<&str>, all: Option<&str>) -> bool {
+    decide(own, Some(all.filter(|v| !v.trim().is_empty()).unwrap_or("0")))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::decide;
+    use super::{decide, decide_asked};
 
     #[test]
     fn a_cut_follows_the_common_switch_unless_its_own_says_otherwise() {
@@ -33,5 +36,15 @@ mod tests {
         assert!(decide(None, Some("1")) && !decide(None, Some("0")));
         assert!(decide(Some("1"), None) && !decide(Some("0"), Some("1")));
         assert!(decide(Some(" "), Some("1")), "an empty variable says nothing");
+    }
+
+    #[test]
+    fn a_cut_that_is_off_waits_for_a_variable_that_says_something() {
+        assert!(!decide_asked(None, None), "off by default");
+        assert!(decide_asked(None, Some("1")) && decide_asked(Some("1"), None));
+        assert!(!decide_asked(Some("0"), Some("1")) && !decide_asked(None, Some("0")));
+        for empty in ["", " "] {
+            assert!(!decide_asked(None, Some(empty)), "an empty VICTORY_HOST_SLIM says nothing");
+        }
     }
 }
