@@ -227,7 +227,9 @@ pub fn load_index_named(dir: &Path, translator: Option<&str>, name: &str) -> Has
     let Ok(text) = std::fs::read_to_string(dir.join(name)) else { return HashSet::new() };
     let mut lines = text.lines();
     match lines.next().and_then(|l| l.strip_prefix("identity ")) {
-        Some(id) if identity_holds(id, &with_translator(&identity_of(dir, name), translator)) => lines.map(str::to_owned).collect(),
+        Some(id) if identity_holds(id, &with_translator(&identity_of(dir, name), translator)) => {
+            lines.map(crate::hot_pipelines::canonical_token).collect()
+        }
         _ => HashSet::new(),
     }
 }
@@ -239,11 +241,12 @@ pub fn save_index(dir: &Path, done: &HashSet<String>, translator: &str) -> Resul
 
 /// [`save_index`] to the index file `name`.
 pub fn save_index_named(dir: &Path, done: &HashSet<String>, translator: &str, name: &str) -> Result<()> {
-    let mut tokens: Vec<&String> = done.iter().collect();
+    let mut tokens: Vec<String> = done.iter().map(|t| crate::hot_pipelines::canonical_token(t)).collect();
     tokens.sort();
+    tokens.dedup();
     let mut text = format!("identity {}\n", with_translator(&identity_of(dir, name), translator));
     for t in tokens {
-        text.push_str(t);
+        text.push_str(&t);
         text.push('\n');
     }
     std::fs::create_dir_all(dir)?;
@@ -254,7 +257,7 @@ pub fn save_index_named(dir: &Path, done: &HashSet<String>, translator: &str, na
 }
 
 fn tokens_of(text: &str) -> Vec<String> {
-    crate::hot_pipelines::extract_from_reader(std::io::Cursor::new(text.as_bytes()))
+    crate::hot_pipelines::list_tokens(text)
 }
 
 /// Previous runs' pipelines: newest sibling dirs first, then the book; first
@@ -290,18 +293,31 @@ pub fn merged_tokens(out: &Path, book: Option<&Path>) -> Vec<String> {
 }
 
 /// Merges a finished run's `hot-pipelines.txt` into the persistent book.
+/// Existing book lines are kept verbatim (append-only); deduplication compares
+/// canonical pipeline tokens so reversed pairs are not appended twice.
 pub fn update_book(run_file: &Path, book: &Path) -> Result<usize> {
     let new = tokens_of(&std::fs::read_to_string(run_file)?);
-    let old = std::fs::read_to_string(book).map(|t| tokens_of(&t)).unwrap_or_default();
-    let have: HashSet<&String> = old.iter().collect();
-    let add: Vec<&String> = new.iter().filter(|t| !have.contains(t)).collect();
+    let raw_old = std::fs::read_to_string(book).unwrap_or_default();
+    let mut have: HashSet<String> = raw_old
+        .lines()
+        .map(|l| crate::hot_pipelines::canonical_token(l.trim_end_matches('\r')))
+        .collect();
+    let mut add = Vec::new();
+    for t in new {
+        if have.insert(t.clone()) {
+            add.push(t);
+        }
+    }
     if add.is_empty() {
         return Ok(0);
     }
     if let Some(dir) = book.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let mut text: String = old.iter().map(|t| format!("{t}\n")).collect();
+    let mut text = raw_old;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
     for t in &add {
         text.push_str(t);
         text.push('\n');
@@ -441,6 +457,8 @@ pub fn auto_with_env(options: &Options, env: &[(String, String)]) -> Result<Opti
         }
         None => crate::report_waits::waited_first_from_book(merged_tokens(&options.out, book.as_deref())),
     };
+    // The books keep lines of an unknown form; translate skips them, so they must not count as built.
+    let all: Vec<String> = all.into_iter().filter(|t| t.starts_with("hot-pipeline|")).collect();
     let mut s = Summary::default();
     let Some(active) = active else {
         s.note = Some("no cache dir".into());

@@ -213,3 +213,91 @@ fn a_binary_store_side_gets_its_own_index_and_a_linked_store() {
     assert!(load_index_named(&shared, Some("t1"), "warm-built.idx").is_empty());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn canonical_pairs_collapse_suffixes_stay_distinct_and_book_is_append_only() {
+    let base = tmp("canonical");
+    let (older, newer, out) = (base.join("a-old"), base.join("b-new"), base.join("c-out"));
+    for d in [&older, &newer, &out] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let g_fwd = "hot-pipeline|g|97|-|3|-|vertex:5fdfc8d9993a7b3b,pixel:a65d3d1c7388e353";
+    let g_rev = "hot-pipeline|g|97|-|3|-|pixel:a65d3d1c7388e353,vertex:5fdfc8d9993a7b3b";
+    let m_fwd = "hot-pipeline|g|43,37|130|4|-|mesh:fcdf658700000000,pixel:39d834b100000000";
+    let m_rev = "hot-pipeline|g|43,37|130|4|-|pixel:39d834b100000000,mesh:fcdf658700000000";
+    let m_dual = format!("{m_rev}|dual");
+    let m_quad = format!("{m_rev}|quad:5");
+    let m_blend = format!("{m_rev}|blend:alpha");
+    let unknown = "unparseable-future-entry|foo|bar";
+
+    std::fs::write(older.join("hot-pipelines.txt"), format!("{g_fwd}\n{m_fwd}\n{m_blend}\n")).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(newer.join("hot-pipelines.txt"), format!("{g_rev}\n{m_dual}\n{unknown}\n")).unwrap();
+
+    let book = base.join("book.txt");
+    let initial_book = format!("{m_rev}\n{m_fwd}\n{m_quad}\n{unknown}");
+    std::fs::write(&book, &initial_book).unwrap();
+
+    let merged = merged_tokens(&out, Some(&book));
+    assert_eq!(
+        merged,
+        vec![
+            g_fwd.to_owned(),
+            format!("{m_fwd}|dual"),
+            unknown.to_owned(),
+            m_fwd.to_owned(),
+            format!("{m_fwd}|blend:alpha"),
+            format!("{m_fwd}|quad:5"),
+        ]
+    );
+
+    // Updating the book with already-present pairs (opposite order) or unknown lines changes nothing.
+    let same_run = base.join("same.txt");
+    std::fs::write(&same_run, format!("{m_fwd}\n{m_rev}\n{m_quad}\n{unknown}\n")).unwrap();
+    assert_eq!(update_book(&same_run, &book).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&book).unwrap(), initial_book, "book must stay untouched");
+
+    // Appending new lines preserves every existing byte verbatim (including reversed pair & dup).
+    let add_run = base.join("add.txt");
+    std::fs::write(&add_run, format!("{m_fwd}\n{g_rev}\n{m_blend}\n")).unwrap();
+    assert_eq!(update_book(&add_run, &book).unwrap(), 2);
+    assert_eq!(
+        std::fs::read_to_string(&book).unwrap(),
+        format!("{initial_book}\n{g_fwd}\n{m_fwd}|blend:alpha\n")
+    );
+
+    // Explicit VICTORY_WARM_RUNS collapses reversed pairs in first-seen order.
+    std::fs::write(newer.join("hot-pipelines.txt"), format!("{g_rev}\n{m_dual}\n")).unwrap();
+    assert_eq!(
+        crate::hot_pipelines::from_runs([newer, older]).unwrap(),
+        vec![
+            g_fwd.to_owned(),
+            format!("{m_fwd}|dual"),
+            m_fwd.to_owned(),
+            format!("{m_fwd}|blend:alpha"),
+        ]
+    );
+
+    // warm-built.idx written with pixel-first entries matches canonical lookups and keeps suffixes distinct.
+    let cache = base.join("cache");
+    std::fs::create_dir_all(cache.join("compute")).unwrap();
+    std::fs::write(cache.join("pipeline.cache"), vec![1u8; 64]).unwrap();
+    std::fs::write(cache.join("compute/pipeline.cache"), vec![2u8; 64]).unwrap();
+    let raw_done: HashSet<String> = [g_rev.to_owned(), m_dual.clone(), unknown.to_owned()].into();
+    save_index(&cache, &raw_done, "t1").unwrap();
+    let loaded = load_index(&cache, Some("t1"));
+    assert!(loaded.contains(g_fwd));
+    assert!(loaded.contains(&format!("{m_fwd}|dual")));
+    assert!(!loaded.contains(m_fwd));
+    assert!(loaded.contains(unknown));
+    // Also check a hand-written non-canonical index on disk.
+    let id = with_translator(&identity(&cache), "t1");
+    std::fs::write(cache.join(INDEX), format!("identity {id}\n{m_rev}\n{m_blend}\n{unknown}\n")).unwrap();
+    let loaded = load_index(&cache, Some("t1"));
+    assert!(loaded.contains(m_fwd));
+    assert!(loaded.contains(&format!("{m_fwd}|blend:alpha")));
+    assert!(!loaded.contains(&format!("{m_fwd}|dual")));
+    assert!(loaded.contains(unknown));
+    let _ = std::fs::remove_dir_all(&base);
+}
+

@@ -259,7 +259,10 @@ impl Waits {
         let mut v: Vec<&Wait> = self.waits.iter().filter(|w| !w.refused).collect();
         v.sort_by(|a, b| b.dropped.cmp(&a.dropped).then(b.ms.cmp(&a.ms)).then(a.token.cmp(&b.token)));
         let mut seen = HashSet::new();
-        v.into_iter().filter(|w| seen.insert(w.token.clone())).map(|w| w.token.clone()).collect()
+        v.into_iter()
+            .map(|w| crate::hot_pipelines::canonical_token(&w.token))
+            .filter(|t| seen.insert(t.clone()))
+            .collect()
     }
 }
 
@@ -284,8 +287,8 @@ fn short(token: &str) -> String {
 pub fn merge(run: &[String], book_text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     run.iter()
-        .cloned()
-        .chain(crate::hot_pipelines::extract_from_reader(std::io::Cursor::new(book_text.as_bytes())))
+        .map(|t| crate::hot_pipelines::canonical_token(t))
+        .chain(crate::hot_pipelines::list_tokens(book_text))
         .filter(|t| seen.insert(t.clone()))
         .take(BOOK_CAP)
         .collect()
@@ -315,7 +318,12 @@ pub fn persist(waits: &Waits, out: &Path, book: Option<&Path>) -> std::io::Resul
 /// waited on is one to build).
 pub fn waited_first(tokens: Vec<String>, waited: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
-    waited.iter().cloned().chain(tokens).filter(|t| seen.insert(t.clone())).collect()
+    waited
+        .iter()
+        .map(|t| crate::hot_pipelines::canonical_token(t))
+        .chain(tokens.into_iter().map(|t| crate::hot_pipelines::canonical_token(&t)))
+        .filter(|t| seen.insert(t.clone()))
+        .collect()
 }
 
 /// [`waited_first`] with the shared book (`VICTORY_WAITED_FIRST=0`: unchanged).
@@ -324,7 +332,7 @@ pub fn waited_first_from_book(tokens: Vec<String>) -> Vec<String> {
         return tokens;
     }
     let book = book_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-    let waited = crate::hot_pipelines::extract_from_reader(std::io::Cursor::new(book.as_bytes()));
+    let waited = crate::hot_pipelines::list_tokens(&book);
     waited_first(tokens, &waited)
 }
 
