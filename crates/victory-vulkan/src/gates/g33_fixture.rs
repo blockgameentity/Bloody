@@ -9,7 +9,7 @@ pub const SIZE: u32 = 512;
 /// Entries of the chain: 32 MiB, past the caches near the shaders.
 const ENTRIES: u32 = 1 << 23;
 /// Dependent loads a draw.
-const CHASE: u32 = 48;
+pub const CHASE: u32 = 48;
 
 pub const DEPTH: S = S::from_raw(S::EARLY_FRAGMENT_TESTS.as_raw() | S::LATE_FRAGMENT_TESTS.as_raw());
 pub const WRITE: A = A::DEPTH_STENCIL_ATTACHMENT_WRITE;
@@ -56,7 +56,7 @@ pub struct Rig<'a> {
     memory: Vec<vk::DeviceMemory>,
 }
 
-const STAGES: vk::ShaderStageFlags =
+pub const STAGES: vk::ShaderStageFlags =
     vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::MESH_EXT.as_raw() | vk::ShaderStageFlags::VERTEX.as_raw());
 
 impl<'a> Rig<'a> {
@@ -76,8 +76,8 @@ impl<'a> Rig<'a> {
         let mut rig = Rig {
             g,
             ext: ash::ext::mesh_shader::Device::load(&g.instance, d),
-            mesh: [(); 2].map(|()| pipeline(g, layout, &mesh, vk::ShaderStageFlags::MESH_EXT)),
-            vertex: pipeline(g, layout, &vertex, vk::ShaderStageFlags::VERTEX),
+            mesh: [(); 2].map(|()| pipeline(g, layout, &mesh, vk::ShaderStageFlags::MESH_EXT, None)),
+            vertex: pipeline(g, layout, &vertex, vk::ShaderStageFlags::VERTEX, None),
             empty,
             args: vk::Buffer::null(),
             marks,
@@ -255,7 +255,7 @@ fn range() -> vk::ImageSubresourceRange {
 }
 
 /// Depth only, always passing and writing, viewport and scissor dynamic.
-pub fn pipeline(g: &Gate, layout: vk::PipelineLayout, words: &[u32], stage: vk::ShaderStageFlags) -> vk::Pipeline {
+pub fn pipeline(g: &Gate, layout: vk::PipelineLayout, words: &[u32], stage: vk::ShaderStageFlags, flags: Option<vk::PipelineCreateFlags2>) -> vk::Pipeline {
     let d = &g.device;
     // SAFETY: words of the validator's making; destroyed below.
     let module = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(words), None) }.expect("module");
@@ -282,6 +282,10 @@ pub fn pipeline(g: &Gate, layout: vk::PipelineLayout, words: &[u32], stage: vk::
         .layout(layout);
     if stage == vk::ShaderStageFlags::VERTEX {
         info = info.vertex_input_state(&input).input_assembly_state(&assembly);
+    }
+    let mut flags = flags.map(|f| vk::PipelineCreateFlags2CreateInfo::default().flags(f));
+    if let Some(flags) = &mut flags {
+        rendering.p_next = (&raw mut *flags).cast();
     }
     info.p_next = (&raw mut rendering).cast();
     // SAFETY: every struct the info names is a local alive for the call.

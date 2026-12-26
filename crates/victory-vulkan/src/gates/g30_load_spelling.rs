@@ -192,7 +192,7 @@ fn quartiles(mut v: Vec<f64>) -> [f64; 3] {
 }
 
 /// Writes the binaries the driver made of `pipe` where `scripts/sass <dir> <name>` looks for them.
-fn keep_binaries(g: &Gate, pipe: vk::Pipeline, dir: &Path, name: &str) -> Result<(), String> {
+pub(super) fn keep_binaries(g: &Gate, pipe: vk::Pipeline, dir: &Path, name: &str) -> Result<(), String> {
     let store = dir.join(format!("store-{name}"));
     std::fs::create_dir_all(&store).map_err(|e| format!("{}: {e}", store.display()))?;
     let api = ash::khr::pipeline_binary::Device::load(&g.instance, &g.device);

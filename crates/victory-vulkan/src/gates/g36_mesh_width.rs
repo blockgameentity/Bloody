@@ -14,7 +14,8 @@
 use ash::vk;
 
 use super::g13_dispatch_cost::timed;
-use super::g33_fixture::{Rig, pipeline};
+use super::g30_load_spelling::keep_binaries;
+use super::g33_fixture::{CHASE, Rig, STAGES, pipeline};
 use super::{Gate, glsl, say};
 
 const N: u32 = 64;
@@ -30,19 +31,40 @@ struct Case {
     vertices: u32,
     primitives: u32,
     split: u32,
+    how: How,
 }
 
-const fn case(name: &'static str, size: u32, vertices: u32, primitives: u32, split: u32) -> Case {
-    Case { name, size, vertices, primitives, split }
+/// How the vertices a group really has reach the shader, and which lanes run the vertex body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum How {
+    /// A constant; only lanes with a vertex run the body.
+    Constant,
+    /// A constant; every lane runs the body (on the last vertex past the end), only real vertices are stored.
+    ConstantFilled,
+    /// Known only when the group runs, sent through workgroup memory as our programs do; body as `Constant`.
+    Run,
+    /// The same; body as `ConstantFilled`.
+    RunFilled,
 }
 
-const CASES: [Case; 6] = [
-    case("128 wide,  32 vertices", 128, 32, 128, 1),
-    case("128 wide,  64 vertices", 128, 64, 128, 1),
-    case("128 wide,  96 vertices", 128, 96, 128, 1),
-    case("128 wide, 128 vertices", 128, 128, 128, 1),
-    case("4 x 32,  32 vertices each", 32, 32, 32, 4),
-    case("4 x 32,  64 vertices each", 32, 64, 32, 4),
+const fn case(name: &'static str, size: u32, vertices: u32, primitives: u32, split: u32, how: How) -> Case {
+    Case { name, size, vertices, primitives, split, how }
+}
+
+const CASES: [Case; 13] = [
+    case("128 wide,  32 vertices", 128, 32, 128, 1, How::Constant),
+    case("128 wide,  64 vertices", 128, 64, 128, 1, How::Constant),
+    case("128 wide,  96 vertices", 128, 96, 128, 1, How::Constant),
+    case("128 wide, 128 vertices", 128, 128, 128, 1, How::Constant),
+    case("4 x 32,  32 vertices each", 32, 32, 32, 4, How::Constant),
+    case("4 x 32,  64 vertices each", 32, 64, 32, 4, How::Constant),
+    case("constant  96, filled", 128, 96, 128, 1, How::ConstantFilled),
+    case("run-time  64", 128, 64, 128, 1, How::Run),
+    case("run-time  96", 128, 96, 128, 1, How::Run),
+    case("run-time 128", 128, 128, 128, 1, How::Run),
+    case("run-time  64, filled", 128, 64, 128, 1, How::RunFilled),
+    case("run-time  96, filled", 128, 96, 128, 1, How::RunFilled),
+    case("run-time 128, filled", 128, 128, 128, 1, How::RunFilled),
 ];
 
 impl Case {
@@ -54,26 +76,38 @@ impl Case {
     fn source(self) -> String {
         let Self { size, vertices, primitives, .. } = self;
         let trips = self.trips();
+        let run = matches!(self.how, How::Run | How::RunFilled);
+        let filled = matches!(self.how, How::ConstantFilled | How::RunFilled);
+        // The rig pushes CHASE as `count`: a number the compiler cannot know.
+        let (room, counts) = if run {
+            let more = vertices - CHASE;
+            (128, format!("if (me == 0) sent = p.count + {more}u;\nbarrier();\nuint n = sent;\n"))
+        } else {
+            (vertices, format!("const uint n = {vertices}u;\n"))
+        };
+        let (all, one) = if filled { ("true", "v < n") } else { ("v < n", "true") };
         format!(
             "#version 460\n#extension GL_EXT_mesh_shader : require\n#extension GL_EXT_buffer_reference : require\n\
             layout(buffer_reference, std430) readonly buffer B {{ uint next[]; }};\n\
             layout(push_constant) uniform P {{ B b; uint start; uint count; }} p;\n\
+            shared uint sent;\n\
             layout(local_size_x = {size}) in;\n\
-            layout(triangles, max_vertices = {vertices}, max_primitives = {primitives}) out;\n\
+            layout(triangles, max_vertices = {room}, max_primitives = {primitives}) out;\n\
             uint walk(uint x, uint n) {{ for (uint i = 0; i < n; ++i) x = p.b.next[x & 0x7fffffu]; return x; }}\n\
             void main() {{\n\
             uint group = gl_WorkGroupID.x, me = gl_LocalInvocationIndex;\n\
             uint shared_word = walk(p.start + group * 4099u, p.count / 4u);\n\
-            SetMeshOutputsEXT({vertices}, {primitives});\n\
+            {counts}\
+            SetMeshOutputsEXT(n, {primitives});\n\
             for (uint t = 0; t < {trips}; ++t) {{\n\
             uint v = me + t * {size}u;\n\
-            if (v < {vertices}u) {{\n\
-            uint x = walk(shared_word + v * 64u, p.count);\n\
+            if ({all}) {{\n\
+            uint x = walk(shared_word + min(v, n - 1u) * 64u, p.count);\n\
             float f = float(x & 255u);\n\
             for (uint i = 0; i < 1000u; ++i) f = f * 0.999 + float(i ^ v);\n\
-            gl_MeshVerticesEXT[v].gl_Position = vec4(-1.0 + 0.001 * float(v % 3u), -1.0 + 0.001 * float(v % 2u),\n\
+            if ({one}) gl_MeshVerticesEXT[v].gl_Position = vec4(-1.0 + 0.001 * float(v % 3u), -1.0 + 0.001 * float(v % 2u),\n\
             f == 0.123 ? 0.9 : 0.5, 1); }} }}\n\
-            if (me < {primitives}u) gl_PrimitiveTriangleIndicesEXT[me] = (uvec3(0, 1, 2) + me) % {vertices}u; }}\n"
+            if (me < {primitives}u) gl_PrimitiveTriangleIndicesEXT[me] = (uvec3(0, 1, 2) + me) % n; }}\n"
         )
     }
 }
@@ -97,7 +131,7 @@ fn g36_mesh_width() {
     let period = f64::from(all.properties.limits.timestamp_period);
     let (wide, preferred) = (mesh.max_mesh_work_group_invocations, mesh.max_preferred_mesh_work_group_invocations);
     say("G36", "INFO", &format!("mesh groups: at most {wide} invocations, {preferred} preferred"));
-    let pipelines: Vec<_> = words.iter().map(|w| pipeline(&g, rig.layout, w, vk::ShaderStageFlags::MESH_EXT)).collect();
+    let pipelines: Vec<_> = words.iter().map(|w| pipeline(&g, rig.layout, w, vk::ShaderStageFlags::MESH_EXT, None)).collect();
     let us = |at: usize, groups: u32, draws: u32| {
         let ns = timed(&g, period, &|cb| {
             rig.begin(cb, 0, 0);
@@ -135,6 +169,36 @@ fn g36_mesh_width() {
     pipelines.iter().for_each(|p| unsafe { g.device.destroy_pipeline(*p, None) });
     rig.destroy();
     say("G36", "PASS", "compare 128 wide at 64..128 vertices with 4 x 32");
+}
+
+/// The machine code of every case: makes the pipelines and keeps the driver's binaries. It submits nothing.
+/// Every `*.mesh` file of the directory (GLSL, only this gate's push constants) is made too.
+///
+/// `scripts/gpu env VICTORY_GATES=G36-code VICTORY_GATE_SASS=<dir> cargo nextest run -p victory-vulkan g36_code --no-capture`
+#[test]
+fn g36_code() {
+    let Some(dir) = std::env::var_os("VICTORY_GATE_SASS").map(std::path::PathBuf::from) else { return };
+    let Some(g) = Gate::open("G36-code", &[vk::EXT_MESH_SHADER_NAME, vk::KHR_PIPELINE_BINARY_NAME]) else { return };
+    let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(16)];
+    // SAFETY: a plain create info on the gate's live device.
+    let layout = unsafe { g.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&push), None) }.expect("layout");
+    let mut sources: Vec<_> = CASES.iter().map(|c| (format!("g36-{}-{}-{:?}", c.size, c.vertices, c.how), c.source())).collect();
+    for file in std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "mesh")) {
+        let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        sources.push((name, std::fs::read_to_string(&file).expect("a source")));
+    }
+    for (name, source) in sources {
+        let Some(words) = glsl(&source, "mesh") else { return say("G36-code", "SKIP", "no glslangValidator") };
+        let pipe = pipeline(&g, layout, &words, vk::ShaderStageFlags::MESH_EXT, Some(vk::PipelineCreateFlags2::CAPTURE_DATA_KHR));
+        match keep_binaries(&g, pipe, &dir, &name) {
+            Ok(()) => say("G36-code", "INFO", &name),
+            Err(why) => say("G36-code", "FAIL", &format!("{name}: {why}")),
+        }
+        // SAFETY: never used by a submission.
+        unsafe { g.device.destroy_pipeline(pipe, None) };
+    }
+    // SAFETY: as above.
+    unsafe { g.device.destroy_pipeline_layout(layout, None) };
 }
 
 #[test]
