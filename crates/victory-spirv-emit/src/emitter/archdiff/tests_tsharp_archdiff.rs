@@ -43,7 +43,7 @@ fn shape(dim: u8) -> ([u32; 4], [u32; 3]) {
 
 /// A GFX10 T# (`sid.h` GFX10 image descriptor layout), written here independently of the
 /// emitter: base address `0x12_3400`, format and tiling 0, `DST_SEL` xyzw, base level 0.
-fn native_tsharp(dim: u8, size: [u32; 3], levels: u32) -> [u32; 8] {
+pub(super) fn native_tsharp(dim: u8, size: [u32; 3], levels: u32) -> [u32; 8] {
     let [w, h, d] = size.map(|x| x - 1);
     let l = levels - 1;
     [

@@ -98,9 +98,9 @@ pub(super) fn translated(coord: [u32; 3], texel: [u32; 4]) {
     TRANSLATED.with(|t| t.borrow_mut().entry(coord).or_default().push(texel.map(Some)));
 }
 
-/// Adds a mismatch class per kind of difference, and says how many stores were compared.
-pub(super) fn compare(out: &mut Tally) {
-    let Some(native) = NATIVE.with(|n| n.borrow().clone()) else { return };
+/// Adds a mismatch class per kind of difference, and returns how many stores the reference made.
+pub(super) fn compare(out: &mut Tally) -> usize {
+    let Some(native) = NATIVE.with(|n| n.borrow().clone()) else { return 0 };
     let translated = TRANSLATED.with(|t| std::mem::take(&mut *t.borrow_mut()));
     LAST.with(|l| l.borrow_mut().clone_from(&translated));
     let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some();
@@ -138,4 +138,5 @@ pub(super) fn compare(out: &mut Tally) {
             out.add("image:value".into(), format!("{at:?} native {:x?} translated {:x?}", x[0], y[0]), 0);
         }
     }
+    count(&native)
 }

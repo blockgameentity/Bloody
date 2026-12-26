@@ -19,11 +19,18 @@ use super::wg::WgVerdict;
 use crate::emitter::sim::mem::Hooks;
 use crate::emitter::sim::{Val, group};
 
+/// Storage-image writes by invocation, in its order: `([slot, x, y, z], texel)`.
+pub(super) type Texels = BTreeMap<u32, Vec<([u32; 4], [u32; 4])>>;
+
+/// A module, and the variables its registers live in (none for the module of a run).
+pub(super) type Made<'a> = (&'a [u8], &'a [(Reg, u32)]);
+
 /// Registers by variable value, and the stored bytes, of one translated side.
 pub(super) struct Side1 {
     regs: Vec<BTreeMap<Reg, (u32, u32)>>,
     stored: BTreeMap<u64, u8>,
     pub(super) images: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
+    texels: Texels,
     /// Final dwords of each `Output` variable, in declaration order (ids differ between modules).
     outputs: Vec<Vec<u64>>,
     /// `OpSetMeshOutputsEXT` counts by invocation.
@@ -41,7 +48,7 @@ pub(super) fn run_side_at(program: &NativeProgram, seed: u64, host: u32, group: 
     simulate(program, seed, host, group, side, None)
 }
 
-fn simulate(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3]>, side: &dyn Fn(), saved: Option<&[u8]>) -> Result<Side1, String> {
+fn simulate(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3]>, side: &dyn Fn(), saved: Option<Made>) -> Result<Side1, String> {
     let t = match &program.io {
         StageIo::Cs(cs) => cs.threads.map(|t| t.max(1)),
         StageIo::Ms(ms) => [ms.threads.max(1), 1, 1],
@@ -58,8 +65,8 @@ fn simulate(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3
     side();
     // Compare the actual production binaries across translator revisions.
     // These have no register map, so compare memory and image writes only.
-    let (module, registers) = if let Some(bytes) = saved {
-        (bytes.to_vec(), Vec::new())
+    let (module, registers) = if let Some((bytes, registers)) = saved {
+        (bytes.to_vec(), registers.to_vec())
     } else {
         let translated = victory_shader::emit::with_host_max_wave(host, || {
             catch_unwind(AssertUnwindSafe(|| crate::driver::translate_with_registers(program)))
@@ -74,7 +81,7 @@ fn simulate(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3
     hooks.block[62] = GUARD_HEADER;
     hooks.mem.shifted = program.stage == HwStage::Ms;
     hooks.mem.install_guard(GUARD_HEADER);
-    let mut hooks = AbHooks { inner: hooks, seed, writes: BTreeMap::new() };
+    let mut hooks = AbHooks { inner: hooks, seed, writes: BTreeMap::new(), texels: Texels::new(), now: 0 };
     let g = catch_unwind(AssertUnwindSafe(|| group::run_group(&module, &invocations, subgroup, super::wg_ab::sched_unit(width), &mut hooks)))
         .map_err(|p| format!("sim: {}", panic_text(p)))?;
     let bits = |v: &Val| match v {
@@ -103,7 +110,7 @@ fn simulate(program: &NativeProgram, seed: u64, host: u32, group: Option<[u32; 3
         }
     }
     let outputs = output_vars(&module).iter().filter_map(|id| g.shared.get(id)).map(flat).collect();
-    Ok(Side1 { outputs, counts: g.mesh, regs, stored: hooks.inner.mem.stored(), images: hooks.writes, notes: g.notes, steps: g.steps, callees })
+    Ok(Side1 { outputs, counts: g.mesh, regs, stored: hooks.inner.mem.stored(), images: hooks.writes, texels: hooks.texels, notes: g.notes, steps: g.steps, callees })
 }
 
 /// The `Output` variables a module declares, in order.
@@ -150,11 +157,16 @@ pub fn translated_ab(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn
 /// invocations, busiest invocation, calls by callee id)`.
 pub(super) fn run_stats(program: &NativeProgram, seed: u64, host: u32, module: &[u8]) -> Result<(u64, u64, BTreeMap<u32, u64>), String> {
     silence_panics();
-    let s = simulate(program, seed, host, None, &|| {}, Some(module))?;
+    let s = simulate(program, seed, host, None, &|| {}, Some((module, &[])))?;
     Ok((s.steps.iter().sum(), s.steps.iter().copied().max().unwrap_or(0), s.callees))
 }
 
 pub(super) fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn(bool), modules: [Option<&[u8]>; 2]) -> WgVerdict {
+    compare_made(program, seed, host, set, modules.map(|m| m.map(|m| (m, &[][..]))))
+}
+
+/// The same; sides made with their registers have them compared too.
+pub(super) fn compare_made(program: &NativeProgram, seed: u64, host: u32, set: &dyn Fn(bool), modules: [Option<Made>; 2]) -> WgVerdict {
     silence_panics();
     let a = match simulate(program, seed, host, None, &|| set(false), modules[0]) {
         Ok(a) => a,
@@ -197,6 +209,13 @@ pub(super) fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: 
     if a.images != b.images {
         let first = a.images.iter().find(|(c, t)| b.images.get(*c) != Some(*t)).map(|(c, _)| *c);
         diffs.push(("image".into(), format!("{} vs {} texels written, first differing {first:?}", a.images.len(), b.images.len())));
+    }
+    if a.texels != b.texels {
+        let lane = a.texels.keys().chain(b.texels.keys()).find(|l| a.texels.get(*l) != b.texels.get(*l)).copied().unwrap_or(0);
+        let of = |t: &Texels| t.get(&lane).cloned().unwrap_or_default();
+        let (x, y) = (of(&a.texels), of(&b.texels));
+        let k = (0..x.len().max(y.len())).find(|&k| x.get(k) != y.get(k)).unwrap_or(0);
+        diffs.push(("texel".into(), format!("inv {lane}: {} and {} writes, write {k}: off {:x?} on {:x?}", x.len(), y.len(), x.get(k), y.get(k))));
     }
     if a.counts != b.counts {
         diffs.push(("mesh counts".into(), format!("off {:?} on {:?}", a.counts.first(), b.counts.first())));
@@ -241,8 +260,10 @@ pub(super) fn compare_sides(program: &NativeProgram, seed: u64, host: u32, set: 
     }
     // An output nothing wrote holds zeros on both sides: only the others count as compared.
     let written = a.outputs.iter().flatten().filter(|&&v| v != 0).count();
+    let texels = a.texels.values().map(Vec::len).sum::<usize>();
+    TEXELS.set((texels, a.texels.values().flatten().filter(|t| t.1 != [0; 4]).count()));
     if diffs.is_empty() {
-        WgVerdict::Match { invocations: a.regs.len(), registers: compared, stores: a.stored.len() + a.images.len() + written }
+        WgVerdict::Match { invocations: a.regs.len(), registers: compared, stores: a.stored.len() + texels + written }
     } else {
         WgVerdict::Mismatch(diffs)
     }
@@ -256,6 +277,14 @@ pub(super) struct AbHooks {
     pub(super) inner: SimHooks,
     pub(super) seed: u64,
     pub(super) writes: BTreeMap<[u32; 2], Vec<[u32; 4]>>,
+    pub(super) texels: Texels,
+    /// The invocation now running.
+    pub(super) now: u32,
+}
+
+thread_local! {
+    /// Image writes of the last comparison's `off` side: all, and those with a word that is not 0.
+    pub(super) static TEXELS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -286,6 +315,7 @@ impl Hooks for AbHooks {
         self.inner.lane()
     }
     fn invocation(&mut self, index: usize) {
+        self.now = index as u32;
         self.inner.invocation(index)
     }
     // By coordinate, not by invocation and call count: a side that samples in lanes whose result
@@ -305,8 +335,12 @@ impl Hooks for AbHooks {
         Some(texel_value(self.seed, op, channel, coord.iter().enumerate().map(texel_of)))
     }
     fn image_query(&mut self, op: u32) -> Option<[u32; 3]> {
-        let size = super::knobs::nearest_image()?;
+        let Some(size) = super::knobs::nearest_image() else { return self.inner.image_query(op) };
         Some(if op == 106 { [1; 3] } else { [size, size, 1] })
+    }
+    fn image_write_slot(&mut self, slot: u32, [x, y, z]: [u32; 3], texel: [u32; 4]) {
+        self.texels.entry(self.now).or_default().push(([slot, x, y, z], texel));
+        self.image_write([x, y], texel);
     }
     fn image_write(&mut self, coord: [u32; 2], texel: [u32; 4]) {
         self.writes.entry(coord).or_default().push(texel);

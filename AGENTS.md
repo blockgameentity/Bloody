@@ -465,6 +465,8 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   up to 85 %. Judge it by `--ab-variants`: the longest path of `scripts/sass` runs through the slow copy.
 - **What a keyed switch changes in the archive (2026-12-26):** `CENSUS_OFF='VAR=0' CENSUS_ON='VAR=1' cargo nextest run -p victory-spirv-emit --lib switch_census --no-capture` lists every program it changes with
   its counts, `spirv-val`, old against new on seeded workgroups and against the console. `CENSUS_CODE=0..12000` leaves the giants out; more switches at the top of `archdiff/tests_switch_census.rs`.
+  Image descriptors are real views and image writes are compared by lane, slot, coordinate, texel and order (2026-12-26). `COMPARES NOTHING` = no seed made the program write anything: its match proves nothing.
+  Run three kinds of data (default, `ARCHDIFF_FLOATS=1`, `CENSUS_SMALL=1`): `e484f336` has a store block only a constant 0 reaches. `CENSUS_SPV=<dir>` compares modules taken from a run's SPIR-V cache.
 - **Refused loads read a zero page, and compares with a known answer are gone (2026-12-25, `VICTORY_ZERO_REDIRECT`, `VICTORY_KNOWN_RANGE`, default on, keyed;
   `VICTORY_SPILL_LANES` and `VICTORY_IMAGE_QUERY_NESTED` are on now too).** ~7 % less machine code in the heavy kernels; frame time not proved (one load, void). Which other
   switches were priced and left off: `docs/status/zero-redirect-known-range-2026-12-25.md`.

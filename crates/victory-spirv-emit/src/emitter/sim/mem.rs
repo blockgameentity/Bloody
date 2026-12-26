@@ -46,6 +46,10 @@ pub trait Hooks {
     fn image_write_at(&mut self, coord: [u32; 3], texel: [u32; 4]) {
         self.image_write([coord[0], coord[1]], texel);
     }
+    /// The same store with the slot its image was taken from.
+    fn image_write_slot(&mut self, _slot: u32, coord: [u32; 3], texel: [u32; 4]) {
+        self.image_write_at(coord, texel);
+    }
     /// `OpImageRead` of a storage image at `coord`, as raw texel bits; `None` answers zero.
     fn image_read(&mut self, _coord: [u32; 2]) -> Option<[u32; 4]> {
         None

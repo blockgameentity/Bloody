@@ -44,7 +44,7 @@ fn hooks(program: &NativeProgram, seed: u64) -> Result<AbHooks, String> {
     let mut h = SimHooks { mem: Mem::new(seed, Side::Stamped, s.windows.clone()), block: s.block.clone(), lane: 0, sync: None };
     h.block[62] = GUARD_HEADER;
     h.mem.install_guard(GUARD_HEADER);
-    Ok(AbHooks { inner: h, seed, writes: BTreeMap::new() })
+    Ok(AbHooks { inner: h, seed, writes: BTreeMap::new(), texels: Default::default(), now: 0 })
 }
 
 /// `module` run as every workgroup of `groups` (each `local` threads), one after another over one memory.

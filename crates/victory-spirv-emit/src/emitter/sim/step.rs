@@ -364,7 +364,9 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         219 | 246 | 247 | 71 | 72 | 5 | 6 | 225 => {}
         // An image or sampler handle, and what images answer: zero.
         61 if matches!(inv.get(o[2]), Val::Ptr(v, _) if p.class.get(&v) == Some(&0)) => {
-            inv.vals.insert(o[1], Val::Int(0));
+            // An image is its slot in the descriptor array.
+            let slot = if let Val::Ptr(_, path) = inv.get(o[2]) { path.last().map_or(0, |&s| s as u32) } else { 0 };
+            inv.vals.insert(o[1], Val::Int(slot));
         }
         // `OpImageRead` of a storage image: the host's texel at the coordinate (zero by default).
         98 if hooks.image_read(coord_of(&inv.get(o[3]))).is_some() => {
@@ -427,7 +429,8 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             let at = inv.get(o[1]);
             let [x, y] = coord_of(&at);
             let z = if let Val::Comp(p) = &at { p.get(2).map_or(0, |v| v.u()) } else { 0 };
-            hooks.image_write_at([x, y, z], four);
+            let slot = if let Val::Int(s) = inv.get(o[0]) { s } else { 0 };
+            hooks.image_write_slot(slot, [x, y, z], four);
         }
         61 | 227 => {
             let Val::Ptr(var, path) = inv.get(o[2]) else { panic!("load through a non-pointer") };

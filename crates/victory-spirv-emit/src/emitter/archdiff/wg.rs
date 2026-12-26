@@ -442,7 +442,7 @@ fn compare_once(
             }
         }
     }
-    super::wg_images::compare(&mut out);
+    let texels = super::wg_images::compare(&mut out);
     // Memory.
     let (a, b) = (native_mem.stored(), hooks.mem.stored());
     if MEMO_ON.with(std::cell::Cell::get) {
@@ -468,7 +468,7 @@ fn compare_once(
         mesh_outputs(&runs, &g, width, subgroup as usize, &mut out);
     }
     Ok(if out.classes.is_empty() {
-        WgVerdict::Match { invocations: total, registers: compared, stores: native_mem.log.len() }
+        WgVerdict::Match { invocations: total, registers: compared, stores: native_mem.log.len() + texels }
     } else {
         WgVerdict::Mismatch(out.finish())
     })
