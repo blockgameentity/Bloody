@@ -10,14 +10,15 @@
 use super::archive;
 use super::wg::WgVerdict;
 
-/// Runs `f` with the switch off (`=0`) or at its default (unset) at host `host`.
+/// Runs `f` with the switch off (`=0`) or at its default (unset) at host `host`. `ARCHDIFF_SWITCH_ON=<value>` is for a switch
+/// that is off by default: unset against `<var>=<value>`.
 fn side<T>(var: &str, on: bool, host: u32, f: impl FnOnce() -> T) -> T {
     // SAFETY: nextest runs each test in its own process; this test is single-threaded.
     unsafe {
-        if on {
-            std::env::remove_var(var);
-        } else {
-            std::env::set_var(var, "0");
+        match (std::env::var("ARCHDIFF_SWITCH_ON"), on) {
+            (Ok(value), true) => std::env::set_var(var, value),
+            (Ok(_), false) | (Err(_), true) => std::env::remove_var(var),
+            (Err(_), false) => std::env::set_var(var, "0"),
         }
     }
     victory_shader::emit::with_host_max_wave(host, f)

@@ -252,6 +252,9 @@ impl Mem {
         if let Some(b) = self.written.get(&address) {
             return *b;
         }
+        if let Some(b) = super::fake_flat::byte(address) {
+            return b;
+        }
         if in_fake_dir(address) {
             return 0x55;
         }
@@ -312,6 +315,10 @@ impl Mem {
     /// (`ptr_check.rs`), under which every guarded load reads zero on both sides of an A/B.
     pub fn install_guard(&mut self, header: u64) {
         use super::super::ptr_check::{COUNT_AT, HOT0_AT};
+        if super::fake_flat::on() {
+            // The flat table is served by `fake_flat::byte`.
+            return;
+        }
         let table = header + 0x1_0000;
         self.poke(header, 8, table);
         self.poke(table + u64::from(COUNT_AT), 4, 1);

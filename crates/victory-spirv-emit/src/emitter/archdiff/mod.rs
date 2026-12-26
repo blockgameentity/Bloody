@@ -11,6 +11,7 @@ mod float_env;
 mod tests_float_mode;
 mod tests_vodka_semantics;
 mod fake;
+mod fake_flat;
 mod knobs;
 mod mesh;
 mod native;
