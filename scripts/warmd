@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/warmd [--loop] [--dry] [--bin PATH] [--jobs N] -- keep the hot pipeline set built for
+# scripts/warmd [--loop|--wait MIN] [--dry] [--bin PATH] [--jobs N] -- keep the hot pipeline set built for
 # the current binary, at nice 19, never more than ~10 GB. Started by hand (no unit, no cron).
 #
 # One pass:
@@ -19,6 +19,9 @@
 #      OOM-killed at the first checkpoint, 10 finished. Inside, the warm sizes its compile workers again from
 #      the cgroup headroom it measures once the caches are open, keeping one cache copy free for a
 #      checkpoint save (`warm-up      N compile workers of M asked: ...`, victory_gpu::pipeline::warm_memory).
+# --wait MIN: a pass that would skip, or that a GPU run stopped, waits and starts again instead; the waits (not the
+#      warming) may take MIN minutes in all, then exit 75: the caches are NOT up to date. `scripts/load --warm` uses it:
+#      w325 went on after "skip: a GPU run holds gpu.lock" (exit 0) with a cache nobody had warmed.
 # Env: WARMD_RAMP_MIB (768: what each running giant compile is charged; 12 giants measured 4.2 GB in all, 2026-12-16), WARMD_MIN_FREE_MIB (3072), WARMD_TRANSLATE_JOBS (translate threads, default nproc), WARMD_EXCLUSIVE (1: take the archive-wide heavy lock), WARMD_BIN, WARMD_JOBS (3), WARMD_JOB_MIB (512 per compile), WARMD_NEED (8G), WARMD_MAX (10G), WARMD_RUNS (60 newest run dirs), WARMD_EVERY (minutes between --loop passes, 30),
 #      WARMD_RPF (shaders.rpf).
 set -u
@@ -83,18 +86,22 @@ canon_merge_lines() { # <book> [run files...] -> prints new canonical lines to a
 }
 [ "${1:-}" = --fit ] && { fit_jobs "$2" "$(numfmt --from=iec "$3")" "$(numfmt --from=iec "$4")" "$job_mib"; exit 0; }
 [ "${1:-}" = --canon-merge ] && { shift; canon_merge_lines "$@"; exit 0; }
-loop=0; dry=0
+loop=0; dry=0; wait_min=
 while [ $# -gt 0 ]; do
     case $1 in
         --loop) loop=1 ;;
+        --wait) wait_min=${2:-}; shift
+            [[ $wait_min =~ ^[0-9]{1,4}$ ]] || { echo "warmd: --wait '$wait_min' is not a whole number of minutes" >&2; exit 2; } ;;
         --dry) dry=1 ;;
         --bin) bin=$2; shift ;;
         --jobs) jobs=$2; shift ;;
-        *) echo "usage: scripts/warmd [--loop] [--dry] [--bin PATH] [--jobs N]" >&2; exit 2 ;;
+        *) echo "usage: scripts/warmd [--loop|--wait MIN] [--dry] [--bin PATH] [--jobs N]" >&2; exit 2 ;;
     esac
     shift
 done
+[ "$loop" = 1 ] && [ -n "$wait_min" ] && { echo "warmd: --loop and --wait exclude each other" >&2; exit 2; }
 lockdir=${VICTORY_GPU_LOCK_DIR:-$HOME/.cache/victory}
+mkdir -p "$lockdir" # as scripts/gpu does: without it the lock reads as held for ever
 cfg=${VICTORY_CONFIG:-$(git -C "$here" worktree list --porcelain | awk '/^worktree /{print $2; exit}')/victory.toml}
 cache=$(VICTORY_CONFIG=$cfg "$bin" config 2>/dev/null | awk '/^cache_dir/{print $3}')
 [ -n "$cache" ] || { echo "warmd: no cache_dir from $bin config (VICTORY_CONFIG=$cfg)" >&2; exit 1; }
@@ -134,9 +141,17 @@ merge_book() {
     wc -l <"$book"
 }
 
+# Why a pass cannot run now, in `blocked`; empty = it can.
+check_blocked() {
+    blocked=
+    gpu_free || { blocked="a GPU run holds $lockdir/gpu.lock"; return; }
+    headroom_ok || blocked="heavy slice has less than $need free"
+}
+
+# Leaves `blocked` set when the warm did not run to its end for another job's sake (exit status 0 as ever).
 pass() {
-    gpu_free || { log "skip: a GPU run holds $lockdir/gpu.lock"; return 0; }
-    headroom_ok || { log "skip: heavy slice has less than $need free"; return 0; }
+    check_blocked
+    [ -z "$blocked" ] || { log "skip: $blocked"; return 0; }
     local n tid sig sv keyed v
     n=$(merge_book)
     tid=$(VICTORY_CONFIG=$cfg "$bin" translate --translator-id 2>/dev/null)
@@ -167,7 +182,8 @@ pass() {
     while kill -0 "$pid" 2>/dev/null; do
         if ! gpu_free; then
             log "a GPU run took the lock: stopping the warm (resumes from its last checkpoint)"
-            pkill -TERM -P "$pid"; kill -TERM "$pid" 2>/dev/null; wait "$pid"; return 0
+            pkill -TERM -P "$pid"; kill -TERM "$pid" 2>/dev/null; wait "$pid"
+            blocked="a GPU run stopped the warm"; return 0
         fi
         sleep 5
     done
@@ -182,7 +198,30 @@ pass() {
     return "$rc"
 }
 
-if [ "$loop" = 1 ]; then
+# Passes until one was not blocked. Every round waits at least one step, so the budget runs out in the end.
+pass_waiting() {
+    local rc left=$((10#$wait_min * 60)) t0 said who
+    while :; do
+        pass; rc=$?
+        [ -z "$blocked" ] && return "$rc"
+        said=
+        while [ -n "$blocked" ]; do
+            [ "$left" -gt 0 ] || { log "NOT WARMED: $blocked, and the $wait_min min of waiting are used up"; return 75; }
+            if [ "$blocked" != "$said" ]; then
+                who=; [[ $blocked == "a GPU run"* ]] && who=" ($(head -c 200 "$lockdir/gpu.holder" 2>/dev/null | tr '\n' ' '))"
+                log "waiting, not skipping: $blocked$who; $(((left + 59) / 60)) of $wait_min min left"
+                said=$blocked
+            fi
+            t0=$SECONDS; sleep 10; t0=$((SECONDS - t0)); left=$((left - (t0 > 10 ? t0 : 10)))
+            check_blocked
+        done
+        log "free again: starting the warm"
+    done
+}
+
+if [ -n "$wait_min" ]; then
+    pass_waiting
+elif [ "$loop" = 1 ]; then
     while :; do pass; sleep $((${WARMD_EVERY:-30} * 60)); done
 else
     pass

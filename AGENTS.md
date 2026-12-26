@@ -735,7 +735,10 @@ Use `scripts/load <name> [VAR=value ...] [-- soak flags]` for a normal game load
 replaces per-session scratch scripts that were lost on reboot). It holds the switches every w2xx run used (since 2026-12-26 also `VICTORY_DROP_HOST_AVAIL_MIB=12288`: files read once leave the page cache while under 12 GiB are available), so runs stay
 comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler); prints the score lines. When other programs took over 20 % of the P cores or the kernel stopped threads over 5,000 times to free memory, it prints `whole-run means VOID` if at least 5 scene windows are clean (compare only those, with `--vs`), else `SPEED VOID` (compare nothing). `--warm` first warms
 with the load's own environment, overrides included, which a hand-started `scripts/warmd` got wrong on 2026-12-16. `--dry` prints
-the commands. It also samples `nvidia-smi dmon` once a second (`<out>/gpu-dmon.txt`) and prints `gpu power ... W, MHz, memory controller %, PCIe`
+the commands. Since 2026-12-26 `--warm` waits up to `LOAD_WARM_WAIT_MIN` (90) minutes for a GPU run (or a full heavy slice) to end, says so
+(`waiting, not skipping: ...`), starts the warm again when a GPU run stopped it, and exits 4 without a load when the warm did not run or failed
+(w325 loaded after a skipped warm). By hand: `scripts/warmd --wait MIN` (exit 75 = not warmed); without it `warmd` still skips with exit 0.
+It also samples `nvidia-smi dmon` once a second (`<out>/gpu-dmon.txt`) and prints `gpu power ... W, MHz, memory controller %, PCIe`
 (`scripts/gpu-power`, 2026-12-25): 192 W of 450 at 87 % busy = the GPU waits on drains; a change that lets work overlap raises it. Examples: `scripts/load --warm w240-merged`; `scripts/load w241-rt VICTORY_RAYTRACING=on -- --dump-at 60,90`.
 **`--strict`** (2026-12-26, opt-in, no live load yet) replaces the quiet gate by `scripts/load-quiet`: 6 checks 10 s apart with >= 20 GiB
 available, load <= 12, memory pressure (PSI avg10) some <= 1 % and full <= 0.5 %, IO full <= 2 %, swap in + out <= 64 MiB/s and no compiler. It prints

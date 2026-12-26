@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# scripts/load-quiet-test.sh    fixtures for load-quiet and `load --strict`: a made-up /proc, a stub sleep, pgrep and gpu.
-# Starts no load, takes no lock, waits for nothing.
+# scripts/load-quiet-test.sh    fixtures for load-quiet, `load --strict`, `load --warm` and `warmd --wait`: a made-up /proc, a stub
+# sleep, pgrep, gpu, heavy and victory. Starts no load and no warm, takes only a lock of its own, waits for nothing.
 set -u
 src=$(cd "$(dirname "$0")" && pwd)
 t=$(mktemp -d) || exit 1
@@ -8,6 +8,7 @@ trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/bin" "$t/proc/pressure" "$t/tree/scripts"
 cp "$src/load" "$src/load-quiet" "$t/tree/scripts/"
 printf '#!/bin/sh\necho started >>"%s/started"\n' "$t" >"$t/tree/scripts/gpu"
+printf '#!/bin/sh\necho "warmd $*"\nexit "${FAKE_WARM:-0}"\n' >"$t/tree/scripts/warmd"
 printf '#!/bin/sh\nexit 0\n' >"$t/bin/nvidia-smi"
 printf '#!/bin/sh\n[ -n "${FAKE_COMPILER:-}" ] || exit 1\necho "7 $FAKE_COMPILER"\n' >"$t/bin/pgrep"
 # A sleep moves the made-up machine on by 10 s and SWAP_STEP pages, and runs the test's own $t/step.
@@ -19,7 +20,7 @@ printf 'pswpin %d\npswpout 500\n' $((1000 + n * ${SWAP_STEP:-0})) >"$FIX/proc/vm
 [ -f "$FIX/step" ] && . "$FIX/step"
 exit 0
 S
-chmod +x "$t"/bin/* "$t/tree/scripts/gpu"
+chmod +x "$t"/bin/* "$t/tree/scripts/gpu" "$t/tree/scripts/warmd"
 export FIX=$t PATH="$t/bin:$PATH" LOAD_QUIET_PROC=$t/proc LOAD_WAIT_MIN=2
 psi() { printf 'some avg10=%s avg60=0.00 avg300=0.00 total=1\nfull avg10=%s avg60=0.00 avg300=0.00 total=1\n' "$2" "$3" >"$t/proc/pressure/$1"; }
 reset() {
@@ -58,12 +59,45 @@ reset; want "too short a wait ends" 3 "never quiet in 0 min" env LOAD_WAIT_MIN=0
 want "bad limit" 2 "LOAD_QUIET_MEM_FULL='x'" env LOAD_QUIET_MEM_FULL=x "$gate"
 want "endless wait refused" 2 "LOAD_WAIT_MIN" env LOAD_WAIT_MIN=99999 "$gate"
 load=$t/tree/scripts/load
-runs() { "$@"; local rc=$?; [ -e "$t/started" ] && echo "load started" || echo "no load started"; return $rc; }
+runs() { "$@"; local rc=$?; [ -e "$t/started" ] && echo "one load started" || echo "no load started"; return $rc; }
 reset; psi io 60.00 36.02; want "load --strict blocked" 3 "no load started" runs "$load" --strict x
-reset; want "load --strict admitted" 0 "load started" runs "$load" --strict x
-reset; psi io 60.00 36.02; want "load --now has no gate" 0 "load started" runs "$load" --now x
+reset; want "load --strict admitted" 0 "one load started" runs "$load" --strict x
+reset; psi io 60.00 36.02; want "load --now has no gate" 0 "one load started" runs "$load" --now x
 reset; want "--now with --strict" 2 "no load started" runs "$load" --now --strict x
 want "bad limit before anything" 2 "no load started" runs env LOAD_QUIET_LOAD=x "$load" --strict --warm x
 want "bad void limit" 2 "LOAD_VOID_" env LOAD_VOID_RECLAIM=x "$load" --dry x
+reset; want "load --warm waits for the lock" 0 "warmd --wait 7" runs env LOAD_WARM_WAIT_MIN=7 "$load" --warm --now x
+want "a warm that ran lets the load start" 0 "one load started" runs "$load" --warm --now x
+reset; want "no load after a warm that did not run" 4 "no load started" runs env FAKE_WARM=75 "$load" --warm --now x
+want "says that the warm did not run" 4 "the warm did not run in 90 min" env FAKE_WARM=75 "$load" --warm --now x
+want "no load after a failed warm" 4 "no load started" runs env FAKE_WARM=1 "$load" --warm --now x
+want "bad warm wait" 2 "LOAD_WARM_WAIT_MIN" env LOAD_WARM_WAIT_MIN=1h "$load" --warm --dry x
+# warmd itself, over a stub victory whose warm is a no-op, and a lock of its own.
+wt=$t/warm; mkdir -p "$wt/scripts" "$wt/crates/victory-vulkan/src" "$wt/cache" "$wt/lock"
+cp "$src/warmd" "$wt/scripts/"; git -C "$wt" init -q
+echo 'pub const STATE_VERSION: &str = "warm-state-1";' >"$wt/crates/victory-vulkan/src/cache_identity.rs"
+cat >"$wt/scripts/heavy" <<V
+#!/bin/sh
+[ -e "$wt/slow" ] && rm "$wt/slow" && exec tail -f /dev/null
+echo warmed >>"$wt/warmed"
+V
+cat >"$wt/victory" <<V
+#!/bin/sh
+case "\$*" in config) echo "cache_dir = $wt/cache"; echo "game_dir = $wt" ;; *--translator-id*) echo t1 ;; esac
+V
+chmod +x "$wt/scripts/heavy" "$wt/victory"
+warmd() { rm -f "$wt/warmed" "$wt/cache/warmd.state"; env VICTORY_GPU_LOCK_DIR="$wt/lock" WARMD_NEED=0 "$wt/scripts/warmd" --bin "$wt/victory" "$@"; local rc=$?; [ -e "$wt/warmed" ] && echo "warm ran" || echo "nothing warmed"; return $rc; }
+reset; want "warmd --wait, lock free" 0 "warm ran" warmd --wait 1
+exec 6>"$wt/lock/gpu.lock"; flock 6
+want "warmd alone still skips" 0 "nothing warmed" warmd
+want "warmd --wait 0 says it did not warm" 75 "NOT WARMED: a GPU run holds" warmd --wait 0
+want "warmd --wait gives up" 75 "the 1 min of waiting are used up" warmd --wait 1
+# Descriptor 6 is inherited, so the stub sleep can let go of the lock and take it again.
+reset; echo '[ $n = 3 ] && flock -u 6' >"$t/step"
+want "warmd --wait warms once the lock is free" 0 "warm ran" warmd --wait 1
+flock -u 6; : >"$wt/slow"
+reset; echo 'case $n in 1) flock -n 6 ;; 2) flock -u 6 ;; esac' >"$t/step"
+want "a warm stopped by a GPU run is started again" 0 "warm ran" warmd --wait 1
+want "bad --wait" 2 "not a whole number" warmd --wait 1h
 echo "$((total - bad)) of $total passed"
 [ $bad = 0 ]
