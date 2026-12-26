@@ -73,6 +73,9 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
             expect: &[0xcc, 0xc3],
             write: &[0xc3, 0xc3],
         },
+        // The second is also where the title stops when its render-target heap is
+        // refused, which it now survives: `victory_core::output::target_heap_missing`
+        // logs that for the enlarged heap of `VICTORY_OUTPUT`.
         CodePatch {
             name: "debug break stub (after a call)",
             rva: 0x221_9650,

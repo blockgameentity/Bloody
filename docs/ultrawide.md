@@ -67,4 +67,16 @@ refused). Ported from [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) (M
   `min(width / 3840, height / 2160)`, 1 here. So left and right anchors sit at the wide picture's edges, not at a
   16:9 box's. Only UI inside such a box follows it; which HUD parts are is authored data, not read.
 - **Not tried:** together with `VICTORY_DLSS`. If the larger heap cannot be made, the title does not stop
-  there (its own trap is patched out in `victory-game`): expect missing targets rather than a clear message.
+  there (its own trap is patched out in `victory-game`): targets will be missing, and the log has an error,
+  `VICTORY_OUTPUT: the title did not get its enlarged render-target heap`, with its size.
+- **Temporal pass, motion:** `TAA2:CS_TAA2_Resolve` (`225f7456a170b50e`) measures four motions in a reference frame
+  of 2560 x 1440, so at 3440 wide horizontal motion read 26 % low and a pan kept more of the old frame. The width
+  is now `1440 * width / height` (3440 at 3440x1440; the height stays 1440). `VICTORY_TAA_WIDTH=0` keeps
+  the title's number, for comparison. In the shader cache's key only as the width written: a run without
+  `VICTORY_OUTPUT`, or at 16:9, has the plain key. An ultrawide run therefore has a SPIR-V folder of its own and needs
+  its own warm (`scripts/load --warm`). CPU-proved only. Code: `victory-shader/src/code_patch/taa_width.rs`.
+- **Depth pyramid, `VICTORY_PYRAMID_4X3=1` (off):** at this width the title starts its occlusion pyramid with
+  `CS_InitDepthPyramid4x3` or its twin with CPU occlusion, which sample 10 of the 12 depth texels of a tile: (3, 0)
+  and (3, 1) never, (0, 1) and (0, 2) counted in their place. The console does the same: the title's fault. What shows only
+  through a gap at one of those two texels can be culled. The switch reads all 12, at two more samples a pixel. It is keyed (own warm),
+  CPU-proved only, and not shown to be why a wall panel was missing in w325. Code: `code_patch/pyramid_4x3.rs`.

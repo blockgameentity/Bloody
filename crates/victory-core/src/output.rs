@@ -4,6 +4,8 @@
 //! The one parser of a `WxH` switch: the title patches, the display mode the
 //! title is told and the window all read the size from here.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 /// The switch's name.
 pub const VAR: &str = "VICTORY_OUTPUT";
 
@@ -26,6 +28,31 @@ pub fn parse_switch(value: Option<&str>) -> Result<Option<(u32, u32)>, String> {
     parse_size(text).map(Some).ok_or_else(|| text.to_owned())
 }
 
+/// Bytes of the render-target heap the title was changed to ask for (`0`: it was not changed).
+static TARGET_HEAP: AtomicU64 = AtomicU64::new(0);
+
+/// Tells [`target_heap_missing`] the size the patched title asks for.
+pub fn expect_target_heap(bytes: u64) {
+    TARGET_HEAP.store(bytes, Ordering::Relaxed);
+}
+
+/// Called where an allocation of the title's fails, or gets `granted` bytes of the `asked`: says so
+/// when it is the render-target heap `VICTORY_OUTPUT` enlarged. The title does not stop there (its
+/// own trap is patched out, `victory-game`), so without this line only missing targets would show.
+pub fn target_heap_missing(asked: u64, granted: u64) -> bool {
+    let ours = asked != 0 && TARGET_HEAP.load(Ordering::Relaxed) == asked;
+    if ours {
+        tracing::error!(
+            asked_mib = asked >> 20,
+            granted_mib = granted >> 20,
+            output = std::env::var(VAR).unwrap_or_default(),
+            "VICTORY_OUTPUT: the title did not get its enlarged render-target heap; expect missing render targets \
+             (free memory, or ask for a smaller size)"
+        );
+    }
+    ours
+}
+
 /// The size `VICTORY_OUTPUT` asks for, read once. A bad value is logged and counts as off.
 pub fn asked() -> Option<(u32, u32)> {
     static ASKED: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
@@ -40,6 +67,14 @@ pub fn asked() -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_enlarged_heap_is_named() {
+        assert!(!target_heap_missing(0, 0) && !target_heap_missing(2955 << 20, 0), "a stock run says nothing");
+        expect_target_heap(2955 << 20);
+        assert!(target_heap_missing(2955 << 20, 0) && target_heap_missing(2955 << 20, 1 << 30));
+        assert!(!target_heap_missing(2199 << 20, 0) && !target_heap_missing(0, 0));
+    }
 
     #[test]
     fn sizes_parse_and_unusable_ones_are_refused() {

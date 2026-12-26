@@ -164,6 +164,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
             caller = format_args!("{caller:#x}"),
             "XMemVirtualAlloc refused an impossible size"
         );
+        victory_core::output::target_heap_missing(size as u64, 0);
         return std::ptr::null_mut();
     }
     let writable = commits && protection != PAGE_READONLY && protection != PAGE_NOACCESS;
@@ -289,6 +290,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
                     granted = try_size,
                     "XMemVirtualAlloc: reservation smaller than asked (address space)"
                 );
+                victory_core::output::target_heap_missing(size as u64, try_size as u64);
                 return record(
                     mapped,
                     try_size,
@@ -309,6 +311,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
             errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
             "XMemVirtualAlloc: mmap failed"
         );
+        victory_core::output::target_heap_missing(size as u64, 0);
         return std::ptr::null_mut();
     }
     #[cfg(target_os = "linux")]

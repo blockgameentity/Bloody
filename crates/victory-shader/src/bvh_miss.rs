@@ -17,6 +17,8 @@
 //!   refusal with that off): the old default.
 //! * unset (or any other value): the miss unless the builder is on.
 
+use crate::code_patch::taa_width;
+
 /// The builder's switches: either set to `1` binds the BVH builder's programs
 /// (`victory_gpu::pipeline::binary_shaders_enabled`).
 pub const BUILDER_VARS: [&str; 2] = ["VICTORY_BINARY_SHADERS", "VICTORY_BVH_BUILDER"];
@@ -45,12 +47,20 @@ pub fn miss_in(get: impl Fn(&str) -> Option<String>) -> bool {
 /// instead of their raw values: `None` (as if unset) for the builder switches and for the
 /// default miss, `Some("0")` when the node test is real. Every other switch reads as it is.
 /// Same answer => same key: a `VICTORY_BVH_MISS=1` side shares the plain folder and warm.
+/// `VICTORY_OUTPUT` likewise reads as the number it puts into the TAA resolve
+/// (`code_patch::taa_width::key_in`): `None` in every run whose translations it does not change.
 pub fn key_value(name: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
     if BUILDER_VARS.contains(&name) {
         return None;
     }
     if name == MISS_VAR {
         return (!miss_in(get)).then(|| "0".to_owned());
+    }
+    if name == taa_width::OUTPUT {
+        return taa_width::key_in(get);
+    }
+    if name == taa_width::SWITCH {
+        return None; // Its effect is in the value above.
     }
     get(name)
 }

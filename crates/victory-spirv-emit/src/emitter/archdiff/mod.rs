@@ -144,6 +144,7 @@ mod smem_bounds_census;
 mod view_accesses;
 mod tests_tile_groups;
 mod tests_material_masks;
+mod tests_code_patch;
 mod tests_lightatlas;
 #[cfg(test)]
 mod tests_mask_words;

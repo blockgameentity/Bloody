@@ -183,3 +183,96 @@ fn the_water_reject_rule_matches_its_program_in_the_archive() {
     }
     assert_eq!(seen, 1);
 }
+
+/// The programs of every record whose name holds `name`, with the container's hash.
+fn named(data: &[u8], name: &str) -> Vec<(String, NativeProgram)> {
+    let mut out = Vec::new();
+    for s in sources(data) {
+        let Source::Packed(r) = &s else { continue };
+        if !r.name.is_some_and(|n| n.contains(name)) {
+            continue;
+        }
+        let Some(bytes) = s.bytes() else { continue };
+        out.extend(programs_of(&bytes).into_iter().map(|p| (hash16(&bytes), p)));
+    }
+    out
+}
+
+/// Byte offsets of the words that differ between `a` and the start of `b`.
+fn differing(a: &[u8], b: &[u8]) -> Vec<usize> {
+    (0..a.len()).step_by(4).filter(|&at| a[at..at + 4] != b[at..at + 4]).collect()
+}
+
+/// `VICTORY_OUTPUT=3440x1440`: the TAA resolve alone, its four widths and nothing else, valid SPIR-V.
+#[test]
+fn the_taa_width_rule_matches_its_program_in_the_archive() {
+    use victory_shader::code_patch::{apply, taa_width};
+    let Ok(data) = std::fs::read(RPF) else { return };
+    let programs = named(&data, "CS_TAA2_Resolve");
+    let ours = |hash: &str| hash == "225f7456a170b50e";
+    let patched = |p: &NativeProgram| {
+        let mut code = p.code.clone();
+        apply(&mut code);
+        code
+    };
+    let mut seen = 0;
+    for (hash, p) in &programs {
+        let key = (p.code.len(), code_key(&p.code));
+        assert_eq!(taa_width::matches(&p.code), ours(hash), "{hash} {key:x?}");
+        unsafe { std::env::remove_var("VICTORY_OUTPUT") };
+        assert_eq!(patched(p), p.code, "{hash}: a plain run has the title's code");
+        unsafe { std::env::set_var("VICTORY_OUTPUT", "2560x1440") };
+        assert_eq!(patched(p), p.code, "{hash}: 16:9 has the title's code");
+        unsafe { std::env::set_var("VICTORY_OUTPUT", "3440x1440") };
+        let code = patched(p);
+        if !ours(hash) {
+            assert_eq!(code, p.code, "{hash}");
+            continue;
+        }
+        assert_eq!(code.len(), p.code.len());
+        // The literals differ in their upper half; the instruction words do not.
+        let sites: Vec<usize> = taa_width::SITES.iter().map(|s| s.0 + 4).collect();
+        assert_eq!(differing(&p.code, &code), sites);
+        // No other 2560.0 is left, and each has its 1440.0.
+        let count = |code: &[u8], w: f32| code.chunks_exact(4).filter(|c| **c == w.to_bits().to_le_bytes()).count();
+        assert_eq!([count(&code, 2560.0), count(&code, 3440.0), count(&code, 1440.0)], [0, 4, 4]);
+        for host in [32, 64] {
+            victory_shader::emit::with_host_max_wave(host, || translates(p, hash, host));
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 1);
+}
+
+/// `VICTORY_PYRAMID_4X3=1`: its two programs, only the named words, valid SPIR-V; off by default.
+#[test]
+fn the_pyramid_rule_matches_its_programs_in_the_archive() {
+    use victory_shader::code_patch::{apply, pyramid_4x3};
+    let Ok(data) = std::fs::read(RPF) else { return };
+    let mut seen = 0;
+    for (hash, p) in named(&data, "CS_InitDepthPyramid") {
+        let ours = ["3935a8f814c8dd55", "3a614259d280901e"].contains(&hash.as_str());
+        let key = (p.code.len(), code_key(&p.code));
+        let program = pyramid_4x3::program(&p.code);
+        assert_eq!(program.is_some(), ours, "{hash} {key:x?}");
+        unsafe { std::env::remove_var("VICTORY_PYRAMID_4X3") };
+        let mut code = p.code.clone();
+        apply(&mut code);
+        assert_eq!(code, p.code, "{hash}: off by default");
+        unsafe { std::env::set_var("VICTORY_PYRAMID_4X3", "1") };
+        apply(&mut code);
+        let Some(program) = program else {
+            assert_eq!(code, p.code, "{hash}");
+            continue;
+        };
+        assert!(code.len() > p.code.len());
+        let mut replaced: Vec<usize> = pyramid_4x3::replaced(program).collect();
+        replaced.sort_unstable();
+        assert_eq!(differing(&p.code, &code), replaced);
+        for host in [32, 64] {
+            victory_shader::emit::with_host_max_wave(host, || translates(&p, &hash, host));
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, 2);
+}

@@ -272,6 +272,11 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_CODE_PATCH",
     // `1`: water's temporal resolve takes no radiance of invalid rays (`code_patch/water_reject.rs`).
     "VICTORY_WATER_REJECT",
+    // An output of another aspect than 16:9 writes a width into the TAA resolve (`code_patch/taa_width.rs`; keyed by
+    // that width: a 16:9 run's key does not move). `VICTORY_TAA_WIDTH=0`: the title's.
+    "VICTORY_OUTPUT", "VICTORY_TAA_WIDTH",
+    // `1`: the 4x3 depth pyramid reads all 12 texels of a tile (`code_patch/pyramid_4x3.rs`).
+    "VICTORY_PYRAMID_4X3",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
     "VICTORY_RCP_ROUND",
     // `0`: v_mad_f32/madak/madmk/mad_legacy are fused (`Fma`), not product rounded then add (`emitter/mad_unfused.rs`).

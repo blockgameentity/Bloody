@@ -3246,7 +3246,10 @@ pub(crate) extern "win64" fn create_heap(
     };
     let memory = match Memory::new(info) {
         Ok(memory) => memory,
-        Err(hr) => return hr,
+        Err(hr) => {
+            victory_core::output::target_heap_missing(desc.size, 0);
+            return hr;
+        }
     };
     let heap = Box::new(Heap {
         object: Object::new(&HEAP_FUNCTIONS),

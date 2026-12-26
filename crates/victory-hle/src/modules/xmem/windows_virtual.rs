@@ -159,6 +159,7 @@ pub unsafe extern "win64" fn XMemVirtualAlloc(
                 "XMemVirtualAlloc refused"
             );
         }
+        victory_core::output::target_heap_missing(size as u64, 0);
         return at;
     }
     if kind & MEM_RESERVE_PLACEHOLDER != 0 && kind & MEM_REPLACE_PLACEHOLDER == 0 {

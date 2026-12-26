@@ -107,6 +107,8 @@ const RUNTIME_COUPLED: &[&str] = &[
     "VICTORY_VK_MEMORY_MODEL", "VICTORY_SAMPLED_ARRAYS",
     "VICTORY_DEVMEM_BITMAP", "VICTORY_SAMPLER_HEAP", "VICTORY_TEX_FEEDBACK", "VICTORY_LOOP_LIMIT_COUNT", "VICTORY_SLICE_STAMP",
     "VICTORY_FRAGMENT_*", "VICTORY_VERTEX_*",
+    // The title draws at that size; only the TAA resolve's module follows it.
+    "VICTORY_OUTPUT",
 ];
 
 fn coupled(name: &str) -> bool {

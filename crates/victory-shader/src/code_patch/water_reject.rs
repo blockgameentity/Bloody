@@ -16,7 +16,7 @@
 //! title's searches already skip a zero texel. The appended code writes s[32:39] and v28, which
 //! nothing after 0x121d8 reads before writing, and leaves SCC, VCC and EXEC alone.
 
-use super::{S_NOP, code_key, word_at};
+use super::{S_NOP, branch, code_key, word_at};
 
 /// The key: the code's length in bytes and its FNV-1a (64-bit), as stored.
 const LEN: usize = 78528;
@@ -56,12 +56,6 @@ pub fn enabled() -> bool {
 /// Whether `code` (as stored) is the program, by its length and its hash.
 pub fn matches(code: &[u8]) -> bool {
     code.len() == LEN && code_key(code) == FNV
-}
-
-/// `s_branch` at byte `at` to byte `to`.
-fn branch(at: usize, to: usize) -> Option<u32> {
-    let words = (i64::try_from(to).ok()? - i64::try_from(at).ok()? - 4) / 4;
-    Some(0xBF82_0000 | u32::from(i16::try_from(words).ok()? as u16))
 }
 
 /// The words that take the place of `load`, but for the branch back.

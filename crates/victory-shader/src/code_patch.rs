@@ -13,7 +13,8 @@
 //! `by_hash/code.rs`), entry by entry with its reason. `VICTORY_CODE_PATCH=0`
 //! decodes every program as stored, `=all` adds the opt-in rules (keyed in the
 //! shader caches). The water programs' rules are in `code_patch/water.rs`; `water_reject.rs`
-//! has a switch of its own (`VICTORY_WATER_REJECT=1`) and is not in the table.
+//! has a switch of its own (`VICTORY_WATER_REJECT=1`) and is not in the table; nor are
+//! `taa_width.rs` (`VICTORY_OUTPUT`) and `pyramid_4x3.rs` (`VICTORY_PYRAMID_4X3=1`).
 
 /// A stretch of one program's code replaced by other code.
 pub struct Code {
@@ -190,6 +191,8 @@ const DEFRAG_SCAN: &[u32] = include!("code_patch/defrag_scan.rs");
 const FOG_TILE_BOUNDS: &[u32] = include!("code_patch/fog_tile_bounds.rs");
 
 mod pops;
+pub mod pyramid_4x3;
+pub mod taa_width;
 mod water;
 pub mod water_reject;
 
@@ -217,6 +220,12 @@ fn word_at(code: &[u8], at: usize) -> Option<u32> {
     code.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().expect("4 bytes")))
 }
 
+/// `s_branch` at byte `at` to byte `to`.
+fn branch(at: usize, to: usize) -> Option<u32> {
+    let words = (i64::try_from(to).ok()? - i64::try_from(at).ok()? - 4) / 4;
+    Some(0xBF82_0000 | u32::from(i16::try_from(words).ok()? as u16))
+}
+
 /// The rules for `code` (as stored) whose replaced words are the title's own,
 /// on this host and with this switch.
 pub fn rules(code: &[u8]) -> impl Iterator<Item = &'static Code> + '_ {
@@ -232,7 +241,8 @@ pub fn rules(code: &[u8]) -> impl Iterator<Item = &'static Code> + '_ {
     })
 }
 
-/// `code` with what [`CODE`] replaces in it, and with [`water_reject`]'s appended code.
+/// `code` with what [`CODE`] replaces in it, or with the change of the one rule with a switch of
+/// its own that is for it ([`water_reject`], [`taa_width`], [`pyramid_4x3`]).
 pub fn apply(code: &mut Vec<u8>) {
     if !enabled() {
         return;
@@ -240,6 +250,18 @@ pub fn apply(code: &mut Vec<u8>) {
     if water_reject::enabled() && water_reject::matches(code) {
         water_reject::reroute(code, water_reject::SITES);
         return; // The program has no rule in the table.
+    }
+    if let Some(width) = taa_width::reference_width()
+        && taa_width::matches(code)
+    {
+        taa_width::set(code, width);
+        return;
+    }
+    if pyramid_4x3::enabled()
+        && let Some(program) = pyramid_4x3::program(code)
+    {
+        pyramid_4x3::read_all(code, program);
+        return;
     }
     let rules: Vec<&Code> = rules(code).collect();
     for rule in rules {

@@ -51,6 +51,7 @@ pub fn apply_ultrawide(base: usize, size: usize, series_x: bool) -> anyhow::Resu
     // SAFETY: the image stays mapped and nothing of it has run yet.
     let done = unsafe { apply(base, size, output) }
         .map_err(|why| anyhow::anyhow!("VICTORY_OUTPUT: {why}"))?;
+    victory_core::output::expect_target_heap(output.target_heap());
     println!(
         "ultrawide      output and scene {}x{} (native, temporal pass at 1:1), {} places of the title changed, \
          our code at {:#x}, render-target heap {} MiB",

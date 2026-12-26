@@ -123,6 +123,9 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_READFIRST_WIDE",
         "VICTORY_MASK_LANE_BITS",
         "VICTORY_SAMPLER_PICK_REUSE",
+        "VICTORY_OUTPUT",
+        "VICTORY_TAA_WIDTH",
+        "VICTORY_PYRAMID_4X3",
     ] {
         assert!(fast.contains(v) && emit.contains(v), "{v} must key both lists");
     }
@@ -146,6 +149,36 @@ fn the_mesh_probe_modes_key_both_lists() {
         })
         .collect();
     assert_eq!((emit.len(), fast.len()), (modes.len(), modes.len()));
+}
+
+/// `VICTORY_OUTPUT` is in a key only as the width it puts into the TAA resolve: a run without it, at 16:9 or
+/// with `VICTORY_TAA_WIDTH=0` has the plain key.
+#[test]
+fn the_output_size_keys_only_a_run_it_changes() {
+    let emit = |p: &[(&str, &str)]| crate::emitter::key_of(&env(p), None);
+    let fast = |p: &[(&str, &str)]| {
+        let v = env(p);
+        crate::fast_cache::probe_suffix(|k| v.get(k).cloned())
+    };
+    let same: [&[(&str, &str)]; 6] = [
+        &[("VICTORY_OUTPUT", "off")],
+        &[("VICTORY_OUTPUT", "2560x1440")],
+        &[("VICTORY_OUTPUT", "3840x2160")],
+        &[("VICTORY_OUTPUT", "junk")],
+        &[("VICTORY_TAA_WIDTH", "0")],
+        &[("VICTORY_OUTPUT", "3440x1440"), ("VICTORY_TAA_WIDTH", "0")],
+    ];
+    for p in same {
+        assert_eq!(emit(p), emit(&[]), "{p:?}");
+        assert_eq!(fast(p), fast(&[]), "{p:?}");
+    }
+    let wide = [("VICTORY_OUTPUT", "3440x1440")];
+    assert_ne!(emit(&wide), emit(&[]));
+    assert_ne!(fast(&wide), fast(&[]));
+    assert_ne!(emit(&wide), emit(&[("VICTORY_OUTPUT", "2560x1080")]));
+    assert_ne!(fast(&wide), fast(&[("VICTORY_OUTPUT", "2560x1080")]));
+    // The same aspect puts in the same width.
+    assert_eq!(fast(&[("VICTORY_OUTPUT", "1720x720")]), fast(&wide));
 }
 
 #[test]

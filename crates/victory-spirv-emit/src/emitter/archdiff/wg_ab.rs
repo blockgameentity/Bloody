@@ -266,6 +266,12 @@ fn mix(mut x: u64) -> u64 {
     x ^ x >> 33
 }
 
+/// The texel [`AbHooks`] answers an image instruction `op` at the coordinate `words`.
+pub(super) fn texel_value(seed: u64, op: u32, channel: u32, words: impl Iterator<Item = u64>) -> f32 {
+    let h = words.fold(mix(seed ^ u64::from(op) << 3 ^ u64::from(channel)), |h, w| mix(h ^ w));
+    (h % 1000) as f32 / 1000.0
+}
+
 impl Hooks for AbHooks {
     fn storage(&mut self, set: u32, binding: u32) -> Option<Vec<u64>> {
         self.inner.storage(set, binding)
@@ -296,9 +302,7 @@ impl Hooks for AbHooks {
             Some(size) if k < 2 => (f64::from(f32::from_bits(*w)) * f64::from(size)).floor().rem_euclid(f64::from(size)) as u64,
             _ => u64::from(*w),
         };
-        let words = coord.iter().enumerate().map(texel_of);
-        let h = words.fold(mix(self.seed ^ u64::from(op) << 3 ^ u64::from(channel)), |h, w| mix(h ^ w));
-        Some((h % 1000) as f32 / 1000.0)
+        Some(texel_value(self.seed, op, channel, coord.iter().enumerate().map(texel_of)))
     }
     fn image_query(&mut self, op: u32) -> Option<[u32; 3]> {
         let size = super::knobs::nearest_image()?;
