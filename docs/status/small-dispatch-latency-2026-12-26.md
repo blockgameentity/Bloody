@@ -72,7 +72,7 @@ Read from the code: is anything written after the copy and before the GPU reads 
 | submission cut at a value wait (default on) | the last segment copied and patched slices that earlier segments may be reading | each segment copies its own lists' slices |
 | list executed again | overwrote the copy the first execution may read | root words go back to the title's tables, the copy is left alone |
 | stamp renewed between the copy and `vkQueueSubmit` | lost | copied again after the last renewal (`resettled`) |
-| table or constants a GPU command may write | copied if in the heap | in place (`gpu_writes.rs`: one bit a page, never cleared) |
+| table or constants a GPU command may write | copied if in the heap | in place (`gpu_writes/uses.rs`, next section) |
 | texture still being made (`tex_lazy`) | the copy kept the stand-in | in place (`owed`) |
 | fill count forgotten since the publish | copied at the old length | in place (`grown`) |
 | counter-shadow repair of `stamp_trace` | off with any mirror | off only with `=1` |
@@ -88,3 +88,34 @@ Both arms keep the marks, the empty walk over the slices and `stamp_defer` off: 
 A high `gpu_written` with few `tables` = the GPU writes into the heap's pages and the switch does little.
 
 The same cut submissions make `stamp_trace::before_submit` look at all slices with the last segment only, in the default mode too: not changed.
+
+## w353: nothing was copied, and why (read from its log and a frame's jobs; the fix is CPU-proved only)
+
+`gpu_written` 20.4M, `tables` 0. One mark did it: `start=0xf5200000 len=182452224`. The title keeps an unordered view over its whole 174 MiB pool, in
+which root tables, constants and indirect arguments lie side by side, and the map marked every page of a view *when it was stamped*, for good.
+
+In a dumped frame (w301) ten programs that name that slot as unordered are recorded:
+
+| programs | what the code does through the view (all ten checked in the archive) |
+|---|---|
+| `CS_{Prop,Tree,Slod,Grass,Simple}_BatchCull`, `CS_Prop_BatchNoCull` (root 0 slot 185, 34 dispatches a frame) | atomics and stores of one dword, at offsets read from memory |
+| `CS_ResolveToGBufferTiled_{2,3,6,7}` (slot 34) | nothing |
+
+Now a view counts when a program that names its slot as unordered is recorded with it, as what its code does there (`Never`, `Dwords`, `Any`:
+`dispatch_hint/deep/stores.rs`); the write goes with the list to its submission and ends when that has completed. For a table it also ends when the title
+filled the table in a later frame than the writer's submission. Copies and query results count as exact byte ranges. A range that lives in a
+VRAM shadow or tile stays in place (`elsewhere`): the title's memory may not have the GPU's bytes.
+
+**That alone is not enough:** with ~9 submissions in flight a BatchCull nearly always runs. Simulated on that frame, 14-32 % of the tables that have a count are free.
+BatchCull's offsets come from memory, so no smaller range is known. Hence `VICTORY_TABLE_MIRROR_DWORDS=1` (off, runtime, no warm): tables (never constants) are
+copied under a writer of single dwords too. A table slot is a 32-byte record with our stamp; such a store can break one but not make one, so a title that did
+this would draw garbage without the copy as well. **That is an argument, not a proof** (a loop of single stores could move a whole record), so up to 64
+of these copies at a time are looked at again while their submission runs. Expected: nearly every table that has a count and fits.
+
+`no_count` 12.3M (37 %): root 0 of draws and of some dispatches, tables of a whole pass (66 a frame, each used ~57 times) that the fill hook does not see. They need 164
+slots in the median and 94 % need more than the 32 that fit, and their lines are cached after the first use, so there is nothing to gain. The
+program's resource list gives only the highest slot it names, no bound for an indexed one: not a safe count. `no_count_{draw_root0,draw,dispatch}` split it.
+
+Load: `scripts/load w360-mirror VICTORY_TABLE_MIRROR=issue-all VICTORY_TABLE_MIRROR_DWORDS=1 -- --ab-switches VICTORY_TABLE_MIRROR=0 --ab-switch-block 20 --for 240`.
+`table_mirror.issue.tables` must be in the millions, `audit.late_write` 0 with `audit.looked` > 0. `heap write: a program is recorded` lines name every program that
+keeps tables in place; `how=Any` over a large range, or `writes.{open,unbound}` > 0, is the next thing to look at. `writes.*` count the uses by kind.

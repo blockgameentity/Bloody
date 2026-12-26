@@ -1161,7 +1161,9 @@ must feature-detect and keep a working fallback for older GPUs (no ReBAR, no des
 - **G34, first read of a new root table and constants (2026-12-26, not run yet):** system against video memory, every dispatch reading lines
   none read before. G21 and G29 repeated one table, so they timed cached lines. It decides `VICTORY_TABLE_MIRROR=issue` (off, runtime, no warm,
   CPU-proved only): compute tables and constants up to 512 B copied into video memory at the submission; read `table_mirror.issue.*`. `=issue-all` (off, CPU-proved only)
-  does draws too, in the same 64 MiB; `table_mirror.issue.audit.late_write` must be 0. Do not use
+  does draws too, in the same 64 MiB; `table_mirror.issue.audit.late_write` must be 0. w353 copied nothing
+  (one view over the title's whole pool); tables are now held back only by programs that write there, and with `VICTORY_TABLE_MIRROR_DWORDS=1` (off, not run yet) not by those that store single dwords
+  (`CS_*_BatchCull`): without it expect 14-32 % of the tables. Read `table_mirror.issue.{tables,gpu_written,under_dwords,writes.*}` and the `heap write:` log lines. Do not use
   `=1` (long tables are cut). `docs/status/small-dispatch-latency-2026-12-26.md`.
 - **P4B image blocks on the RTX 4090: PASS** (2026-12-04). BAR1 is charged
   per memory object (256 MiB block), not per image: 256 x 4 MiB images in
