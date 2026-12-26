@@ -13,6 +13,7 @@ pub(crate) fn compute_pipeline(bytes: &[u8]) -> Box<Pipeline> {
         writes: [0xf; 8].into(),
         depth: None,
         raster: None,
+        depth_bias: None,
         facts: OnceLock::new(),
     })
 }
@@ -102,6 +103,7 @@ fn graphics_facts_match_uncached_pipeline_accessors() {
     p.writes = [0x3, 0xf, 0x7, 0xf, 0x1, 0xf, 0xf, 0x0].into();
     p.depth = Some([1, 2, 3]);
     p.raster = Some(0x20_1a42);
+    p.depth_bias = Some([1, 2, 3]);
     let this = (&*p as *const Pipeline).cast();
 
     let Some(Facts::Graphics(g)) = build(&p) else {
@@ -116,6 +118,8 @@ fn graphics_facts_match_uncached_pipeline_accessors() {
     assert!(Arc::ptr_eq(&g.blend_rest, &super::super::blend_rest_of(this)));
     assert_eq!(g.depth_stencil, super::super::depth_of(this));
     assert_eq!(g.raster, super::super::raster_of(this));
+    assert_eq!(g.depth_bias, Some([1, 2, 3]));
+    assert_eq!(g.depth_bias, super::super::depth_bias_of(this));
     assert_eq!(g.int_inputs, super::super::vertex_layout::integer_inputs(&super::super::input_elements_of(this)));
     assert_ne!(g.int_inputs, 0, "integer element bit must be set");
     let w1 = g.writes(this);

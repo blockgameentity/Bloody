@@ -231,6 +231,8 @@ struct Pipeline {
     depth: Option<[u32; 3]>,
     /// `PA_SU_SC_MODE_CNTL` (`raster_mode`): culled faces and front winding.
     raster: Option<u32>,
+    /// A stream's depth bias, in this host's numbers (`depth_bias`).
+    depth_bias: Option<[u32; 3]>,
     /// What a compute or graphics bind reads once (`bind_facts`).
     facts: std::sync::OnceLock<Option<bind_facts::Facts>>,
 }
@@ -271,6 +273,9 @@ pub(crate) fn bound(this: This) {
     }
     key16.copy_from_slice(&hasher.digest128().to_le_bytes());
     warm_book::note_first_bind(key16, &p.shaders);
+    if let Some(bias) = p.depth_bias {
+        depth_bias::note_first_bind(&p.shaders, bias);
+    }
 }
 
     /// The containers a pipeline was made from: what its first bind
@@ -330,6 +335,14 @@ pub(crate) fn bound(this: This) {
             return None;
         }
         pipeline(this).raster
+    }
+
+    /// The depth bias this pipeline was described with, if any.
+    pub(crate) fn depth_bias_of(this: This) -> Option<[u32; 3]> {
+        if this.is_null() {
+            return None;
+        }
+        pipeline(this).depth_bias
     }
 
     /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -517,6 +530,7 @@ fn hand_out(
         None,
         None,
         None,
+        None,
         Arc::default(),
         [0xf; 8],
         iid,
@@ -562,6 +576,7 @@ fn hand_out_with_elements(
     blend: Option<u32>,
     depth: Option<[u32; 3]>,
     raster: Option<u32>,
+    depth_bias: Option<[u32; 3]>,
     blend_rest: Arc<[u32]>,
     writes: impl Into<description::masks::Writes>,
     iid: *const Iid,
@@ -581,6 +596,7 @@ fn hand_out_with_elements(
         writes: writes.into(),
         depth,
         raster,
+        depth_bias,
         facts: std::sync::OnceLock::new(),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -710,6 +726,8 @@ pub(crate) extern "win64" fn create_described(
                         blend,
                         depth,
                         raster_mode::described(&blocks, read),
+                        // Where a native description holds its offset is not known (`depth_census`).
+                        None,
                         description::blend_rest(&blocks, read),
                         writes,
                         iid,
@@ -799,6 +817,8 @@ pub(crate) extern "win64" fn create_stream(
     let mut input_elements: Vec<(u32, u32, u32)> = Vec::new();
     let (mut stream_blend, mut stream_depth, mut stream_raster) = (None, None, None);
     let mut stream_writes = [0xf; 8];
+    // The bias's unit is the depth format's, which may be stated after it.
+    let (mut stream_bias, mut depth_format) = (None, 0);
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -901,7 +921,9 @@ pub(crate) extern "win64" fn create_stream(
                 10 => {
                     unsafe { ignored_census::raster(data) };
                     stream_raster = Some(unsafe { raster_mode::stream(data) });
+                    stream_bias = Some(unsafe { depth_bias::stream(data) });
                 }
+                16 => depth_format = unsafe { data.cast::<u32>().read_unaligned() },
                 11 | 21 => {
                     stream_depth = Some(unsafe { stream_state::depth_stencil(data) });
                     if kind == 21 {
@@ -919,6 +941,7 @@ pub(crate) extern "win64" fn create_stream(
         stream_blend,
         stream_depth,
         stream_raster,
+        stream_bias.and_then(|bias| depth_bias::described(bias, depth_format)),
         Arc::default(),
         stream_writes,
         iid,
@@ -977,6 +1000,7 @@ pub(crate) fn tests_graphics_pipeline(stages: &[&'static str], seed: u8) -> This
 }
 pub(crate) mod dynamic;
 pub(crate) mod raster_mode;
+pub(crate) mod depth_bias;
 pub(crate) mod depth_census;
 pub(crate) mod ignored_census;
 pub(crate) mod dual_source;

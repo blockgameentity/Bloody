@@ -174,7 +174,7 @@ pub(super) fn stream_raster(bias: u32, clamp: u32, slope: u32) {
             bias = bias as i32,
             clamp = f32::from_bits(clamp),
             slope = f32::from_bits(slope),
-            "depth census: a stream pipeline has a depth bias (not applied)"
+            "depth census: a stream pipeline has a depth bias (applied: `depth_bias`)"
         );
     }
 }

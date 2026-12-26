@@ -62,8 +62,8 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
     let graphics_point = victory_vulkan::stream::handles::graphics();
     let widened_indirect = stream.take_widened_indirect_ordinals();
     let commands = stream.into_commands();
-    // Up to sixteen commands follow each opening: bind, sets, the dynamic block, vertex, index.
-    let mut with = Vec::with_capacity(commands.len() + openings * 16);
+    // These follow each opening: bind, sets, the dynamic block, vertex, index.
+    let mut with = Vec::with_capacity(commands.len() + openings * (super::dynamic::BLOCK + 5));
     for command in commands {
         let is_gfx_sets = match &command {
             Command::PushDescriptorBuffer { point, .. }

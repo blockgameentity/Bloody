@@ -381,6 +381,7 @@ pub fn fields() -> Vec<(String, u64)> {
     out.extend(crate::pipeline::superseded_counts());
     out.extend(crate::pipeline::raster_mode::counts());
     out.extend(crate::pipeline::depth_census::counts());
+    out.extend(crate::pipeline::depth_bias::counts());
     out.extend(crate::pipeline::ignored_census::counts());
     out.extend(crate::pipeline::part_evict_counts());
     for (name, n) in victory_vulkan::sparse_window::counts() {

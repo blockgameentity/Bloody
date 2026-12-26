@@ -990,6 +990,7 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
             d.writes = writes;
             d.depth_stencil = crate::pipeline::depth_of(pipeline);
             d.raster = crate::pipeline::raster_of(pipeline);
+            d.depth_bias = crate::pipeline::depth_bias_of(pipeline);
             // The console resets the quad sample mask at every SetPipelineState.
             d.quad_bits = None;
             d.int_inputs = crate::pipeline::vertex_layout::integer_inputs(&d.elements);
@@ -1027,6 +1028,7 @@ fn graphics_bind(this: This, pipeline: This, gfx: &crate::pipeline::bind_facts::
         d.writes = writes;
         d.depth_stencil = gfx.depth_stencil;
         d.raster = gfx.raster;
+        d.depth_bias = gfx.depth_bias;
         // The console resets the quad sample mask at every SetPipelineState.
         d.quad_bits = None;
         d.int_inputs = gfx.int_inputs;
@@ -1042,6 +1044,9 @@ fn finish_graphics_bind(
     keys: Option<&crate::pipeline::vulkan::kept::Keys>,
 ) {
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_STATE);
+    if draw.depth_bias.is_some() && !skipped {
+        crate::pipeline::depth_bias::note_bind(&draw);
+    }
     let command = crate::pipeline::vulkan::kept::bind(&draw, shaders, keys).filter(|_| !skipped);
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
     if let Some(command) = command {
@@ -1103,6 +1108,7 @@ fn finish_graphics_bind(
         crate::pipeline::vulkan::remember_bind(this, shaders, none.clone());
         if !waiting && let Some(mut list) = vulkan(this) {
             list.stream_mut().push(none);
+            crate::pipeline::dynamic::bias_into(this, list.stream_mut());
             crate::pipeline::draw_state::note_null_bind(this);
         }
     }

@@ -87,6 +87,7 @@ fn record_noting(seed: u64, steps: usize, pipelines: &[usize], every: usize, ref
                     d.writes = writes[rng.next(3) as usize].clone();
                     d.depth_stencil = [None, Some([0x2f1, 0, 0x01ffff00]), Some([0, 0, 0])][rng.next(3) as usize];
                     d.raster = [None, Some(0x20_1a40), Some(0x20_1a42)][rng.next(3) as usize];
+                    d.depth_bias = [None, Some([1.0f32, 0.0, 1.0].map(f32::to_bits))][rng.next(2) as usize];
                 });
                 let sent = crate::pipeline::dynamic::delta(this);
                 if let Some(mut l) = crate::list::vulkan(this) {

@@ -227,7 +227,7 @@ fn a_pass_writes_each_target_with_its_own_mask() {
             vk::ColorComponentFlags::RGBA,
         ]
     );
-    assert_eq!(block.len(), 16, "the mask call is one, before depth and stencil");
+    assert_eq!(block.len(), crate::pipeline::dynamic::BLOCK, "the mask call is one, before depth and stencil");
     // Two lists' states do not share the masks.
     let plain = block_in(&bound(), 3, false).unwrap();
     let plain = plain.iter().find_map(|call| match call {

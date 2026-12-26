@@ -18,12 +18,17 @@ use crate::object::This;
 
 /// The calls one state means, always in this order: topology, vertex input,
 /// blend enable, blend equation, the per-target write masks, the eight of depth
-/// and stencil, blend constants, the culled faces and the front winding.
+/// and stencil, blend constants, the culled faces, the front winding and the depth bias.
 pub(crate) type Block = Arc<[DynamicState]>;
 
-/// Fixed-length 16-slot block kept as `draw_state::Draw::sent` so `dynamic::delta`
+/// Calls in a block.
+pub(crate) const BLOCK: usize = 17;
+/// The depth bias's slot (`super::depth_bias`): on with its numbers, or off.
+const BIAS: usize = 16;
+
+/// Fixed-length block kept as `draw_state::Draw::sent` so `dynamic::delta`
 /// can mutate changed slots in place via `Arc::make_mut` without reallocating.
-pub(crate) type Sent = Arc<[DynamicState; 16]>;
+pub(crate) type Sent = Arc<[DynamicState; BLOCK]>;
 
 /// `VICTORY_DEPTH_TEST=off`: no depth test or write anywhere.
 #[inline]
@@ -233,7 +238,7 @@ fn compute_blend_parts(
     (enable, equations, masks)
 }
 
-fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[DynamicState; 16]> {
+fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[DynamicState; BLOCK]> {
     // A bind that waited for its first pass is remembered as an unbind and made
     // for real when the pass opens (`inject`): the block is the list's either way.
     let (_, shaders) = state.bind.as_ref()?;
@@ -257,6 +262,7 @@ fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[Dyna
         blend_constants_state(state),
         cull,
         front,
+        super::depth_bias::state(state, has_depth),
     ])
 }
 
@@ -288,10 +294,11 @@ fn emit_block_in(
     for r in super::raster_mode::states(state) {
         emit(Command::Dynamic(r));
     }
+    emit(Command::Dynamic(super::depth_bias::state(state, has_depth)));
     true
 }
 
-/// Appends the 16 dynamic-state commands for `state` in a pass of `colors`
+/// Appends the dynamic-state commands for `state` in a pass of `colors`
 /// colour targets (with or without depth) directly into `out`, avoiding the
 /// intermediate `Arc<[DynamicState]>` allocation and cloning.
 pub(crate) fn push_block_in(
@@ -327,10 +334,10 @@ pub(crate) fn block(state: &State) -> Option<Block> {
 }
 
 enum SentSink<'a> {
-    InPlace(&'a mut [DynamicState; 16]),
+    InPlace(&'a mut [DynamicState; BLOCK]),
     Deferred {
-        prev: &'a [DynamicState; 16],
-        updates: SmallVec<[(usize, DynamicState); 16]>,
+        prev: &'a [DynamicState; BLOCK],
+        updates: SmallVec<[(usize, DynamicState); BLOCK]>,
     },
 }
 
@@ -408,6 +415,11 @@ fn apply_partial(
                 sink.set(14 + i, s);
             }
         }
+        let bias = super::depth_bias::state(d, has_depth);
+        if *sink.slot(BIAS) != bias {
+            emit(Command::Dynamic(bias.clone()));
+            sink.set(BIAS, bias);
+        }
     }
     if mask & draw_state::DIRTY_BLEND_FACTOR != 0 {
         let bf = blend_constants_state(d);
@@ -420,7 +432,7 @@ fn apply_partial(
 
 /// Calls `emit` for each dynamic-state command list `this`'s stream still needs
 /// after a change of state, updating the remembered `sent` block in place.
-/// Avoids constructing or returning an intermediate `SmallVec<[Command; 16]>`.
+/// Avoids constructing or returning an intermediate `SmallVec<[Command; BLOCK]>`.
 pub(crate) fn delta_with(this: This, emit: impl FnMut(Command)) {
     draw_state::with_existing(this, |d| delta_on(d, emit));
 }
@@ -452,7 +464,7 @@ pub(super) fn delta_on(d: &mut draw_state::Draw, mut emit: impl FnMut(Command)) 
         };
         if let Some(prev) = d.sent.as_ref() {
             let mut any = false;
-            for at in 0..16 {
+            for at in 0..BLOCK {
                 if prev[at] != now[at] {
                     emit(Command::Dynamic(now[at].clone()));
                     any = true;
@@ -498,15 +510,34 @@ pub(super) fn delta_on(d: &mut draw_state::Draw, mut emit: impl FnMut(Command)) 
 }
 
 /// Appends the dynamic-state commands list `this`'s stream still needs directly
-/// into `stream`, avoiding intermediate `SmallVec<[Command; 16]>` spills and `extend`.
+/// into `stream`, avoiding intermediate `SmallVec<[Command; BLOCK]>` spills and `extend`.
 pub(crate) fn delta_into(this: This, stream: &mut victory_vulkan::stream::Stream) {
     delta_with(this, |cmd| stream.push(cmd));
+}
+
+/// The depth bias of list `this`'s state, for a null bind. The submission may put the pipeline in there
+/// (`inject::passes`), and its draws then run under what the stream was last told: a caster's bias must not reach
+/// them, nor theirs go missing.
+pub(crate) fn bias_into(this: This, stream: &mut victory_vulkan::stream::Stream) {
+    draw_state::with_existing(this, |d| {
+        let Some(formats) = d.formats.as_ref() else {
+            return;
+        };
+        let bias = super::depth_bias::state(d, formats.1.is_some());
+        if let Some(sent) = d.sent.as_mut() {
+            if sent[BIAS] == bias {
+                return;
+            }
+            Arc::make_mut(sent)[BIAS] = bias.clone();
+        }
+        stream.push(Command::Dynamic(bias));
+    });
 }
 
 /// What list `this`'s stream still needs after a change of state: the calls of
 /// its block that differ from what it was last sent, and the block is then
 /// what it was sent.
-pub(crate) fn delta(this: This) -> SmallVec<[Command; 16]> {
+pub(crate) fn delta(this: This) -> SmallVec<[Command; BLOCK]> {
     let mut changed = SmallVec::new();
     delta_with(this, |cmd| changed.push(cmd));
     changed
@@ -528,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn a_block_is_sixteen_calls_in_a_fixed_order() {
+    fn a_block_is_seventeen_calls_in_a_fixed_order() {
         let _serial = crate::test_serial::lock();
         let block = block_in(&with_bind(), 2, true).expect("a bound list");
         let names: Vec<_> = block.iter().map(DynamicState::name).collect();
@@ -542,8 +573,9 @@ mod tests {
                 "set_color_write_mask"
             ]
         );
-        assert_eq!(block.len(), 16);
+        assert_eq!(block.len(), BLOCK);
         assert_eq!([block[14].name(), block[15].name()], ["set_cull_mode", "set_front_face"]);
+        assert_eq!(block[BIAS], DynamicState::DepthBiasEnable(false));
         match &block[2] {
             DynamicState::ColorBlendEnable { enable, .. } => assert_eq!(enable, &[false, false]),
             other => panic!("{other:?}"),
@@ -632,7 +664,7 @@ mod tests {
             .collect()
     }
 
-    fn unwrap_dynamic(cmds: SmallVec<[Command; 16]>) -> Vec<DynamicState> {
+    fn unwrap_dynamic(cmds: SmallVec<[Command; BLOCK]>) -> Vec<DynamicState> {
         cmds.into_iter()
             .map(|c| match c {
                 Command::Dynamic(d) => d,
@@ -659,12 +691,12 @@ mod tests {
         });
         draw_state::set_bind(list, Command::Barrier(Vec::new()), &shaders1);
 
-        // Initial delta sends full 16-slot block.
+        // Initial delta sends the full block.
         let before = draw_state::snapshot(list);
         let expected = full_diff(before.sent.as_ref(), &before);
         let actual = unwrap_dynamic(delta(list));
         assert_eq!(actual, expected);
-        assert_eq!(actual.len(), 16);
+        assert_eq!(actual.len(), BLOCK);
         assert_eq!(draw_state::snapshot(list).dirty_mask, 0);
 
         // Step helper: mutate, assert delta matches fresh full block diff and clears dirty_mask.
@@ -738,6 +770,14 @@ mod tests {
         });
         check("set_raster", &|| {
             draw_state::edit(list, |d| d.raster = Some(0x20_1a42));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_DEPTH);
+        });
+        check("set_depth_bias", &|| {
+            draw_state::edit(list, |d| d.depth_bias = Some([1.0f32, 0.0, 1.0].map(f32::to_bits)));
+            assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_DEPTH);
+        });
+        check("clear_depth_bias", &|| {
+            draw_state::edit(list, |d| d.depth_bias = None);
             assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_DEPTH);
         });
         check("set_rectangle_list", &|| {
