@@ -62,8 +62,8 @@ a renewed stamp nor a raw CPU write. Do not use `=1`.
 
 Off by default, runtime, no warm. Every slice already owned 1 KiB of video memory, so draws add none: 64 MiB in all. At most
 `VICTORY_TABLE_MIRROR_DRAWS` (10,000) draw slices a frame. Slices of one submission that name the same table share its copy.
-CPU cost a slice: `table_mirror_issue_bench.rs`; a first run (wall time at nice 19, load ~70, audit cost inflated) gave 0.9-2.4 us with an own table and
-0.1-0.4 us when eight slices share one: an upper bound, 9-24 ms for 10,000 own tables. Not measured cleanly yet.
+CPU time a slice (`table_mirror_issue_bench.rs`, 8 records and 256 bytes of constants, plain memory in place of the write-combined copy): 197 ns with cold
+caches, 114 ns warm, 59 ns when eight slices share a table; 15 ns at the publish. 10,000 draws: 2.0 ms cold, 0.6 ms shared.
 
 Read from the code: is anything written after the copy and before the GPU reads it? Part 1 (`=issue`) had real holes. Both modes now:
 
