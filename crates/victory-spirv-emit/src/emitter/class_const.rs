@@ -97,10 +97,19 @@ impl<'a> Emitter<'a> {
     ) -> Result<Id, Error> {
         let u32_ = self.types.u32_;
         let bool_ = self.types.bool_;
-        let bits = self.bits_of(b, inst, v.src[0]);
-        let mask = self.bits_of(b, inst, v.src[1]);
-        let bits = b.bitcast(u32_, bits);
-        let mask = b.bitcast(u32_, mask);
+        let mut bits = self.selected_bits(b, inst, v, 0);
+        let mask = self.selected_bits(b, inst, v, 1);
+        if !super::bitops::whole_sources() {
+            // The class is that of `-x`, `|x|` or `-|x|` where the instruction says so.
+            if v.abs & 1 != 0 {
+                let rest = b.constant_u32(0x7fff_ffff);
+                bits = b.bitwise_and(u32_, bits, rest);
+            }
+            if v.neg & 1 != 0 {
+                let sign = b.constant_u32(1 << 31);
+                bits = b.bitwise_xor(u32_, bits, sign);
+            }
+        }
         if enabled() && let Some(known) = b.int32_value(mask) {
             return Ok(self.class_constant(b, bits, known));
         }

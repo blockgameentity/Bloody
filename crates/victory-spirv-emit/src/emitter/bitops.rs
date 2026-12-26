@@ -326,8 +326,7 @@ impl<'a> Emitter<'a> {
     pub(crate) fn mul_u24(&mut self, b: &mut Builder, inst: &Inst, v: &Valu) -> Result<Id, Error> {
         let u32_ = self.types.u32_;
         let reach = b.constant_u32(0x00ff_ffff);
-        let a = self.unsigned_bits(b, inst, v.src[0]);
-        let c = self.unsigned_bits(b, inst, v.src[1]);
+        let [a, c] = [0, 1].map(|at| self.selected_bits(b, inst, v, at));
         let a = b.bitwise_and(u32_, a, reach);
         let c = b.bitwise_and(u32_, c, reach);
         Ok(b.imul(u32_, a, c))
@@ -500,10 +499,24 @@ impl<'a> Emitter<'a> {
     }
 
     /// An operand's `u32` bits, for the arms that read the dword unsigned.
+    /// Source `at` as the hardware's operand stage hands it to a VOP1/VOP2/VOPC operation: SDWA byte or word and DPP lane
+    /// picked first (RDNA2 ISA, SDWA: "`SRC0_SEL`, `SRC1_SEL`: selects the data"). `VICTORY_SDWA_SOURCES=0` (keyed; on by
+    /// default): the whole register, as `v_mul_u32_u24` and `v_cmp_class_f32` read it before.
+    /// `smh_gen:CS_InterpolateStrands` (hair) multiplies `v2.word0` by 6: the high half came with it.
+    pub(super) fn selected_bits(&mut self, b: &mut Builder, inst: &Inst, v: &Valu, at: usize) -> Id {
+        let bits = if whole_sources() { self.bits_of(b, inst, v.src[at]) } else { self.src_bits(b, inst, v, at) };
+        b.bitcast(self.types.u32_, bits)
+    }
+
     fn unsigned_bits(&mut self, b: &mut Builder, inst: &Inst, operand: Operand) -> Id {
         let bits = self.bits_of(b, inst, operand);
         b.bitcast(self.types.u32_, bits)
     }
+}
+
+/// `VICTORY_SDWA_SOURCES=0`.
+pub(super) fn whole_sources() -> bool {
+    std::env::var_os("VICTORY_SDWA_SOURCES").is_some_and(|v| v == "0")
 }
 
 /// Compile-time `u32` constant value of an inline-constant or literal operand.

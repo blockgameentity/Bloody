@@ -108,3 +108,35 @@ fn a_wave32_select_of_exec_is_a_mask() {
     let v = wg::compare(&body(0x850F_857E), 7, 32, None);
     assert!(matches!(&v, WgVerdict::Mismatch(c) if c[0].0.starts_with("reg:s_cselect_b32")), "{v:?}");
 }
+
+/// `v_mul_u32_u24` of a word (SDWA) and `v_cmp_class_f32` of `-x`: with the whole register both store something else
+/// than the console (`VICTORY_SDWA_SOURCES`).
+#[test]
+fn sources_are_selected_before_the_operation() {
+    let mul = [
+        0xBE8C_0386, // s_mov_b32 s12, 6
+        0x4A04_00FF, // v_add_nc_u32 v2, 0x2a0000, v0
+        0x002A_0000,
+        0x1602_04F9, // v_mul_u32_u24 v1, s12, v2 src1_sel:WORD_0
+        0x0486_060C,
+    ];
+    let class = [
+        0x7E04_02F2, // v_mov_b32 v2, 1.0
+        0xD488_006A, // v_cmp_class_f32 vcc, -v2, 8 (a negative normal)
+        0x2001_1102,
+        0x7E06_0281, // v_mov_b32 v3, 1
+        0x0202_0680, // v_cndmask_b32 v1, 0, v3, vcc
+    ];
+    for body in [mul, class] {
+        let mut words = body.to_vec();
+        words.extend([0x3406_0082, 0xE070_1000, 0x8002_0103]); // v_lshlrev_b32 v3, 2, v0; buffer_store_dword v1, v3, s[8:11] offen
+        let p = program(&words);
+        for on in [false, true] {
+            // SAFETY: nextest runs each test in its own process.
+            unsafe { std::env::set_var("VICTORY_SDWA_SOURCES", if on { "1" } else { "0" }) };
+            let v = wg::compare(&p, 7, 32, None);
+            println!("switch {on}: {v:?}"); // `compare` silences panic messages
+            assert_eq!(matches!(v, WgVerdict::Match { stores: 64, .. }), on);
+        }
+    }
+}

@@ -130,6 +130,7 @@ const KEYED: &[&str] = &[
     "VICTORY_BARRIER_NO_SKIP",
     "VICTORY_LDS_NO_SKIP",
     "VICTORY_LDS_READ_FIRST",
+    "VICTORY_SDWA_SOURCES",
     // `1`: an `s_barrier` behind a uniform branch inside a divergent arm goes to the state machine (`emitter/barrier_flow.rs`).
     "VICTORY_BARRIER_CLOSED",
     "VICTORY_GVN_LATE",
