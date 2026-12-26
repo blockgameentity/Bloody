@@ -118,6 +118,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_CMP_MASK_ZERO", "VICTORY_CARRY_MASK_ZERO",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
+    // `0`: the 64-bit `image_atomic_umax` of pixel programs (glass prepass) is skipped, not run under the interlock (`image_atomic64`).
+    "VICTORY_IMAGE_ATOMIC64",
     "VICTORY_IMAGE_LOD",
     // `1`: byte offsets keep the 64 MiB fence under the pointer guard (`offsets_unclamped`).
     "VICTORY_OFFSET_CLAMP",

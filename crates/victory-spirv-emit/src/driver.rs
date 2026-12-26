@@ -400,7 +400,7 @@ fn assemble<'a>(
     };
     let mut module = Module::new(stage);
     // A primitive-ordered pixel program runs its UAV section in primitive order (`emitter::interlock`).
-    let interlock = crate::emitter::interlock::wanted(program);
+    let interlock = crate::emitter::interlock::wanted(program, p);
     if interlock {
         module.set_interlock();
     }

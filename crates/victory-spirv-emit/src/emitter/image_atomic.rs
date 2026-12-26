@@ -15,7 +15,8 @@
 //! through the slot stamped in `s[rsrc + 6]`, only when the slot is bound, of
 //! the access's dimension and an integer view. A 64-bit atomic would need
 //! `VK_EXT_shader_image_atomic_int64` and an `R64` view of the title's
-//! `R32G32_UINT` image: it is skipped (the old value reads zero). The
+//! `R32G32_UINT` image: it is skipped (the old value reads zero), but for the pixel
+//! programs' `umax` (`VICTORY_IMAGE_ATOMIC64`, `image_atomic64.rs`). The
 //! wrapping `inc`/`dec` and the float forms are refused (none in the title).
 //! `VICTORY_IMAGE_ATOMIC=0` keeps the old sample path (translation-keyed).
 
@@ -95,6 +96,9 @@ impl Emitter<'_> {
         };
         let returns = cache.glc;
         if is_64(name, *dmask) {
+            if self.image_atomic64(b, inst, reg, returns)? {
+                return Ok(());
+            }
             // Skipped: the old value (two dwords) reads zero.
             if returns {
                 let zero = b.constant_i32(0);

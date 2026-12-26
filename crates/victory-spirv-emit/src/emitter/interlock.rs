@@ -7,9 +7,8 @@
 //! entry function (after its `Function` variables, which must come first) and
 //! `OpEndInvocationInterlockEXT` precedes every `OpReturn` of it. That is the simplest placement
 //! that holds the rules: both only in the entry function, outside any loop of their own, Begin
-//! executed once and dominating every End, and exactly one End on each path that returns. A path
-//! that ends in `OpKill` (the pixel's `exp ... vm` kill) leaves through the invocation's
-//! termination, which ends the section as the extension defines. A tighter section (from the
+//! executed once and dominating every End, and exactly one End on each path that returns or ends in
+//! `OpKill` (the pixel's `exp ... vm` kill): the section is left before the invocation is. A tighter section (from the
 //! POPS packer wait to `s_sendmsg MSG_ORDERED_PS_DONE`) would let more of the shader run
 //! concurrently, but those two points are not at one structured level in general.
 //!
@@ -24,14 +23,21 @@ const OP_FUNCTION: u32 = 54;
 const OP_FUNCTION_END: u32 = 56;
 const OP_VARIABLE: u32 = 59;
 const OP_LABEL: u32 = 248;
+const OP_KILL: u32 = 252;
 const OP_RETURN: u32 = 253;
+const OP_TERMINATE: u32 = 4416;
 const OP_BEGIN: u32 = 5364;
 const OP_END: u32 = 5365;
 
 /// Whether `program` is made with the interlock: a pixel program whose `DB_SHADER_CONTROL` says
 /// primitive ordered, on a device with the feature, with `VICTORY_INTERLOCK` not 0. A POPS
-/// program that is not (no feature, switch off) is tallied for `interlock.unsupported`.
-pub(crate) fn wanted(program: &NativeProgram) -> bool {
+/// program that is not (no feature, switch off) is tallied for `interlock.unsupported`. Or one whose 64-bit
+/// image atomics are made with it (`image_atomic64.rs`).
+pub(crate) fn wanted(program: &NativeProgram, ir: &victory_shader::ir::Program) -> bool {
+    pops(program) || super::image_atomic64::wanted(program, ir)
+}
+
+fn pops(program: &NativeProgram) -> bool {
     let StageIo::Ps { db_shader_control, .. } = &program.io else {
         return false;
     };
@@ -67,7 +73,7 @@ pub(crate) fn early_depth_wanted(program: &NativeProgram, io: &victory_shader::i
         })
 }
 
-/// `spirv` with Begin at the top of its entry function and End before each of its returns.
+/// `spirv` with Begin at the top of its entry function and End before each of its returns and kills.
 /// `None` when the module has no entry function to wrap (the caller keeps the module and the
 /// translation is refused by its validator, which sees the capability without the pair).
 pub(crate) fn wrap(spirv: &[u8]) -> Option<Vec<u8>> {
@@ -96,7 +102,7 @@ pub(crate) fn wrap(spirv: &[u8]) -> Option<Vec<u8>> {
             OP_FUNCTION => in_entry = words[at + 2] == entry,
             OP_FUNCTION_END => in_entry = false,
             OP_LABEL if in_entry && !begun => after_label = true,
-            OP_RETURN if in_entry => {
+            OP_RETURN | OP_KILL | OP_TERMINATE if in_entry => {
                 out.push(1 << 16 | OP_END);
                 wrapped = true;
             }

@@ -213,6 +213,7 @@ mod mesh_probe_seeds;
 mod mesh_probe_sites;
 mod image_dim;
 mod image_atomic;
+mod image_atomic64;
 mod image_ext;
 mod image_lod;
 mod sampled_array;
@@ -383,6 +384,8 @@ mod tests_gather;
 mod tests_image_lowering;
 #[cfg(test)]
 mod tests_image_ops;
+#[cfg(test)]
+mod tests_image_atomic64;
 #[cfg(test)]
 mod tests_sampler_state;
 #[cfg(test)]
@@ -789,6 +792,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) pcf_split: Option<pcf_share::Split>,
     /// Set 2 as `R32ui` storage images per dimension, for `image_atomic_*` ([`image_atomic`]).
     pub(crate) atomic_bindings: [StorageBinding; 7],
+    /// Set 2 as `Coherent` 2D float and uint images, for 64-bit `image_atomic_umax` ([`image_atomic64`]).
+    pub(crate) atomic64_bindings: [StorageBinding; 2],
     /// The host GPU's wave width (`VICTORY_HOST_WAVE`, default 32).
     pub(crate) host_lanes: u32,
     /// The lane's index within its wave, loaded once.
@@ -1056,6 +1061,7 @@ impl<'a> Emitter<'a> {
             pending_snap: None,
             pcf_split: None,
             atomic_bindings: [StorageBinding::NONE; 7],
+            atomic64_bindings: [StorageBinding::NONE; 2],
             host_lanes,
             subgroup_lane: None,
             guards: guard::Guards::new(st),
@@ -1476,6 +1482,7 @@ impl<'a> Emitter<'a> {
             sampler_ty,
         };
         self.declare_atomics(module);
+        self.declare_atomics64(module);
         self.interface = Interface::build(module, stage, self.io, &self.program.io);
         quad_kill::declare(module, &mut self.interface, self.st);
         // One block dword per root parameter: the value *is* the address of

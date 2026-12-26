@@ -93,7 +93,7 @@ fn without_the_bit_the_feature_or_the_switch_the_module_is_the_old_one() {
 
 /// A tiny emitter-shaped module: `if c { store; return } else if d { kill } else { return }`,
 /// the paths the title's exports and `vm` kills make. `wrap` must put one Begin at the top and
-/// one End before each `OpReturn`, none before the kill.
+/// one End before each `OpReturn` and before the kill.
 fn branching_module() -> Vec<u8> {
     let mut m: Vec<u32> = vec![0x0723_0203, 0x0001_0300, 0, 40, 0];
     let mut op = |code: u32, args: &[u32]| {
@@ -188,10 +188,10 @@ fn begin_and_end_execute_once_on_every_path_including_kills() {
     let walked = paths(&wrapped);
     // Two returns and one kill.
     assert_eq!(walked.len(), 3, "{walked:?}");
-    for (begins, ends, killed) in walked {
+    assert_eq!(walked.iter().filter(|w| w.2).count(), 1, "one path is killed");
+    for (begins, ends, _) in walked {
         assert_eq!(begins, 1, "Begin once on every path");
-        // A returning path ends the section once; a killed invocation ends it by terminating.
-        assert_eq!(ends, usize::from(!killed), "End once before a return, none before a kill");
+        assert_eq!(ends, 1, "End once before a return or a kill");
     }
 }
 

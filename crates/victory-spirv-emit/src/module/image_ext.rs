@@ -26,6 +26,8 @@ pub(super) struct ExtImages {
     made: HashMap<(u32, bool, bool, bool, bool), Variable>,
     /// The `R32ui` aliases of image atomics ([`Module::atomic_alias`]).
     atomic: HashMap<(u32, bool, bool), Variable>,
+    /// The `Coherent` aliases of 64-bit image atomics ([`Module::coherent_alias`]).
+    coherent: HashMap<(u32, bool, bool, bool), Variable>,
 }
 
 impl Module {
@@ -115,6 +117,38 @@ impl Module {
         self.interface.push(id);
         let v = Variable { id, ty: array, space };
         self.ext_images.atomic.insert(key, v);
+        (v, image)
+    }
+}
+
+impl Module {
+    /// Set 2, Binding 0 aliased as `Coherent` storage images of `shape` without a format: what a fragment
+    /// interlock's read and write of one texel go through. Returns the variable and its `OpTypeImage`.
+    pub fn coherent_alias(&mut self, shape: Shape, uint: bool, count: u32) -> (Variable, victory_spirv::module::Id) {
+        let key = (shape.dim as u32, shape.arrayed, shape.multisampled, uint);
+        let image = self.builder.image(victory_spirv::builder::ImageType {
+            sampled: if uint { self.u32_ty } else { self.f32_ty },
+            dim: shape.dim,
+            depth: 0,
+            arrayed: shape.arrayed,
+            multisampled: shape.multisampled,
+            sampled_kind: 2,
+            format: 0,
+        });
+        if let Some(&v) = self.ext_images.coherent.get(&key) {
+            return (v, image);
+        }
+        let array = self.builder.array(image, count);
+        let space = StorageClass::UniformConstant;
+        let id = self.builder.variable(array, space, None);
+        self.builder.decorate(id, Decoration::DescriptorSet, &[2]);
+        self.builder.decorate(id, Decoration::Binding, &[0]);
+        self.builder.decorate(id, Decoration::Coherent, &[]);
+        self.builder.capability(victory_spirv::ops::Capability::StorageImageReadWithoutFormat);
+        self.builder.capability(victory_spirv::ops::Capability::StorageImageWriteWithoutFormat);
+        self.interface.push(id);
+        let v = Variable { id, ty: array, space };
+        self.ext_images.coherent.insert(key, v);
         (v, image)
     }
 }

@@ -361,7 +361,7 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             }
         }
         5295 => inv.mesh = Some((inv.get(o[0]).u(), inv.get(o[1]).u())),
-        219 | 246 | 247 | 71 | 72 | 5 | 6 | 225 => {}
+        219 | 246 | 247 | 71 | 72 | 5 | 6 | 225 | 5364 | 5365 => {}
         // An image or sampler handle, and what images answer: zero.
         61 if matches!(inv.get(o[2]), Val::Ptr(v, _) if p.class.get(&v) == Some(&0)) => {
             // An image is its slot in the descriptor array.

@@ -350,6 +350,8 @@ const KEYED: &[&str] = &[
     "VICTORY_CARRY_MASK_ZERO",
     // `0`: image atomics, `image_get_lod` take the old sample path (`image_atomic`, `image_lod`).
     "VICTORY_IMAGE_ATOMIC",
+    // `0`: the 64-bit `image_atomic_umax` of pixel programs (glass prepass) is skipped, not run under the interlock (`image_atomic64`).
+    "VICTORY_IMAGE_ATOMIC64",
     "VICTORY_IMAGE_LOD",
 ];
 

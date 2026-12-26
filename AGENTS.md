@@ -228,6 +228,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       at offset 124, instead of one a mask. Every pipeline layout gains the range, so the first use may need a whole pipeline warm (no
       retranslation). Old `|quad:<hex>` book lines read as `|quad:dyn`; the shared book then holds both kinds, each run reads its own.
     - `VICTORY_INTERLOCK`: fragment shader interlock for the 10 POPS programs, found by `DB_SHADER_CONTROL` bit 16.
+    - `VICTORY_IMAGE_ATOMIC64` (default on 2026-12-26, CPU-proved only, never loaded, needs a warm and `fragmentShaderPixelInterlock`; `=0` = old): the 64-bit
+      `image_atomic_umax` of the glass prepass (nearest depth with normal and roughness, `6472fd7a`, `7636118b`; 683 pixel programs) is done under the interlock; it was skipped, so the
+      alpha reflection tile list stayed empty and glass had no reflection. Read the indirect words of `12349d67` / `d3d87b4f` in a frame dump (were `[0,1,1]`). GPU cost not measured.
     - `VICTORY_QUAD_KILL` (default on (`1`) since 2026-12-26, `=0` = old, keyed; w369b: hair and fence edges clean, w381 paired: +0.017 ms a frame over 154 programs, whole frame +0.0 %): an alpha-killed pixel runs on while its quad has a live one
       (`=1`, a quad vote at the kill) or to the export (`=all`), so implicit derivatives, texture levels and quad reads of its neighbours stay
       defined at cutout edges (hair, foliage, fences). Programs whose stores are not proved silent keep the old form. `docs/vodka-rules.md`.
