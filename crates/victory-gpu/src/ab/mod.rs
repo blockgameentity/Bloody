@@ -94,6 +94,7 @@ pub(crate) fn presented(number: u64) {
     let Some(c) = config() else {
         return;
     };
+    frames::presented();
     if let Some(s) = &c.switches {
         s.lock().present(number, &mut switches::Now);
     }

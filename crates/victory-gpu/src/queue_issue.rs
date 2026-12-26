@@ -51,6 +51,8 @@ pub(crate) struct Pending {
     pub stamp_ticket: u64,
     /// Its lists are recorded ahead, and with that (`VICTORY_ISSUE_AHEAD`); `streams` is empty then.
     pub ahead: Option<crate::ahead::Marked>,
+    /// Between which presents the title made the call (of a merged submission, the first).
+    pub called: crate::ab::frames::Called,
 }
 
 impl Pending {
@@ -92,7 +94,7 @@ static COMPUTE_ORDER: LaneOrder = LaneOrder::new("compute");
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
-    let Pending { streams, queue_kind, lists, slices, tables, heap_writes, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket, ahead } = payload;
+    let Pending { streams, queue_kind, lists, slices, tables, heap_writes, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket, ahead, called } = payload;
     let _issue = crate::critspan::ISSUE.span();
     let (streams, mut recorded) = match ahead {
         Some(ahead) => ahead.take(),
@@ -202,7 +204,9 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let executing = crate::counters::time(crate::counters::Stage::Execute);
     crate::phys::vram_tiles_wait::carry(tile_writes);
     recorder.recorded_ahead(recorded);
+    recorder.called(Some(called));
     let executed = recorder.execute_streams_with_waits(&streams, &sems);
+    recorder.called(None);
     crate::phys::vram_tiles_wait::carry(None);
     executing.done();
     let exec_us = exec_at.map_or(0, |t| t.elapsed().as_micros() as u64);

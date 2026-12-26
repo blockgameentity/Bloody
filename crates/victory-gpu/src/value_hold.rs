@@ -310,6 +310,7 @@ fn submit_planned<W: HoldItem, S: SegmentSink>(
             tile_writes: None,
             stamp_ticket: 0,
             ahead: None,
+            called: crate::ab::frames::called(),
         };
         sink.issue_segment(pending);
     };

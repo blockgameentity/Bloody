@@ -24,6 +24,7 @@ fn pending(lists: usize, offset: u64) -> Pending {
         tile_writes: None,
         stamp_ticket: 0,
         ahead: None,
+        called: Default::default(),
     }
 }
 

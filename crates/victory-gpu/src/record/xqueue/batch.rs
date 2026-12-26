@@ -183,6 +183,7 @@ mod tests {
             tile_writes: None,
             stamp_ticket: 0,
             ahead: None,
+            called: Default::default(),
         }
     }
 

@@ -59,6 +59,11 @@ impl Recorder {
         self.ahead = ready;
     }
 
+    /// When the title called for the next submission (`None`: it did not).
+    pub(crate) fn called(&mut self, at: Option<crate::ab::frames::Called>) {
+        self.timing.called = at;
+    }
+
     /// Puts the lists of `ready` into the ring's `range`. `false`: they are not what would be recorded now.
     pub(super) fn install_ahead(&mut self, ready: victory_vulkan::command::ahead::Ready, range: std::ops::Range<usize>) -> bool {
         let Some(lists) = crate::ahead::commit(ready, range.len()) else { return false };

@@ -42,7 +42,7 @@ pub struct Section {
 }
 
 /// A variant's key as a line has it: 8 digits a hash, `af41f5f8+3e15e653@12345678` for a graphics pipeline.
-fn short(key: &str) -> String {
+pub(crate) fn short(key: &str) -> String {
     let (hashes, pass) = key.split_once('@').map_or((key, None), |(h, p)| (h, Some(p)));
     let hashes: Vec<&str> = hashes.split('+').map(|h| h.get(..8).unwrap_or(h)).collect();
     pass.map_or_else(|| hashes.join("+"), |p| format!("{}@{p}", hashes.join("+")))

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use victory_vulkan::timestamps::{self, TimestampPool};
 
+use crate::ab::frames::Called;
+
 /// How often the busiest pipelines are logged.
 const WINDOW: Duration = Duration::from_secs(5);
 
@@ -37,6 +39,10 @@ pub(crate) struct Slots {
     values: Vec<u64>,
     /// The frame each slot was last recorded in (`crate::ab` pairs intervals by it).
     frames: Vec<u64>,
+    /// When the title called for what each slot was last recorded with.
+    calls: Vec<Called>,
+    /// The same of the submission being recorded; `None` for one of our own, which goes with the title's next.
+    pub(crate) called: Option<Called>,
     /// The async compute queue's slots, for the queue timeline's lane.
     pub(crate) compute: bool,
 }
@@ -54,11 +60,12 @@ impl Slots {
             self.pending.resize(slot + 1, false);
             self.values.resize(slot + 1, 0);
             self.frames.resize(slot + 1, 0);
+            self.calls.resize(slot + 1, Called::default());
         }
         if std::mem::take(&mut self.pending[slot])
             && let Some(pool) = &self.pools[slot]
         {
-            charge(pool, &mut self.ticks, self.compute, self.values[slot], slot, self.frames[slot]);
+            charge(pool, &mut self.ticks, self.compute, self.values[slot], slot, self.frames[slot], self.calls[slot]);
         }
         if self.pools[slot].is_none() {
             match TimestampPool::new(device) {
@@ -71,6 +78,7 @@ impl Slots {
         }
         self.pending[slot] = true;
         self.frames[slot] = crate::frame::current();
+        self.calls[slot] = self.called.unwrap_or_else(crate::ab::frames::called);
         let pool = self.pools[slot].as_mut()?;
         pool.sample_draws(self.frames[slot]);
         Some(pool)
@@ -93,12 +101,13 @@ impl Slots {
             self.pending.resize(count, false);
             self.values.resize(count, 0);
             self.frames.resize(count, 0);
+            self.calls.resize(count, Called::default());
         }
         for slot in range.clone() {
             if std::mem::take(&mut self.pending[slot])
                 && let Some(pool) = &self.pools[slot]
             {
-                charge(pool, &mut self.ticks, self.compute, self.values[slot], slot, self.frames[slot]);
+                charge(pool, &mut self.ticks, self.compute, self.values[slot], slot, self.frames[slot], self.calls[slot]);
             }
             if self.pools[slot].is_none() {
                 match TimestampPool::new(device) {
@@ -111,6 +120,7 @@ impl Slots {
             }
             self.pending[slot] = true;
             self.frames[slot] = crate::frame::current();
+            self.calls[slot] = self.called.unwrap_or_else(crate::ab::frames::called);
             if let Some(pool) = &mut self.pools[slot] {
                 pool.sample_draws(self.frames[slot]);
             }
@@ -209,7 +219,7 @@ static WINDOWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 
 /// Adds a completed buffer's intervals to the window, and logs the window
 /// once it is [`WINDOW`] old.
-fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64, slot: usize, frame: u64) {
+fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64, slot: usize, frame: u64, called: Called) {
     let Some((intervals, span)) = pool.resolve_into(ticks) else {
         return;
     };
@@ -251,7 +261,7 @@ fn charge(pool: &TimestampPool, ticks: &mut Vec<u64>, compute: bool, value: u64,
     }
     if let Some((first, last)) = span {
         if arms && !compute {
-            crate::ab::frames::span(frame, first, last);
+            crate::ab::frames::span(called, first, last);
         }
         let duration_us = if per_buffer {
             last.saturating_sub(first) / 1000

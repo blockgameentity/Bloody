@@ -40,6 +40,7 @@ pub(crate) fn submit(queue_id: usize, queue_kind: u32, lists: &[This], enter_us:
         tile_writes: crate::phys::vram_tiles_wait::of_lists(lists.iter().map(|&l| l as usize)),
         stamp_ticket: 0,
         ahead: None,
+        called: crate::ab::frames::called(),
     };
     if let Some(ticket) = shared.xq().submit_pending(queue_id, lane, value_wait, pending) {
         crate::queue_issue::issue(shared, ticket);
