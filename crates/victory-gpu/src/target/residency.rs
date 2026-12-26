@@ -378,7 +378,7 @@ pub(crate) fn evict_lru_if_over_budget(current_frame: u64) -> (u64, u64) {
             super::readonly_cap::is_evictable_readonly(
                 true,
                 false,
-                crate::hazard::gpu_written(key),
+                crate::hazard::gpu_written(key) || super::made::copied::must_stay(key),
                 is_general,
                 usage_flags,
                 super::mapped::is_mapped(key),

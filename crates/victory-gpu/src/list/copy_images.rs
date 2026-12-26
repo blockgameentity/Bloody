@@ -93,6 +93,7 @@ pub(super) fn texture_to_texture(
         )
         .map(|()| "texture to texture (memory)");
     };
+    let _held = crate::target::copied::begin(dst.resource);
     let (to, _, to_format, ..) = match crate::target::handles(dst.resource) {
         Some(h) => h,
         None => {
@@ -185,6 +186,7 @@ pub(super) fn copy_resource(list: This, dst: This, src: This) {
         }
         return;
     };
+    let _held = crate::target::copied::begin(dst);
     let (to, _, to_format, ..) = match crate::target::handles(dst) {
         Some(h) => h,
         None => {

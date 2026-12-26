@@ -151,6 +151,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       replaced in the same bind. Read `placed_volatile.{hashes,hash_bytes,rewritten,reused_old}`.
       The same switch makes the record and hash behind `target::stale` before the upload, for textures of any size (`target/made_fill.rs`): a
       reported write during an upload was lost. A reused image has no hash, so a mark on it always costs a remake (`dirty.unhashed`).
+    - `VICTORY_COPY_SETTLE` (default on 2026-12-26, CPU-proved only, no warm; `=0` = old): a texture the GPU copies into (the title's baked ped skin) no longer loses
+      the copy to a write or remap of its memory from *before* the copy, to an upload still running, or to eviction. Read `copied.{remade_before,kept,remade_after}`;
+      `remade_after` (also logged: `the copy is lost`) = made again for a change after the copy, still possible. `target/made_copied.rs`.
     - `VICTORY_PLACED_VOLATILE_SUBMIT=1` (2026-12-26, **off**, CPU-proved only, no warm): small placed textures the CPU keeps rewriting (the occlusion
       buffer) are compared with their memory again before each submission and written again in place. A bind compares once per `frame::current()`,
       which counts the title's frame-origin waits, not recorded frames. Read `placed_volatile.submit.{checks,rewritten,refused}`.

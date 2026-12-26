@@ -405,7 +405,7 @@ pub(super) fn maintain(current_frame: u64) -> (u64, u64) {
                 skips.writable_desc += 1;
                 return None;
             }
-            if crate::hazard::gpu_written(key) {
+            if crate::hazard::gpu_written(key) || super::made::copied::must_stay(key) {
                 skips.hazard += 1;
                 return None;
             }

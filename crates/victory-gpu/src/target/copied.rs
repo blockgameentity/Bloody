@@ -107,6 +107,43 @@ pub(crate) fn side(key: usize) -> Option<CopySide> {
     })
 }
 
+/// A texture held for a copy ([`begin`]).
+#[must_use]
+pub(crate) struct Held {
+    _claim: super::prep::Claim,
+}
+
+/// Call before a copy into the committed texture `resource` is recorded, and hold the answer until the copy is in the list: no other thread
+/// makes or judges the image meanwhile, an upload into it that was running is over, and what the texture's memory went through before
+/// the copy cannot undo it later (`made_copied.rs`).
+pub(crate) fn begin(resource: This) -> Option<Held> {
+    let key = resource as usize;
+    if !super::made::copied::enabled() {
+        super::made::copied::note_only(key);
+        return None;
+    }
+    let mut held = super::prep::claim(key);
+    for _ in 0..3 {
+        if !matches!(held, super::prep::Claim::Waited) {
+            break;
+        }
+        held = super::prep::claim(key);
+    }
+    // Checks an image a worker made ahead now, not at the first bind after the copy.
+    super::prep::settle(key);
+    if super::made::copied::before(key) {
+        crate::hazard::retiring(key, crate::hazard::Reason::Stale);
+        super::retire(key);
+        if let Some(recorder) = crate::record::shared() {
+            // Filled from its memory: the levels the copy does not write show it.
+            super::sampled_view(recorder.device(), resource, 0, Plane::Default, 0, ViewShape::PLAIN);
+        }
+        // Descriptors stamped with the old image are stamped again.
+        crate::list::heap_owners::reopen_for(key as u64);
+    }
+    Some(Held { _claim: held })
+}
+
 /// After a copy into `key`'s image: its content is the GPU's now, not its
 /// memory's, so it leaves the set of images made from memory (`UPLOADED`:
 /// the LRU eviction would free it and the next bind would make it again from

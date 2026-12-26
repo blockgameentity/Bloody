@@ -62,6 +62,8 @@ pub(super) fn linear_mip0(ptr: *const u8, desc: &ResourceDesc, needed: u64) -> O
 
 #[path = "made_fill.rs"]
 mod fill;
+#[path = "made_copied.rs"]
+pub(super) mod copied;
 #[cfg(test)]
 pub(super) use fill::uploaded_with_phys;
 pub(super) use fill::{detach_if_rewritten, filled_with_phys, filling, reused_with_phys};
@@ -95,6 +97,8 @@ struct MadeRecord {
     hash: Option<u64>,
     /// The upload that is filling the image now (`fill`), `0` = none.
     filling: u64,
+    /// The GPU copied into the image since it was filled (`copied`).
+    copied: bool,
 }
 
 #[repr(align(64))]
@@ -213,6 +217,8 @@ fn insert_made_with(
         let mut guard = shard.map.write();
         let map = guard.get_or_insert_with(FxHashMap::default);
         let (hash, filling) = state(map.get(&key));
+        // A record made anew without a fill is of the same image: `reused_with_phys` found the key's own again.
+        let copied = filling == 0 && map.get(&key).is_some_and(|r| r.copied && r.start == start && r.end == end);
         let prev = map.insert(
             key,
             MadeRecord {
@@ -223,6 +229,7 @@ fn insert_made_with(
                 writable,
                 hash,
                 filling,
+                copied,
             },
         );
         if prev.is_none() {
@@ -467,7 +474,11 @@ pub(crate) fn stale(key: usize) -> bool {
     if super::dirty::is_dirty(key) && fill::running(key) {
         return false;
     }
-    super::dirty::take_at(key, super::dirty::now_ms()) && !same_content(key)
+    let stale = super::dirty::take_at(key, super::dirty::now_ms()) && !same_content(key);
+    if stale {
+        copied::note_stale(key);
+    }
+    stale
 }
 
 /// Whether the memory image `key` was made from still holds the bytes it was made from
