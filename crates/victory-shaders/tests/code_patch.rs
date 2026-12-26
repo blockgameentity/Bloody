@@ -143,8 +143,8 @@ fn the_defrag_scan_is_refused_at_wave_32_without_its_rule() {
     assert_eq!(refused, 2);
 }
 
-/// `VICTORY_WATER_REJECT=1`: the one program it is for, by length and hash. Off, the code is the
-/// title's; on, only the ten loads differ inside it, the rest is appended, and it is valid SPIR-V.
+/// `VICTORY_WATER_REJECT` (default on): the one program it is for, by length and hash. With `0` the code
+/// is the title's; on, only the ten loads differ inside it, the rest is appended, and it is valid SPIR-V.
 #[test]
 fn the_water_reject_rule_matches_its_program_in_the_archive() {
     use victory_shader::code_patch::{apply, water_reject};
@@ -159,11 +159,11 @@ fn the_water_reject_rule_matches_its_program_in_the_archive() {
         let ours = hash16(&bytes) == "220dec4770fa2d94";
         for p in programs_of(&bytes) {
             assert_eq!(water_reject::matches(&p.code), ours, "{}", hash16(&bytes));
-            unsafe { std::env::remove_var("VICTORY_WATER_REJECT") };
+            unsafe { std::env::set_var("VICTORY_WATER_REJECT", "0") };
             let mut plain = p.code.clone();
             apply(&mut plain);
-            assert_eq!(plain, p.code, "off by default");
-            unsafe { std::env::set_var("VICTORY_WATER_REJECT", "1") };
+            assert_eq!(plain, p.code, "off with 0");
+            unsafe { std::env::remove_var("VICTORY_WATER_REJECT") };
             let mut patched = p.code.clone();
             apply(&mut patched);
             if !ours {
@@ -275,4 +275,66 @@ fn the_pyramid_rule_matches_its_programs_in_the_archive() {
         seen += 1;
     }
     assert_eq!(seen, 2);
+}
+
+/// The registers the water rule's appended code writes (s[32:39] and v28) hold nothing the title still
+/// needs at any of the ten loads: on every way from a load each is written before it is read. A vector
+/// write keeps the lanes outside EXEC, so it does not end the search; the old value it carries over is no
+/// use by itself. And s[72:73], where it finds the ray IDs, is written once, in the entry block: at every
+/// load it is still the table the program itself reads them from.
+#[test]
+fn the_water_reject_detour_writes_only_dead_registers() {
+    use victory_shader::code_patch::water_reject;
+    use victory_shader::ir::{self, Reg};
+    let Ok(data) = std::fs::read(RPF) else { return };
+    let mut seen = 0;
+    for s in sources(&data) {
+        let Source::Packed(r) = &s else { continue };
+        if !r.name.is_some_and(|n| n.contains("CS_TemporalResolve2_Water")) {
+            continue;
+        }
+        let Some(bytes) = s.bytes() else { continue };
+        for p in programs_of(&bytes).iter().filter(|p| water_reject::matches(&p.code)) {
+            seen += 1;
+            let ir = ir::build(&p.code, p.wave64, p.vgprs).expect("ir");
+            for reg in [Reg::S(72), Reg::S(73)] {
+                let writes = |b: &ir::Block| b.insts.iter().filter(|i| i.writes.iter().any(|w| w.0 == reg)).count();
+                assert_eq!(ir.blocks.iter().map(writes).sum::<usize>(), 1, "{reg:?}");
+                assert_eq!(writes(&ir.blocks[0]), 1, "{reg:?}");
+            }
+            for &(at, _) in water_reject::SITES {
+                let starts: Vec<(usize, usize)> = (0..ir.blocks.len())
+                    .flat_map(|b| {
+                        let at_load = move |i: &ir::Inst| i.machine.offset == at;
+                        ir.blocks[b].insts.iter().position(at_load).map(|k| (b, k))
+                    })
+                    .collect();
+                assert!(!starts.is_empty(), "no load at {at:#x}");
+                for reg in (32..40).map(Reg::S).chain([Reg::V(28)]) {
+                    let scalar = matches!(reg, Reg::S(_));
+                    let mut todo = starts.clone();
+                    let mut entered = vec![false; ir.blocks.len()];
+                    while let Some((b, from)) = todo.pop() {
+                        let mut written = false;
+                        for i in &ir.blocks[b].insts[from..] {
+                            let used = i.reads[..i.src_reads].iter().any(|r| r.0 == reg);
+                            assert!(!used, "{reg:?} is read at {:#x} after the load at {at:#x}", i.machine.offset);
+                            if scalar && i.writes.iter().any(|w| w.0 == reg) {
+                                written = true;
+                                break;
+                            }
+                        }
+                        if !written {
+                            for next in ir.blocks[b].exit.successors() {
+                                if !std::mem::replace(&mut entered[next], true) {
+                                    todo.push((next, 0));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(seen, 1);
 }

@@ -309,7 +309,7 @@ const KEYED: &[&str] = &[
     "VICTORY_TSHARP_CONSTANTS",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
     "VICTORY_CODE_PATCH",
-    // `1`: water's temporal resolve takes no radiance of invalid rays (`code_patch/water_reject.rs`).
+    // Default on, `0` off: water's temporal resolve takes no radiance of invalid rays (`code_patch/water_reject.rs`).
     "VICTORY_WATER_REJECT",
     // The width a non-16:9 output puts into the TAA resolve (`code_patch/taa_width.rs`); `1`: `code_patch/pyramid_4x3.rs`.
     "VICTORY_OUTPUT", "VICTORY_TAA_WIDTH", "VICTORY_PYRAMID_4X3",

@@ -278,7 +278,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_TSHARP_CONSTANTS",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
     "VICTORY_CODE_PATCH",
-    // `1`: water's temporal resolve takes no radiance of invalid rays (`code_patch/water_reject.rs`).
+    // Default on, `0` off: water's temporal resolve takes no radiance of invalid rays (`code_patch/water_reject.rs`).
     "VICTORY_WATER_REJECT",
     // An output of another aspect than 16:9 writes a width into the TAA resolve (`code_patch/taa_width.rs`; keyed by
     // that width: a 16:9 run's key does not move). `VICTORY_TAA_WIDTH=0`: the title's.

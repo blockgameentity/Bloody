@@ -1,4 +1,4 @@
-//! `VICTORY_WATER_REJECT=1` (off by default): `sr_denoising:CS_TemporalResolve2_Water` (ours
+//! `VICTORY_WATER_REJECT` (default on; `=0` = the title's own code): `sr_denoising:CS_TemporalResolve2_Water` (ours
 //! 220dec4770fa2d94) takes no radiance from texels whose reflection ray is invalid.
 //!
 //! The rule is vodka's (GPL-3.0, `larp-shader/src/emit/by_hash.rs`; TibixDev, iceboerg00/larp-amd
@@ -48,9 +48,9 @@ pub const SITES: &[Site] = &[
     (0x12594, LOAD_20_21),
 ];
 
-/// `VICTORY_WATER_REJECT=1`.
+/// `VICTORY_WATER_REJECT` (default on, `=0` off).
 pub fn enabled() -> bool {
-    std::env::var_os("VICTORY_WATER_REJECT").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_WATER_REJECT").is_none_or(|v| v != "0")
 }
 
 /// Whether `code` (as stored) is the program, by its length and its hash.

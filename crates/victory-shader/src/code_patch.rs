@@ -13,7 +13,7 @@
 //! `by_hash/code.rs`), entry by entry with its reason. `VICTORY_CODE_PATCH=0`
 //! decodes every program as stored, `=all` adds the opt-in rules (keyed in the
 //! shader caches). The water programs' rules are in `code_patch/water.rs`; `water_reject.rs`
-//! has a switch of its own (`VICTORY_WATER_REJECT=1`) and is not in the table; nor are
+//! has a switch of its own (`VICTORY_WATER_REJECT`, default on) and is not in the table; nor are
 //! `taa_width.rs` (`VICTORY_OUTPUT`) and `pyramid_4x3.rs` (`VICTORY_PYRAMID_4X3=1`).
 
 /// A stretch of one program's code replaced by other code.
