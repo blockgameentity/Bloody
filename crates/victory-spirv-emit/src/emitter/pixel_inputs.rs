@@ -14,10 +14,10 @@ use victory_spirv::module::Id;
 
 use super::Emitter;
 
-/// `VICTORY_POS_W=1` (keyed; off = old): `POS_W_FLOAT` is clip-space w, as on the console. `gl_FragCoord.w` is its reciprocal, so
+/// `VICTORY_POS_W` (keyed, default on; `=0` = old): `POS_W_FLOAT` is clip-space w, as on the console. `gl_FragCoord.w` is its reciprocal, so
 /// a program that takes it as the view distance (the glass prepass, whose depth the depth of field reads) got 1/w.
 fn clip_w() -> bool {
-    std::env::var("VICTORY_POS_W").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
+    std::env::var("VICTORY_POS_W").map_or(true, |v| v.trim() != "0")
 }
 
 impl<'a> Emitter<'a> {
