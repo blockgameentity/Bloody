@@ -80,3 +80,15 @@ refused). Ported from [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) (M
   and (3, 1) never, (0, 1) and (0, 2) counted in their place. The console does the same: the title's fault. What shows only
   through a gap at one of those two texels can be culled. The switch reads all 12, at two more samples a pixel. It is keyed (own warm),
   CPU-proved only, and not shown to be why a wall panel was missing in w325. Code: `code_patch/pyramid_4x3.rs`.
+
+## Rounding of the other passes at 3440x1440 (2026-12-26, read from the listings, no program run)
+
+3440 = 16 x 215 and 1440 = 16 x 90, so 8 and 16 pixel tiles and the 1/2 to 1/16 passes divide exactly. Uneven in x are /32, /64
+and /128; the console already has uneven rows there (22.5, 11.25). About 40 programs were read: the 64 pixel tiles (material tiles,
+bilateral grid) round up and clamp or check their loads, and the rest work from texture sizes or uv. Table: `result-306.md` of w317-work.
+
+One chain loses something: the tile mask of coloured transparency (`CS_AlphaTransmissionDepthTileGenerationMip25`, 6c9ee2c8; mips
+215, 107, 53, 26, 13, inferred from the group counts). Pixel column 1696..1711 is in no mip below the first, and the last 32 to 96
+pixels on the right are in no mip from the third on. The mask only says where `CS_AlphaTransmissionDenoise` runs, so a transparent
+object wholly inside such a strip keeps an undenoised coarse blur; nothing vanishes. The console loses its last 32 to 160 rows the
+same way. Not patched.
