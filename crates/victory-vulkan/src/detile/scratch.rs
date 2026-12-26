@@ -7,6 +7,9 @@
 //! passed the value of the submission that copies out of it. A range never
 //! submitted is given back when its [`Reservation`] drops. A full ring is not
 //! waited for: that texture takes the storage-view path.
+//!
+//! On unified memory the scratch buffer is one more copy in the same RAM, so a texture that can be written through storage
+//! views is ([`takes_scratch`]), unless `VICTORY_DETILE_BUFFER` is set to something else than `0`.
 
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
@@ -26,20 +29,47 @@ use crate::vram_ledger::Ledger as _;
 const ALIGN: u64 = 256;
 const DEFAULT_MIB: u64 = 48;
 
-// 0 = unread, 1 = off, 2 = on.
+// 0 = unread, 1 = off, 2 = asked for, 3 = on because nothing was said.
 static MODE: AtomicU8 = AtomicU8::new(0);
 
 /// `VICTORY_DETILE_BUFFER=0` goes back to storage views (default on).
 pub fn buffer_path_enabled() -> bool {
+    mode() != 1
+}
+
+fn mode() -> u8 {
     match MODE.load(Relaxed) {
-        2 => true,
-        1 => false,
-        _ => {
-            let on = !std::env::var_os("VICTORY_DETILE_BUFFER").is_some_and(|v| v == "0");
-            set_buffer_path(on);
-            on
+        0 => {
+            let mode = match std::env::var("VICTORY_DETILE_BUFFER").as_deref() {
+                Ok("0") => 1,
+                Ok(v) if !v.is_empty() => 2,
+                _ => 3,
+            };
+            MODE.store(mode, Relaxed);
+            mode
         }
+        mode => mode,
     }
+}
+
+/// Whether a texture goes through the scratch buffer: `mode` as in [`MODE`], `unified` memory, and whether the image can be
+/// written through storage views instead.
+fn takes_scratch(mode: u8, unified: bool, direct: bool) -> bool {
+    match mode {
+        1 => false,
+        2 => true,
+        _ => !(unified && direct),
+    }
+}
+
+/// Whether the CPU and the GPU of `device` share one memory.
+pub(super) fn unified(device: &Device) -> bool {
+    use victory_devmem::uma::{MemHeap, is_uma};
+    let (integrated, heaps) = device.memory_summary();
+    let heaps: Vec<MemHeap> =
+        heaps.into_iter().map(|(size, device_local, host_visible)| MemHeap { size, device_local, host_visible }).collect();
+    // No RAM size here: a lone device-local, host-visible heap is taken for shared memory.
+    is_uma(integrated, &heaps, 0)
 }
 
 /// Overrides the switch for what is prepared after this call (tests and benches).
@@ -237,11 +267,12 @@ pub(super) fn try_buffered(
     dispatches: &[DetileDispatch],
     done: impl FnOnce() -> u64,
 ) -> Option<Buffered> {
-    if !buffer_path_enabled() {
+    let d = image.description();
+    let direct = d.usage.contains(vk::ImageUsageFlags::STORAGE) && st.pipe_for(view_format).is_ok();
+    if !takes_scratch(mode(), st.unified, direct) {
         return None;
     }
     let pipes = st.to_buffer.as_ref()?;
-    let d = image.description();
     if !d.usage.contains(vk::ImageUsageFlags::TRANSFER_DST) {
         return None;
     }
@@ -330,6 +361,18 @@ fn alloc(device: &Device, size: u64) -> Result<(vk::Buffer, u64), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unified_memory_takes_the_direct_path_where_there_is_one() {
+        // Mode 3: nothing said. A discrete card keeps the buffer path, whatever the image can do.
+        assert!(takes_scratch(3, false, true) && takes_scratch(3, false, false));
+        assert!(!takes_scratch(3, true, true));
+        assert!(takes_scratch(3, true, false), "no storage view: the scratch copy is not needless");
+        for (unified, direct) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert!(takes_scratch(2, unified, direct), "asked for");
+            assert!(!takes_scratch(1, unified, direct), "switched off");
+        }
+    }
 
     fn never() -> u64 {
         panic!("the timeline is asked only when the ring is full")

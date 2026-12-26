@@ -91,6 +91,8 @@ pub(in crate::detile) struct DetileStatic {
     pub(in crate::detile) pipe_8b: vk::Pipeline,
     pub(in crate::detile) pipe_16b: vk::Pipeline,
     pub(in crate::detile) to_buffer: Option<BufferPipes>,
+    /// CPU and GPU share one memory: a storage view saves the scratch copy ([`scratch`]).
+    pub(in crate::detile) unified: bool,
     pub(in crate::detile) timeline: Arc<Timeline>,
     pub(in crate::detile) combiner: Arc<combine::Combiner<vk::CommandBuffer>>,
 }

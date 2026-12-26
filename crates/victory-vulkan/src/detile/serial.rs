@@ -248,6 +248,10 @@ pub(super) fn get_or_init<'a>(
 }
 
 fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRunner, String> {
+    // Every detile shader reads its source and tables by device address; without the feature ash has no such call.
+    if !device.extensions.buffer_device_address {
+        return Err("no bufferDeviceAddress, so textures are detiled on the CPU".to_owned());
+    }
     let dev = device.device().clone();
     let binding = [vk::DescriptorSetLayoutBinding::default()
         .binding(0)
@@ -311,6 +315,7 @@ fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRu
         pipe_8b,
         pipe_16b,
         to_buffer,
+        unified: scratch::unified(device),
         timeline: Arc::new(timeline),
         combiner: Arc::new(combine::Combiner::new()),
     });
