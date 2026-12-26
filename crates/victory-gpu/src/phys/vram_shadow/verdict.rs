@@ -111,7 +111,8 @@ mod tests {
 
     #[test]
     fn every_outcome_has_its_own_counter_and_a_range_is_said_once_per_outcome() {
-        assert_eq!(kind(&Ok(())), KINDS.len() - 1);
+        assert_eq!(KINDS[kind(&Ok(()))], "created");
+        assert_eq!(KINDS[kind(&Err(Why::Tiled))], "tiled");
         assert_eq!(KINDS[kind(&Err(Why::CpuWritten { granules: 1, excluded: 0, hostile: 1, collateral: 0 }))], "cpu_written");
         assert_eq!(KINDS[kind(&Err(Why::Aborted))], "aborted");
         assert_eq!(KINDS[kind(&Err(Why::Standing))], "standing");
