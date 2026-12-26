@@ -36,6 +36,7 @@ mod tests_wg_fold;
 #[cfg(test)]
 mod tests_wg_fold_subgroup;
 mod tests_cost;
+mod tests_xchg_census;
 mod tests_rfl;
 #[cfg(test)]
 mod tests_view_census;
