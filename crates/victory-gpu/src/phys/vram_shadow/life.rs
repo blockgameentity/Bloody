@@ -588,8 +588,6 @@ pub(super) fn log_fault(sh: &Shadow, addr: u64, f: Fault, ours: bool) {
     );
 }
 
-// ---- small shadows ----
-
 /// A small shadow starting at `start` went home because a view straddled it: the second time, the range is
 /// banned (a 64 KiB view over a constants page would otherwise recreate it, with a GPU idle wait, forever).
 pub(super) fn straddled_twice(start: u64) -> bool {
