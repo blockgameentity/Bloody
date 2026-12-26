@@ -11,6 +11,7 @@ use victory_vulkan::pipeline::Pipeline;
 use victory_vulkan::stream::Command;
 
 use super::super::Shader;
+use super::super::draw_wait;
 use super::super::cold_evict::{STATE_EMPTY, STATE_EVICTING, STATE_READY, STATE_REFUSED};
 use super::{COUNTS, MADE_US, layout_with_sets};
 
@@ -45,6 +46,9 @@ pub(super) struct Slot {
     gave_up: AtomicBool,
     /// A bind of a draw made once outlived its wait (`super::super::bind_wait`).
     pub(super) bind_waited: AtomicBool,
+    /// The warm book holds it: a cached make, which a submission waits for (`super::super::draw_wait`), and how long they did (us).
+    pub(super) known: AtomicBool,
+    draw_waited_us: AtomicU64,
     /// A fast-linked pipeline's optimised relink (`super::super::linked::relinks`),
     /// bound instead once it is made. The fast one stays in `live`: lists
     /// already recorded name it.
@@ -285,7 +289,31 @@ impl Slot {
     /// submitting thread in this wait at both `--stacks-at 42,52`, `pipeline-0`
     /// inside `create_compute_pipelines`).
     pub(super) fn wait(&self) {
+        if self.known.load(Ordering::Acquire) && self.started.load(Ordering::Acquire) && self.wait_shared(draw_wait::share()) {
+            return;
+        }
         self.wait_for_mode(wait_limit(), queued_wait());
+    }
+
+    /// Waits for a cached make, queued or not, out of the frame's share. `true`: it waited, or did in an earlier frame for as long as one may.
+    fn wait_shared(&self, share: &draw_wait::Share) -> bool {
+        let spent = std::time::Duration::from_micros(self.draw_waited_us.load(Ordering::Acquire));
+        let Some(limit) = share.left(crate::frame::current(), std::time::Instant::now(), spent) else { return false };
+        if limit.is_zero() {
+            return true;
+        }
+        // A worker takes the job with the most dropped draws first.
+        self.blocked.fetch_max(super::super::async_queue::MAX_URGENCY, Ordering::Relaxed);
+        let _budget = crate::counters::time(crate::counters::Stage::PipeWait);
+        let began = std::time::Instant::now();
+        let mut done = self.done.lock();
+        while !*done && !self.finished.wait_until(&mut done, began + limit).timed_out() {}
+        let made = *done;
+        drop(done);
+        let took = began.elapsed();
+        self.draw_waited_us.fetch_add(took.as_micros() as u64, Ordering::AcqRel);
+        share.spent(took, made);
+        true
     }
 
     /// A worker takes the compile up (`true`), or it goes back to a queue

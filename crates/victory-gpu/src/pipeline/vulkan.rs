@@ -534,6 +534,7 @@ fn bind_or_queue_plain(
                 let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                 // In the warm book: a cache hit another lane may borrow (`lane_borrow`).
                 let cheap = super::known_hot::graphics(&shaders, &color, depth, topology, &elements, dual);
+                slot.known.store(cheap, Ordering::Release);
                 let slot_job = slot.clone();
                 let initial_lane = if non_mesh {
                     super::async_make::Lane::FastGraphics

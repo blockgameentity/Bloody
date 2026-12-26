@@ -470,6 +470,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **A dispatch the title makes once must not be lost (2026-12-25, fixed; the slab heads).** `cold_evict` dropped idle compute pipelines and the reload lost the next head's only
   dispatch. Used ones are now kept, and a compute bind waits up to `VICTORY_COMPUTE_BIND_WAIT_MS` (400); `compute_bind_wait.late` must be 0 on a warm cache. For "written once, wrong for good"
   use `VICTORY_OUT_WITNESS=<hash>` first. `docs/status/lost-dispatch-2026-12-25.md`.
+- **Draws lost on a warm cache (2026-12-26, CPU-proved only, not loaded yet; both default on, runtime, no warm).** `VICTORY_DRAW_BIND_WAIT_MS` (50, `0` = old): the submissions of a frame may wait
+  that long together (or a tenth of the frame before, at most 400 ms) for graphics pipelines of the warm book, queued ones too; read `draw_bind_wait.{made,late,longest_us,no_share}`. `VICTORY_SHADOW_ARGS_REPAIR`
+  (`=0` = old): indirect arguments recorded before their range moved into VRAM are read from there; bad records `0xf2ede8e3 e6e1fcf7 faf5f0eb` are our own edge poison. Read
+  `vram_shadow.args.repaired`. `docs/status/late-pipelines-args-2026-12-26.md`.
 - **Guarded memory is never freed by its last owner (2026-12-25): dropped while the guard table lists it, it goes back to the retired list (`remap.orphans`).** Used graphics
   pipelines are kept too (`VICTORY_PIPELINE_KEEP_USED`). `docs/status/orphan-memory-2026-12-25.md`.
 - **Draws inside a pass overlap; the first draw behind a pass open pays its whole latency (2026-12-26, read from the w336 marks).** 40-60 us for a shadow or G-buffer pass's first
@@ -818,7 +822,7 @@ writes `probes`, `disasm`, `calls_tail`, `stall_kind` to `report.json`.
 ### The standard load: `scripts/load`
 
 Use `scripts/load <name> [VAR=value ...] [-- soak flags]` for a normal game load instead of typing the soak line (2026-12-22; it
-replaces per-session scratch scripts that were lost on reboot). It holds the switches every w2xx run used (since 2026-12-26 also `VICTORY_DROP_HOST_AVAIL_MIB=12288`: files read once leave the page cache while under 12 GiB are available), so runs stay
+replaces per-session scratch scripts that were lost on reboot). It holds the switches every w2xx run used (since 2026-12-26 without `VICTORY_STORE_PREFETCH_MAX_PSS_MIB=1536`, which kept the boot prefetch from importing anything: about +1.2 GiB of host memory early; and also `VICTORY_DROP_HOST_AVAIL_MIB=12288`: files read once leave the page cache while under 12 GiB are available), so runs stay
 comparable; waits until the machine is quiet (>= 14 GiB, load < 14, no compiler); prints the score lines. When other programs took over 20 % of the P cores or the kernel stopped threads over 5,000 times to free memory, it prints `whole-run means VOID` if at least 5 scene windows are clean (compare only those, with `--vs`), else `SPEED VOID` (compare nothing). `--warm` first warms
 with the load's own environment, overrides included, which a hand-started `scripts/warmd` got wrong on 2026-12-16. `--dry` prints
 the commands. Since 2026-12-26 it sets `VICTORY_SHADOW_AUDIT_EVERY=0`: the audit of the named kernels' views cost 8-15 us a hair-solver dispatch on the title's

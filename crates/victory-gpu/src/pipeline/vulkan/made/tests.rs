@@ -177,3 +177,37 @@ fn the_last_attempt_is_final() {
     assert!(!super::super::super::driver_retry::pending(), "the flag is consumed");
     super::super::super::driver_gate::reset_for_tests();
 }
+
+/// w355: a cached make stood in a queue longer than the grace of 0.5 ms and its draws were dropped.
+#[test]
+fn a_queued_cached_make_is_waited_for_out_of_the_frames_share() {
+    let _serial = crate::test_serial::lock();
+    let share = super::draw_wait::Share::new(std::time::Duration::from_secs(20));
+    let slot = Arc::new(Slot::default());
+    slot.started.store(true, Ordering::Release);
+    let complete = slot.completion();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(complete);
+    });
+    let at = std::time::Instant::now();
+    assert!(slot.wait_shared(&share));
+    assert!(*slot.done.lock() && at.elapsed() < std::time::Duration::from_secs(10));
+    assert!(slot.blocked.load(Ordering::Relaxed) >= super::super::super::async_queue::MAX_URGENCY, "it goes to the front of its queue");
+    worker.join().unwrap();
+}
+
+#[test]
+fn a_cached_make_that_does_not_come_costs_one_share_and_no_more() {
+    let _serial = crate::test_serial::lock();
+    let limit = std::time::Duration::from_millis(20);
+    let share = super::draw_wait::Share::new(limit);
+    let slot = Slot::default();
+    slot.started.store(true, Ordering::Release);
+    assert!(slot.wait_shared(&share));
+    assert!(!slot.gave_up.load(Ordering::Acquire));
+    crate::frame::test_advance();
+    let again = std::time::Instant::now();
+    assert!(slot.wait_shared(&share), "it had its time: not the old wait either");
+    assert!(again.elapsed() < limit / 2, "took {:?}", again.elapsed());
+}

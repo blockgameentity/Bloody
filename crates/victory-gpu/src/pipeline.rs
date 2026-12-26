@@ -481,6 +481,7 @@ pub(crate) mod unwind;
 mod waited_book;
 mod hot_translate;
 mod bind_wait;
+mod draw_wait;
 mod integer_inputs;
 pub(crate) mod giant_permit;
 mod giant_probe;
