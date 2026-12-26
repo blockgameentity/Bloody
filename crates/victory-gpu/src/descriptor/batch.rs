@@ -99,23 +99,24 @@ fn init_enabled(state: &std::sync::atomic::AtomicU8) -> bool {
 /// Records, resolved at most this many at a time (a table walk stops and asks again past it).
 pub(crate) const CHUNK: usize = 32;
 
-/// [`Slim`] of the view each record names, `None` for a record that names none, in order.
-pub(crate) fn slim_records(words: &[[u32; 3]], out: &mut smallvec::SmallVec<[Option<Slim>; CHUNK]>) {
-    slim_records_with(enabled(), words, out);
-}
+/// The shared lock of [`VIEWS`].
+pub(super) type Held = parking_lot::MappedRwLockReadGuard<'static, Views>;
 
-fn slim_records_with(batch: bool, words: &[[u32; 3]], out: &mut smallvec::SmallVec<[Option<Slim>; CHUNK]>) {
+/// [`Slim`] of the view each record names, `None` for a record that names none, in order. With `batch`, the resources
+/// the answers name cannot be freed while the returned lock is held (`live`); without, nothing holds them.
+#[must_use]
+pub(super) fn slim_records_with(batch: bool, words: &[[u32; 3]], out: &mut smallvec::SmallVec<[Option<Slim>; CHUNK]>) -> Option<Held> {
     out.clear();
     if words.is_empty() {
-        return;
+        return None;
     }
     if !batch {
         out.extend(words.iter().map(|&w| view_of_record(w).as_ref().map(slim_of)));
-        return;
+        return None;
     }
     // The lock is taken on the first record that needs the table and held to the end: nothing
     // in the loop takes another lock.
-    let mut views: Option<parking_lot::MappedRwLockReadGuard<'static, Views>> = None;
+    let mut views: Option<Held> = None;
     for w in words {
         out.push(if w[0] != VIEW_TAG {
             None
@@ -130,6 +131,7 @@ fn slim_records_with(batch: bool, words: &[[u32; 3]], out: &mut smallvec::SmallV
             }
         });
     }
+    views
 }
 
 #[cfg(test)]
@@ -172,8 +174,8 @@ mod tests {
         words.push([VIEW_TAG, 5, 3 << KIND_SHIFT | 1]);
         let mut a: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
         let mut b: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
-        slim_records_with(true, &words, &mut a);
-        slim_records_with(false, &words, &mut b);
+        drop(slim_records_with(true, &words, &mut a));
+        drop(slim_records_with(false, &words, &mut b));
         assert_eq!(a, b);
         assert_eq!(a[0], Some(Slim::Unordered(r1, r2)));
         assert_eq!(a[1], Some(Slim::Shader(0x3000)));

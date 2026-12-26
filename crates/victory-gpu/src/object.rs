@@ -193,8 +193,20 @@ pub(crate) fn hand_out<T>(
     answer(kind, iid, Some(Box::into_raw(object).cast()), out)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called with an object whose last reference went, just before its `Box` is made again.
+    pub(crate) static BEFORE_BOX: std::cell::Cell<Option<fn(usize)>> = const { std::cell::Cell::new(None) };
+}
+
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_after::<T>(this, |_| {})
+}
+
+/// [`release_boxed`] that calls `before` when the last reference went, while the object is still whole and shared:
+/// what other threads find the object by must go there, not in `Drop`, which runs under an exclusive `Box`.
+pub(crate) fn release_boxed_after<T>(this: This, before: impl FnOnce(This)) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
@@ -208,6 +220,11 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
                 while let Some((&key, _)) = data.range(keys.clone()).next() {
                     data.remove(&key);
                 }
+            }
+            before(this);
+            #[cfg(test)]
+            if let Some(look) = BEFORE_BOX.get() {
+                look(address);
             }
             // SAFETY: that was the last reference to a `Box<T>`.
             drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });

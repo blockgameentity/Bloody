@@ -216,7 +216,7 @@ pub(super) fn commit_slice(start: u64, count: u32, step: u64, results: &[Stamped
 fn buffer_of_slot(slot_addr: u64) -> Result<([u32; 3], crate::descriptor::View, u64, u32, u32), bool> {
     use crate::descriptor::View;
     let words = crate::descriptor::record_at(slot_addr).ok_or(true)?;
-    let view = crate::descriptor::view_of_record(words).ok_or(true)?;
+    let (view, [buffer, _]) = crate::descriptor::live::view_and_buffers_of_record(words).ok_or(true)?;
     let (target, bytes, stride) = match view {
         View::Constant(buf, size) => (buf, size, crate::list::stamp_view::cbv_stride()),
         View::Placed(unordered, res_words, desc) if res_words[0] == 1 => {
@@ -232,8 +232,8 @@ fn buffer_of_slot(slot_addr: u64) -> Result<([u32; 3], crate::descriptor::View, 
                 (buf, total_sz as u32, 0)
             }
         }
-        View::Shader(res, desc) => resource_window(res, desc.as_ref(), false).ok_or(false)?,
-        View::Unordered(res, _, desc) => resource_window(res, desc.as_ref(), true).ok_or(false)?,
+        View::Shader(_, desc) => resource_window(buffer, desc.as_ref(), false).ok_or(false)?,
+        View::Unordered(_, _, desc) => resource_window(buffer, desc.as_ref(), true).ok_or(false)?,
         _ => return Err(false),
     };
     if target < 0x10000 {
@@ -242,15 +242,15 @@ fn buffer_of_slot(slot_addr: u64) -> Result<([u32; 3], crate::descriptor::View, 
     Ok((words, view, target, bytes, stride))
 }
 
-/// The window of buffer resource `res` that `desc` views (all of it without one).
-fn resource_window(res: usize, desc: Option<&[u32; 10]>, unordered: bool) -> Option<(u64, u32, u32)> {
-    let (ptr, sz) = crate::resource::buffer_bytes(res as crate::list::This)?;
+/// The window of a resource's `buffer` that `desc` views (all of it without one).
+fn resource_window(buffer: Option<(u64, u64)>, desc: Option<&[u32; 10]>, unordered: bool) -> Option<(u64, u32, u32)> {
+    let (ptr, sz) = buffer?;
     Some(match desc {
         Some(d) => {
             let (off, vsz, stride) = crate::list::stamp_view::buffer_view_window(unordered, d, sz);
-            ((ptr as u64).wrapping_add(off), vsz, stride)
+            (ptr.wrapping_add(off), vsz, stride)
         }
-        None => (ptr as u64, sz.min(u64::from(u32::MAX)) as u32, 0),
+        None => (ptr, sz.min(u64::from(u32::MAX)) as u32, 0),
     })
 }
 

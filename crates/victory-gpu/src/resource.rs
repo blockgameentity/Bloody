@@ -3787,7 +3787,8 @@ pub(crate) fn buffer_address(this: This) -> Option<u64> {
     buffer_bytes(this).map(|(data, _)| data as u64)
 }
 
-/// A buffer's host memory and size; `None` for textures.
+/// A buffer's host memory and size; `None` for textures. `this` must be held by the caller: for a resource a view
+/// names, ask `descriptor::live`.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
@@ -3842,15 +3843,15 @@ fn hand_out_resource(
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
-impl Drop for Resource {
-    fn drop(&mut self) {
-        let key = std::ptr::from_ref::<Resource>(self) as usize;
-        // A `tex-prep` worker making this texture finishes first, and none starts.
-        crate::target::prep::dying(key);
-        crate::target::retire_resource(key);
-        crate::descriptor::forget(key);
-        crate::target::prep::dead(key);
-    }
+/// The last reference to a resource went: what names it lets go of it, before it is an exclusive `Box` again
+/// (not `Drop`: `descriptor::live` reads a resource under the lock `forget` takes).
+fn before_free(this: This) {
+    let key = this as usize;
+    // A `tex-prep` worker making this texture finishes first, and none starts.
+    crate::target::prep::dying(key);
+    crate::target::retire_resource(key);
+    crate::descriptor::forget(key);
+    crate::target::prep::dead(key);
 }
 
 
@@ -4074,7 +4075,7 @@ extern "win64" fn resource_query(this: This, iid: *const Iid, out: *mut This) ->
     )
 }
 extern "win64" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_after::<Resource>(this, before_free)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
@@ -4292,7 +4293,7 @@ mod linux_tests {
         assert_eq!(
             crate::target::memory_changed(addr, addr + 0x1000),
             0,
-            "Resource::drop on Linux must retire target state"
+            "the last release must retire target state"
         );
     }
 }

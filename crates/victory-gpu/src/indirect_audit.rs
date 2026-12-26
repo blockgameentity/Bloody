@@ -346,14 +346,14 @@ fn push_table_addrs(table_host: u64, out: &mut Vec<(u64, u64)>) {
     let Some(end) = crate::resource::readable_end(table_host) else { return };
     let max_slots = ((end.saturating_sub(table_host)) / 32).min(16);
     for i in 0..max_slots {
-        let Some(view) = crate::descriptor::view(table_host + i * 32) else { continue };
+        let Some((view, [buffer, counter])) = crate::descriptor::live::view_and_buffers(table_host + i * 32) else { continue };
         match view {
-            View::Unordered(res, counter, _) => {
-                if let Some(a) = crate::resource::buffer_address(res as _) { out.push((a, 64 * 1024)); }
-                if counter != 0 && let Some(c) = crate::resource::buffer_address(counter as _) { out.push((c, 4096)); }
+            View::Unordered(..) => {
+                if let Some((a, _)) = buffer { out.push((a, 64 * 1024)); }
+                if let Some((c, _)) = counter { out.push((c, 4096)); }
             }
-            View::Shader(res, _) => {
-                if let Some(a) = crate::resource::buffer_address(res as _) { out.push((a, 64 * 1024)); }
+            View::Shader(..) => {
+                if let Some((a, _)) = buffer { out.push((a, 64 * 1024)); }
             }
             View::Constant(buf, sz) => out.push((buf, u64::from(sz))),
             View::Placed(_, res_words, desc) if res_words[0] == 1 && desc[1] == 1 => {

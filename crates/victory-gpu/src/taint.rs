@@ -325,6 +325,7 @@ impl Roots {
 /// Most bytes tainted behind a raw root address.
 pub(crate) const RAW_SPAN: u64 = 16 << 20;
 
+/// The caller keeps `r` alive (`descriptor::live`).
 fn buffer_of(r: usize) -> Option<(u64, u64)> {
     (r != 0).then(|| crate::resource::buffer_bytes(r as _)).flatten().map(|(d, s)| (d as u64, s))
 }
@@ -352,12 +353,12 @@ fn roots_of_each(list: usize, compute: bool) -> Roots {
         let Some(end) = crate::resource::readable_end(addr) else { continue };
         let mut any_view = false;
         for i in 0..(end.saturating_sub(addr) / 32).min(16) {
-            let Some(view) = crate::descriptor::view(addr + i * 32) else { continue };
+            let Some((view, bufs)) = crate::descriptor::live::view_and_buffers(addr + i * 32) else { continue };
             any_view = true;
             match view {
                 View::Unordered(res, counter, _) => {
-                    for r in [res, counter] {
-                        if let Some(b) = buffer_of(r) {
+                    for (r, buf) in [res, counter].into_iter().zip(bufs) {
+                        if let Some(b) = buf {
                             out.uav.push(b);
                             out.tables.push(b);
                         } else if r != 0 {
@@ -365,7 +366,7 @@ fn roots_of_each(list: usize, compute: bool) -> Roots {
                         }
                     }
                 }
-                View::Shader(res, _) => out.tables.extend(buffer_of(res)),
+                View::Shader(..) => out.tables.extend(bufs[0]),
                 View::Constant(buf, size) if buf >= 0x10000 => out.tables.push((buf, u64::from(size))),
                 View::Placed(true, res, d) => {
                     let base = u64::from(d[10]) | u64::from(d[11]) << 32;
@@ -457,15 +458,9 @@ fn extra_compute_uavs_each(list: usize) -> Vec<(u64, u64)> {
                 }
                 break;
             }
-            match crate::descriptor::view_of_record(words) {
-                Some(View::Unordered(res, counter, _)) => {
-                    for r in [res, counter] {
-                        if let Some(b) = buffer_of(r) {
-                            out.push(b);
-                        }
-                    }
-                }
-                Some(View::Placed(true, res, d)) => {
+            match crate::descriptor::live::view_and_buffers_of_record(words) {
+                Some((View::Unordered(..), bufs)) => out.extend(bufs.into_iter().flatten()),
+                Some((View::Placed(true, res, d), _)) => {
                     let base = u64::from(d[10]) | u64::from(d[11]) << 32;
                     if res[0] == 1 && base >= 0x10000 {
                         out.push((base, (u64::from(res[4]) | u64::from(res[5]) << 32).max(1)));
@@ -684,6 +679,7 @@ pub(crate) fn with_dispatch_writes<R>(list: usize, f: impl FnOnce(Option<&[(u64,
 /// What a compute dispatch of `list` may write, for the clamp planner's hint
 /// (`VICTORY_DISPATCH_BARRIERS=precise`): the buffers of its table UAVs and the import windows
 /// of its root UAVs. `None` when nothing could be resolved (the caller says "unknown").
+#[cfg(test)]
 pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
     with_dispatch_writes(list, |r| r.map(|s| s.to_vec()))
 }

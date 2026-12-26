@@ -53,9 +53,8 @@ pub(super) fn audit(
             Some(crate::descriptor::View::Placed(_, _, d)) => {
                 (Some(u64::from(d[10]) | (u64::from(d[11]) << 32)), 0)
             }
-            Some(crate::descriptor::View::Unordered(res, _, desc))
-            | Some(crate::descriptor::View::Shader(res, desc)) => (
-                crate::resource::buffer_bytes(*res as crate::object::This).map(|(p, _)| p as u64),
+            Some(v @ (crate::descriptor::View::Unordered(_, _, desc) | crate::descriptor::View::Shader(_, desc))) => (
+                crate::descriptor::live::buffers_of(v)[0].map(|(p, _)| p),
                 desc.map_or(0, |w| w[5]),
             ),
             _ => (None, 0),

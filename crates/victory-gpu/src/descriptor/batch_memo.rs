@@ -1,5 +1,5 @@
 //! The views a dispatch hook's table walk meets again and again, remembered per thread
-//! (`VICTORY_VIEW_MEMO`, default on, `=0` = [`slim_records`] and a resource read per slot, as before).
+//! (`VICTORY_VIEW_MEMO`, default on, `=0` = [`slim_records_with`] and a resource read per slot, as before).
 //!
 //! A walk of a root table (`taint::walk`) resolves each kind-0 record (a view of a resource) in the
 //! shared [`VIEWS`] list (one read of a lock line the five Subrender job threads share, then a 120-byte
@@ -10,13 +10,13 @@
 //! the answer was made: a resource release (`forget`) bumps that count under the write lock of [`VIEWS`],
 //! before it can be seen, and an entry reused by another view has another generation, so another key.
 //! The count is read before the lookup, so a free that lands in between leaves a memo that no longer
-//! matches. Constant and placed records name their view whole and are resolved as [`slim_records`] does.
+//! matches. Constant and placed records name their view whole and are resolved as [`slim_records_with`] does.
 
 use std::cell::RefCell;
 
 use smallvec::SmallVec;
 
-use super::batch::{CHUNK, Slim, slim_of, slim_records};
+use super::batch::{CHUNK, Slim, slim_of, slim_records_with};
 use super::*;
 
 /// What `buffer_of` answers for the resources of a [`Slim`]: `[resource, counter]` for a UAV, `[resource, None]`
@@ -139,7 +139,8 @@ pub(crate) fn kind0_entry(w: &[u32; 3]) -> Option<u32> {
 }
 
 /// [`Slim`] of each record and what `bufs_of` says of it, `None` for a record that names no view; the
-/// same answers as [`slim_records`] followed by `bufs_of` of each, whichever way [`enabled`] says.
+/// same answers as [`slim_records_with`] followed by `bufs_of` of each, whichever way [`enabled`] says.
+/// `bufs_of` runs under the lock of [`VIEWS`], so it may read the resources it is given; it must take no lock.
 pub(crate) fn resolve_records(words: &[[u32; 3]], out: &mut SmallVec<[Option<(Slim, Bufs)>; CHUNK]>, bufs_of: impl Fn(&Slim) -> Bufs) {
     resolve_records_with(enabled(), words, out, bufs_of);
 }
@@ -223,7 +224,8 @@ pub(crate) fn resolve_records_each_with(
     }
     if !memo || !super::batch::enabled() {
         let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
-        slim_records(words, &mut slim);
+        // Held until `bufs_of` has read the resources: a release waits for it.
+        let _held = slim_records_with(true, words, &mut slim);
         for s in slim {
             f(s.map(|s| (s, bufs_of(&s))));
         }
@@ -248,7 +250,8 @@ pub(crate) fn resolve_records_with(
     }
     if !memo || !super::batch::enabled() {
         let mut slim: SmallVec<[Option<Slim>; CHUNK]> = SmallVec::new();
-        slim_records(words, &mut slim);
+        // Held until `bufs_of` has read the resources: a release waits for it.
+        let _held = slim_records_with(true, words, &mut slim);
         out.extend(slim.into_iter().map(|s| s.map(|s| (s, bufs_of(&s)))));
         return;
     }

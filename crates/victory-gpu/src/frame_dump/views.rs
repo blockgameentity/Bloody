@@ -80,12 +80,12 @@ pub(crate) fn host_and_full(view: Option<View>) -> (Option<u64>, Option<u64>) {
                 (Some(buf), Some(total))
             }
         }
-        Some(View::Shader(res, d)) | Some(View::Unordered(res, _, d)) => {
-            match (crate::resource::buffer_bytes(res as crate::object::This), d) {
+        Some(View::Shader(_, d) | View::Unordered(_, _, d)) => {
+            match (view.as_ref().and_then(|v| crate::descriptor::live::buffers_of(v)[0]), d) {
                 (Some((p, sz)), Some(d)) if d[1] == 1 => {
-                    buffer_window(p as u64, sz, matches!(view, Some(View::Unordered(..))), &d)
+                    buffer_window(p, sz, matches!(view, Some(View::Unordered(..))), &d)
                 }
-                (Some((p, sz)), _) => (Some(p as u64), Some(sz)),
+                (Some((p, sz)), _) => (Some(p), Some(sz)),
                 (None, _) => (None, None),
             }
         }

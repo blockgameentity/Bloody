@@ -339,9 +339,9 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     let _stamp = crate::counters::time(crate::counters::Stage::Stamp);
     let mut memo = super::stamp_memo::Fill::begin(words);
     let decode = crate::counters::time(crate::counters::Stage::ViewDecode);
-    let decoded = crate::descriptor::view_of_record(words);
+    let decoded = crate::descriptor::live::view_and_buffers_of_record(words);
     decode.done();
-    let Some(view) = decoded else {
+    let Some((view, [buffer, _])) = decoded else {
         return if expected.is_some() { Stamp::Done } else { Stamp::Nothing };
     };
     super::stamp_cbv::note_whole_placed(&view);
@@ -357,24 +357,24 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
                 ((buf != 0).then_some(buf), total_sz as u32, 0)
             }
         }
-        View::Shader(res, desc) => match crate::resource::buffer_bytes(res as super::This) {
+        View::Shader(_, desc) => match buffer {
             Some((ptr, sz)) => {
                 if let Some(d) = desc {
                     let (off, vsz, stride) = buffer_view_window(false, &d, sz);
-                    (Some((ptr as u64).wrapping_add(off)), vsz, stride)
+                    (Some(ptr.wrapping_add(off)), vsz, stride)
                 } else {
-                    (Some(ptr as u64), sz.min(u64::from(u32::MAX)) as u32, 0)
+                    (Some(ptr), sz.min(u64::from(u32::MAX)) as u32, 0)
                 }
             }
             None => (None, 0, 0),
         },
-        View::Unordered(res, _, desc) => match crate::resource::buffer_bytes(res as super::This) {
+        View::Unordered(_, _, desc) => match buffer {
             Some((ptr, sz)) => {
                 if let Some(d) = desc {
                     let (off, vsz, stride) = buffer_view_window(true, &d, sz);
-                    (Some((ptr as u64).wrapping_add(off)), vsz, stride)
+                    (Some(ptr.wrapping_add(off)), vsz, stride)
                 } else {
-                    (Some(ptr as u64), sz.min(u64::from(u32::MAX)) as u32, 0)
+                    (Some(ptr), sz.min(u64::from(u32::MAX)) as u32, 0)
                 }
             }
             None => (None, 0, 0),

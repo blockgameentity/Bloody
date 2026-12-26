@@ -4,6 +4,22 @@
 use super::*;
 use crate::object::slot;
 
+/// The title calls 0x230 with the range in xmm1 and xmm2 (`+0x33390`); older lists have it at 0x220.
+#[test]
+fn depth_bounds_stand_at_the_title_s_slot_and_are_counted() {
+    let _serial = crate::test_serial::lock();
+    let read = |name: &str| crate::pipeline::depth_census::counts().into_iter().find(|(n, _)| n == name).unwrap().1;
+    for (newer, offset) in [(false, 0x220), (true, 0x230)] {
+        // SAFETY: the slot holds a method of this signature.
+        let method: extern "win64" fn(This, f32, f32) = unsafe { std::mem::transmute(list_table(newer)[offset / 8]) };
+        let before = [read("depth_census.bounds_calls"), read("depth_census.bounds_calls_narrow")];
+        method(std::ptr::null(), 0.0, 1.0);
+        method(std::ptr::null(), 0.25, 1.0);
+        assert_eq!(read("depth_census.bounds_calls") - before[0], 2);
+        assert_eq!(read("depth_census.bounds_calls_narrow") - before[1], 1);
+    }
+}
+
 #[test]
 fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
     let _serial = crate::test_serial::lock();

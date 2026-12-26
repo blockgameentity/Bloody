@@ -102,10 +102,6 @@ pub(crate) fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
-fn buffer_of(r: usize) -> Option<Range> {
-    (r != 0).then(|| crate::resource::buffer_bytes(r as _)).flatten().map(|(d, s)| (d as u64, s))
-}
-
 /// The access of the dispatch `list` is about to record; `args` is an indirect record's address
 /// (`None`: a direct dispatch). `None` when anything cannot be placed.
 pub(crate) fn access(list: usize, prog: Prog, args: Option<u64>) -> Option<Access> {
@@ -144,7 +140,7 @@ fn resolve(list: usize, prog: Prog, args: Option<u64>) -> Result<Access, Bail> {
         let mut any_view = false;
         for i in 0..slots {
             let at = addr + i * 32;
-            let Some(view) = crate::descriptor::view(at) else {
+            let Some((view, bufs)) = crate::descriptor::live::view_and_buffers(at) else {
                 // A record of a view that is gone: the program may read it.
                 if crate::descriptor::record_at(at).is_some() {
                     return Err(Bail::DeadView);
@@ -158,10 +154,10 @@ fn resolve(list: usize, prog: Prog, args: Option<u64>) -> Result<Access, Bail> {
                         reads.push((buf, u64::from(size)));
                     }
                 }
-                View::Shader(res, _) => reads.extend(buffer_of(res)),
+                View::Shader(..) => reads.extend(bufs[0]),
                 View::Unordered(res, counter, _) => {
-                    for r in [res, counter] {
-                        match buffer_of(r) {
+                    for (r, buf) in [res, counter].into_iter().zip(bufs) {
+                        match buf {
                             Some(b) => writes.push(b),
                             None if r != 0 => return Err(Bail::TextureUav),
                             None => {}

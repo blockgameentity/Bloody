@@ -74,20 +74,20 @@ fn watch(label: &str, params: &[(u32, u64)]) {
         let Some(end) = crate::resource::readable_end(table) else { continue };
         for slot in 0..(end.saturating_sub(table) / 32).min(16) {
             let at = table + slot * 32;
-            let Some(view) = crate::descriptor::view(at) else { continue };
-            let (kind, r) = match view {
-                View::Unordered(r, _, _) => ("uav", r),
-                View::Shader(r, _) => ("srv", r),
+            let Some((view, [buffer, _])) = crate::descriptor::live::view_and_buffers(at) else { continue };
+            let kind = match view {
+                View::Unordered(..) => "uav",
+                View::Shader(..) => "srv",
                 _ => continue,
             };
-            let Some((data, size)) = crate::resource::buffer_bytes(r as _) else { continue };
+            let Some((data, size)) = buffer else { continue };
             for &va in watched() {
-                if covers(data as u64, size, va) {
+                if covers(data, size, va) {
                     N.fetch_add(1, Relaxed);
                     tracing::info!(
                         "args watch: {label} frame={} root {root} slot {slot} {kind} holds {va:#x} (view {:#x}+{size:#x})",
                         crate::frame::current(),
-                        data as u64
+                        data
                     );
                 }
             }
@@ -112,10 +112,10 @@ pub(crate) fn dispatch(label: &str, params: &[(u32, u64)]) {
         let Some(end) = crate::resource::readable_end(table) else { continue };
         for slot in 0..(end.saturating_sub(table) / 32).min(16) {
             let at = table + slot * 32;
-            let Some(view) = crate::descriptor::view(at) else { continue };
+            let Some((view, [buffer, _])) = crate::descriptor::live::view_and_buffers(at) else { continue };
             let (kind, device) = match view {
-                View::Unordered(r, _, _) => ("uav", crate::resource::buffer_address(r as _)),
-                View::Shader(r, _) => ("srv", crate::resource::buffer_address(r as _)),
+                View::Unordered(..) => ("uav", buffer.map(|(a, _)| a)),
+                View::Shader(..) => ("srv", buffer.map(|(a, _)| a)),
                 View::Constant(a, _) => ("cbv", Some(a)),
                 View::Placed(..) => ("placed", None),
                 _ => continue,

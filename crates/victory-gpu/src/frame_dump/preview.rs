@@ -290,15 +290,13 @@ pub(super) fn audit_material_chain(
             if let Some(Slot4Value::Constants([_, mat_off])) = rc4
                 && mat_off != 0
             {
-                let view = crate::descriptor::view(r012[0] + 2752);
+                let view = crate::descriptor::live::view_and_buffers(r012[0] + 2752);
                 let host_base = match view {
-                    Some(crate::descriptor::View::Placed(_, _, d)) => {
+                    Some((crate::descriptor::View::Placed(_, _, d), _)) => {
                         Some(u64::from(d[10]) | (u64::from(d[11]) << 32))
                     }
-                    Some(crate::descriptor::View::Shader(res, _)) => {
-                        crate::resource::buffer_bytes(res as crate::object::This).map(|(p, _)| p as u64)
-                    }
-                    Some(crate::descriptor::View::Constant(buf, _)) => Some(buf),
+                    Some((crate::descriptor::View::Shader(..), [buffer, _])) => buffer.map(|(p, _)| p),
+                    Some((crate::descriptor::View::Constant(buf, _), _)) => Some(buf),
                     _ => None,
                 };
                 if let Some(base) = host_base {
@@ -352,11 +350,10 @@ pub(super) fn audit_material_chain(
                         w[0], w[1], w[2], w[3],
                     ));
                 }
-            } else if let Some(crate::descriptor::View::Shader(res, _)) = crate::descriptor::view(r012[0] + 672)
-                && let Some((p, _)) = crate::resource::buffer_bytes(res as crate::object::This)
-                && let Some(w) = read_u32s_checked(p as u64, 4)
+            } else if let Some((crate::descriptor::View::Shader(..), [Some((host, _)), _])) =
+                crate::descriptor::live::view_and_buffers(r012[0] + 672)
+                && let Some(w) = read_u32s_checked(host, 4)
             {
-                let host = p as u64;
                 out.push_str(&format!(
                     "    tl.r0+672@{host:#x}: f32=[{:.6}, {:.6}, {:.6}, {:.6}] hex=[{:08x} {:08x} {:08x} {:08x}]\n",
                     f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]), f32::from_bits(w[3]),

@@ -46,6 +46,7 @@ pub(crate) fn waited(which: usize, started: std::time::Instant) -> u64 {
 pub(crate) mod batch;
 pub(crate) mod batch_memo;
 pub(crate) mod batch_memo_blood;
+pub(crate) mod live;
 mod shape_cache;
 mod entry_cache;
 #[cfg(test)]
@@ -978,7 +979,8 @@ pub(crate) fn names_table_entry(handle: u64) -> bool {
     words[0] == VIEW_TAG && words[2] >> KIND_SHIFT == 0
 }
 
-/// The view recorded at `handle`, if one is (and its resource is alive).
+/// The view recorded at `handle`, if one is (and its resource is alive). The resource may be freed as soon as
+/// this returns: to read its buffer ask [`live::view_and_buffers`].
 pub(crate) fn view(handle: u64) -> Option<View> {
     record_at(handle).and_then(view_of_record)
 }
@@ -1453,6 +1455,22 @@ mod tests {
 
 
     #[test]
+    fn a_placed_sampler_heap_names_the_titles_memory() {
+        let _serial = crate::test_serial::lock();
+        let mut mem = vec![0u64; 2 * 100];
+        let at = mem.as_mut_ptr() as u64;
+        let desc = HeapDesc { kind: SAMPLERS, count: 100, flags: SHADER_VISIBLE, nodes: 0 };
+        let mut h = std::ptr::null();
+        assert_eq!(create(desc, Placement { address: at, size: 1600 }, &mut h), S_OK);
+        assert_eq!(sampler_heap_of(h), Some(SamplerHeap::Placed { start: at, bytes: 1600 }));
+        release(h);
+        assert_eq!(create(HeapDesc { flags: 0, ..desc }, Placement { address: at, size: 1600 }, &mut h), S_OK);
+        assert_eq!(sampler_heap_of(h), None, "not shader visible");
+        release(h);
+        assert_eq!(sampler_heap_of(std::ptr::null()), None);
+    }
+
+    #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let _serial = crate::test_serial::lock();
         let null = std::ptr::null();
@@ -1906,4 +1924,44 @@ pub(crate) fn view_heap_of(this: This) -> Option<(u64, u32, u64)> {
     let visible = heap.desc.flags & SHADER_VISIBLE != 0 && heap.desc.kind == VIEWS_KIND;
     let step = increment(heap.desc.kind)?;
     visible.then_some((heap.start, heap.desc.count, u64::from(step)))
+}
+
+/// Where a shader-visible sampler heap's descriptors are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SamplerHeap {
+    /// In a mirror of ours: the device address of the first one, fixed for the heap's life.
+    Ours(u64),
+    /// In memory of ours the device cannot address (no mirror could be made).
+    Unmirrored,
+    /// In the title's own memory: its address and size in bytes, to be imported like any other.
+    Placed { start: u64, bytes: u64 },
+}
+
+/// The shader-visible sampler heap `this` is; `None` for any other heap.
+pub(crate) fn sampler_heap_of(this: This) -> Option<SamplerHeap> {
+    if this.is_null() {
+        return None;
+    }
+    let heap = heap(this);
+    if !heap.samplers() || heap.desc.flags & SHADER_VISIBLE == 0 {
+        return None;
+    }
+    let Some(memory) = heap.memory.as_ref() else {
+        let bytes = u64::from(increment(SAMPLERS)?) * u64::from(heap.desc.count.max(1));
+        return Some(SamplerHeap::Placed { start: heap.start, bytes });
+    };
+    Some(memory.device().map_or(SamplerHeap::Unmirrored, |p| SamplerHeap::Ours(p.device_address)))
+}
+
+/// Tests elsewhere: `f` with a shader-visible sampler heap of `count` over the memory at `address`, released after it.
+#[cfg(test)]
+pub(crate) fn with_placed_sampler_heap(address: u64, count: u32, f: impl FnOnce(This)) {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let desc = HeapDesc { kind: SAMPLERS, count, flags: SHADER_VISIBLE, nodes: 0 };
+    let extended = Extended(desc, Placement { address, size: u64::from(count) * 16 });
+    let mut heap = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut heap), object::S_OK);
+    f(heap);
+    release(heap);
 }
