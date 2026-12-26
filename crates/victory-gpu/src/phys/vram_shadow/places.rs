@@ -7,11 +7,11 @@ use victory_vulkan::stream::{Command, handles};
 
 use super::args::Place;
 
-/// Whether what the command does at its place ends within `len` bytes, the length noted there (another command may have named the same place).
-pub(super) fn fits(command: &Command, len: u64) -> bool {
+/// The bytes the command names at its places, where it says so (indirect commands do not).
+pub(super) fn size(command: &Command) -> Option<u64> {
     match command {
-        Command::CopyBuffer { size, .. } | Command::BindIndexBuffer { size, .. } => *size <= len,
-        _ => true,
+        Command::CopyBuffer { size, .. } | Command::BindIndexBuffer { size, .. } => Some(*size),
+        _ => None,
     }
 }
 

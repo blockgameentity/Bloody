@@ -16,7 +16,9 @@
 //!
 //! **What stays open:** a list held longer than the look between recording and issue; a range whose lists could not be looked at for [`GIVE_UP`]
 //! moves as before (`forced`), and so does one whose seal broke twice (`unsealed`). Both must be 0. A vertex buffer bound before the move is read
-//! from the old copy once. A move *home* is not covered.
+//! from the old copy once. A move *home* is not covered. A view or a copy that reaches past an end of the range is neither noted nor counted: a list on
+//! its way uses the host copy for it once (the next one sends the shadow home). A list submitted again without a new recording is
+//! repaired in its commands only, not in its tables and root pointers (`stamp_trace::take` keeps no sample).
 //!
 //! Counters `vram_shadow.large_move.{looks,moved,forced,unsealed,backed_off,roots}` (`roots` = root pointers turned to a shadow).
 

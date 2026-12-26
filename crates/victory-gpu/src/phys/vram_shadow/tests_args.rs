@@ -10,8 +10,8 @@ fn buf(b: u64) -> handles::Buffer {
     handles::buffer(b)
 }
 
-fn notes(all: &[(Place, Range)]) -> FxHashMap<Place, Range> {
-    all.iter().copied().collect()
+fn notes(all: &[(Place, Range)]) -> FxHashMap<Place, Noted> {
+    all.iter().map(|&(p, (address, args))| (p, Noted { address, args })).collect()
 }
 
 /// The shadow over the first 32 KiB of `LIST`, 0x20 into its buffer.
@@ -132,10 +132,80 @@ fn args_walk_cost() {
     use crate::submit_walk_cost::{frame, time, unindexed};
     let indexed = frame();
     let plain = unindexed(&indexed);
-    let n: FxHashMap<Place, Range> = (0..400).map(|i| ((1 + i % 40, i / 40 * 16), (LIST + i * 16, 12))).collect();
+    let n: FxHashMap<Place, Noted> = (0..400).map(|i| ((1 + i % 40, i / 40 * 16), Noted { address: LIST + i * 16, args: 12 })).collect();
     for _ in 0..2 {
         for (name, frame) in [("argument places, every command", &plain), ("argument places, by index", &indexed)] {
             time(name, || frame.iter().for_each(|s| drop(std::hint::black_box(find(s, &n, false)))));
         }
     }
+}
+
+fn copy_to(dst: Place, size: u64) -> Command {
+    Command::CopyBuffer { src: buf(9), src_offset: 0, dst: buf(dst.0), dst_offset: dst.1, size }
+}
+
+/// A large range at `at`, looked at, with a live shadow in buffer 8 until dropped.
+struct Moved(super::super::large_move::tests::Off);
+
+fn looked_at(at: u64) -> Moved {
+    let off = super::super::large_move::tests::Off::new(false);
+    counters::look_at_large(at, 1 << 20);
+    Moved(off)
+}
+
+impl Moved {
+    fn moves(&self, at: u64) {
+        *super::super::large_move::stand_in::SHADOW.lock() = Some(((at, 1 << 20), 8, 0x9900_0000));
+    }
+}
+
+impl Drop for Moved {
+    fn drop(&mut self) {
+        let _ = &self.0;
+        *super::super::large_move::stand_in::SHADOW.lock() = None;
+    }
+}
+
+/// List 1 copies the whole range, list 2 a header onto the same place; then the range moves and both are issued.
+#[test]
+fn a_short_command_at_the_same_place_does_not_hide_a_long_one() {
+    let _serial = crate::test_serial::lock();
+    let at = 0x6c00_0000_0000;
+    let moved = looked_at(at);
+    let mut streams = [1 << 20, 4096].map(|size| {
+        note_place((0xc10, 0), at, size);
+        Stream::from_commands(vec![copy_to((0xc10, 0), size)])
+    });
+    note((0xc10, 0), at, 12, 0, 1);
+    moved.moves(at);
+    let named = named(&streams);
+    assert!(named.touches(at + (1 << 19), at + (1 << 20)), "the seal holds the long one for its whole length");
+    named.repair(&mut streams);
+    for s in &streams {
+        assert_eq!(place(&s.commands()[0], 1), Some((8, 0)));
+    }
+}
+
+/// The buffer of a retired import goes, and the driver gives its handle to the next one; or a physical chunk shows at another title address.
+#[test]
+fn a_place_that_means_other_memory_now_is_not_turned_to_the_shadow() {
+    let _serial = crate::test_serial::lock();
+    let (at, other) = (0x6c10_0000_0000, 0x6c20_0000_0000);
+    let moved = looked_at(at);
+    note_place((0xc20, 0), at, 4096);
+    note((0xc20, 0x2000), at + 0x2000, 12, 0x20, 2);
+    // Recorded since, for memory nobody watches.
+    note_place((0xc20, 0), other, 4096);
+    note((0xc20, 0x2020), other + 0x2020, 12, 0, 1);
+    let mut streams = [Stream::from_commands(vec![
+        copy_to((0xc20, 0), 4096),
+        Command::DispatchIndirect { buffer: buf(0xc20), offset: 0x2020 },
+        Command::DispatchIndirect { buffer: buf(0xc20), offset: 0x2000 },
+    ])];
+    moved.moves(at);
+    named(&streams).repair(&mut streams);
+    let c = streams[0].commands();
+    assert_eq!(place(&c[0], 1), Some((0xc20, 0)), "the copy went into somebody else's shadow");
+    assert_eq!(place(&c[1], 0), Some((0xc20, 0x2020)));
+    assert_eq!(place(&c[2], 0), Some((8, 0x2000)), "the one still meant is repaired");
 }

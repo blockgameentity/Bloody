@@ -22,11 +22,11 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use parking_lot::Mutex;
+use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
 use victory_vulkan::stream::{Command, Stream};
 
-use super::places::{fits, place, set_place};
+use super::places::{place, set_place, size};
 use super::plan::Cover;
 use super::{PUBLISHED, bans, counters, shadow};
 
@@ -40,7 +40,16 @@ pub(super) type Place = (u64, u64);
 /// `(title address, bytes)`.
 type Range = (u64, u64);
 
-static NOTES: Mutex<Option<FxHashMap<Place, Range>>> = Mutex::new(None);
+/// What a place meant when it was named last.
+#[derive(Clone, Copy, Debug)]
+struct Noted {
+    /// The title address.
+    address: u64,
+    /// The longest argument record read there; 0 = only copies and index buffers named it, which know their own size.
+    args: u64,
+}
+
+static NOTES: RwLock<Option<FxHashMap<Place, Noted>>> = RwLock::new(None);
 static ANY: AtomicBool = AtomicBool::new(false);
 /// Places of other commands than indirect ones are noted: every command is looked at.
 static WIDE: AtomicBool = AtomicBool::new(false);
@@ -58,47 +67,56 @@ fn enabled() -> bool {
 /// A command being recorded reads `count` records of `len` bytes, `stride` apart, as arguments (or a count) from `address`, which is `place`.
 #[inline]
 pub(crate) fn note(place: Place, address: u64, len: u64, stride: u64, count: u32) {
-    if counters::armed() && enabled() {
-        note_armed(place, address, len, stride, count);
+    if (ANY.load(Relaxed) || counters::armed()) && enabled() {
+        note_all(place, address, len, stride, count, true);
     }
 }
 
 /// A command being recorded names `[address, address + len)` as `place`: a side of a copy or an index buffer. Only large ranges are noted.
 #[inline]
 pub(crate) fn note_place(place: Place, address: u64, len: u64) {
-    if counters::armed() && enabled() && counters::watching().holds_large(address, len) {
-        WIDE.store(true, Relaxed);
-        note_armed(place, address, len, 0, 1);
+    if (ANY.load(Relaxed) || counters::armed()) && enabled() {
+        note_all(place, address, len, 0, 1, false);
     }
 }
 
+/// Notes what lies in a watched range. A note of a place that means other memory now goes, watched or not: buffer handles come back 512 submissions
+/// after an import was retired, and a page of a physical chunk moves to another title address.
 #[cold]
-fn note_armed(place: Place, address: u64, len: u64, stride: u64, count: u32) {
-    let watch = counters::watching();
-    let mut held = None;
+fn note_all(place: Place, address: u64, len: u64, stride: u64, count: u32, args: bool) {
+    let watch = counters::armed().then(counters::watching);
+    let (mut held, mut noted) = (None, 0);
     for i in 0..u64::from(count) {
         let at = address + i * stride;
-        if !watch.holds(at, len) {
+        let key = (place.0, place.1 + i * stride);
+        if !watch.as_ref().is_some_and(|w| if args { w.holds(at, len) } else { w.holds_large(at, len) }) {
+            let other = |n: &Option<FxHashMap<Place, Noted>>| n.as_ref().and_then(|n| n.get(&key)).is_some_and(|n| n.address != at);
+            if held.as_deref().map_or_else(|| other(&NOTES.read()), other) {
+                held.get_or_insert_with(|| NOTES.write()).get_or_insert_default().remove(&key);
+            }
             continue;
         }
-        let notes = held.get_or_insert_with(|| NOTES.lock()).get_or_insert_default();
-        let key = (place.0, place.1 + i * stride);
-        if notes.len() >= MOST && !notes.contains_key(&key) {
+        let notes = held.get_or_insert_with(|| NOTES.write()).get_or_insert_default();
+        let old = notes.get(&key).copied();
+        if notes.len() >= MOST && old.is_none() {
             FULL.fetch_add(1, Relaxed);
             continue;
         }
-        notes.insert(key, (at, len));
-        NOTED.fetch_add(1, Relaxed);
+        let before = old.filter(|n| n.address == at).map_or(0, |n| n.args);
+        notes.insert(key, Noted { address: at, args: before.max(if args { len } else { 0 }) });
+        noted += 1;
     }
-    if held.is_some() {
+    if noted != 0 {
+        NOTED.fetch_add(noted, Relaxed);
         LAST_MS.store(bans::now_ms(), Relaxed);
+        WIDE.fetch_or(!args, Relaxed);
         ANY.store(true, Relaxed);
     }
 }
 
 /// Whether a recorded command reads arguments in `[start, start + len)`: its move is sealed.
 pub(super) fn inside(start: u64, len: u64) -> bool {
-    ANY.load(Relaxed) && NOTES.lock().as_ref().is_some_and(|n| n.values().any(|&(a, _)| a >= start && a < start + len))
+    ANY.load(Relaxed) && NOTES.read().as_ref().is_some_and(|n| n.values().any(|n| n.address >= start && n.address < start + len))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,24 +137,31 @@ pub(crate) fn named(streams: &[Stream]) -> Named {
     if !ANY.load(Relaxed) {
         return Named::default();
     }
-    let mut held = NOTES.lock();
-    if bans::now_ms().saturating_sub(LAST_MS.load(Relaxed)) > KEEP_MS {
-        *held = None;
-        ANY.store(false, Relaxed);
-        WIDE.store(false, Relaxed);
+    let old = || bans::now_ms().saturating_sub(LAST_MS.load(Relaxed)) > KEEP_MS;
+    if old() {
+        let mut held = NOTES.write();
+        // A thread may have noted one while the lock was waited for.
+        if old() {
+            *held = None;
+            ANY.store(false, Relaxed);
+            WIDE.store(false, Relaxed);
+        }
     }
-    let named = held.as_ref().map(|n| find(streams, n, WIDE.load(Relaxed))).unwrap_or_default();
+    let named = NOTES.read().as_ref().map(|n| find(streams, n, WIDE.load(Relaxed))).unwrap_or_default();
     NAMED.fetch_add(named.0.len() as u64, Relaxed);
     named
 }
 
-fn find(streams: &[Stream], notes: &FxHashMap<Place, Range>, wide: bool) -> Named {
+fn find(streams: &[Stream], notes: &FxHashMap<Place, Noted>, wide: bool) -> Named {
     let mut out = Vec::new();
     for (stream, s) in streams.iter().enumerate() {
         let mut look = |command: usize, c: &Command| {
             for which in 0..2 {
-                if let Some(&range) = place(c, which).and_then(|p| notes.get(&p)).filter(|r| fits(c, r.1)) {
-                    out.push(Use { stream, command, which, range });
+                let Some(note) = place(c, which).and_then(|p| notes.get(&p)) else { continue };
+                // Several commands may name one place, each for a length of its own.
+                let len = size(c).unwrap_or(note.args);
+                if len != 0 {
+                    out.push(Use { stream, command, which, range: (note.address, len) });
                 }
             }
         };
