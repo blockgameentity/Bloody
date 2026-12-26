@@ -60,6 +60,7 @@ mod g32_pipeline_routes;
 mod g33_draw_separators;
 mod g33_fixture;
 mod g34_first_touch;
+mod g35_dispatch_param;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
@@ -263,7 +264,8 @@ impl Gate {
             .maintenance4(v13.maintenance4 == vk::TRUE);
         let mut e14 = vk::PhysicalDeviceVulkan14Features::default()
             .maintenance5(v14.maintenance5 == vk::TRUE)
-            .host_image_copy(v14.host_image_copy == vk::TRUE);
+            .host_image_copy(v14.host_image_copy == vk::TRUE)
+            .push_descriptor(v14.push_descriptor == vk::TRUE);
         let mut eplaced = vk::PhysicalDeviceMapMemoryPlacedFeaturesEXT::default();
         eplaced.memory_map_placed = placed.memory_map_placed;
         eplaced.memory_map_range_placed = placed.memory_map_range_placed;
@@ -299,6 +301,11 @@ impl Gate {
         let mut mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
         if want(vk::EXT_MESH_SHADER_NAME) {
             link(&mut tail, &mut mesh);
+        }
+        // G35: a listed extension offers `descriptorBuffer`.
+        let mut edb = vk::PhysicalDeviceDescriptorBufferFeaturesEXT::default().descriptor_buffer(true);
+        if want(vk::EXT_DESCRIPTOR_BUFFER_NAME) {
+            link(&mut tail, &mut edb);
         }
         let priorities = [1.0_f32];
         let queues = [vk::DeviceQueueCreateInfo::default()
