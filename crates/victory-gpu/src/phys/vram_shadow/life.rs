@@ -137,10 +137,21 @@ fn bail(sh: &Arc<Shadow>, gate: &mut State, why: Why) -> Result<(), Why> {
     Err(why)
 }
 
-pub(super) fn create(start: u64, len: u64, steady: bool) -> Result<(), Why> {
+/// Which rule asks for the shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum By {
+    /// The lists of programs, or the length alone.
+    Lists,
+    Wide,
+    Steady,
+}
+
+pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
     register_counters();
-    let plan = if steady {
+    let plan = if by == By::Steady {
         super::steady::plan(start, len).ok_or(super::plan::Refuse::NoWholePage)
+    } else if by == By::Wide {
+        Plan::small(start, len, super::small_min(), super::steady::SMALL_MAX)
     } else if super::is_small_len(len) {
         Plan::small(start, len, super::small_min(), super::wide_max())
     } else if super::is_medium_len(len) {
@@ -215,7 +226,22 @@ pub(super) fn create(start: u64, len: u64, steady: bool) -> Result<(), Why> {
         return bail(&sh, &mut gate, Why::Aborted);
     }
     mark.phase(Phase::GpuWait);
-    if !gpu_wait::idle_ungated(&mut gate) {
+    // Until this is dropped no list that names the range is issued (`seal.rs`).
+    let mut seal = None;
+    let watched = plan.is_small() || super::counters::watches_medium(len);
+    let sealed = watched && super::counters::enabled() && super::wide::sealed(by == By::Wide);
+    let idle = gpu_wait::idle_ungated(&mut gate, || {
+        if !sealed {
+            return true;
+        }
+        seal = Some(super::seal::close(plan.start, plan.end));
+        super::seal::drained()
+    });
+    if seal.is_some() && !idle {
+        super::wide::broke(start);
+        return bail(&sh, &mut gate, Why::Aborted);
+    }
+    if !idle {
         // The GPU did not finish what was issued: its bytes are not the range's truth to copy. Give the range back.
         tracing::warn!(start = format_args!("{start:#x}"), len, "VICTORY_VRAM_SHADOW: the GPU did not idle in time; no shadow for this range");
         return bail(&sh, &mut gate, Why::Device("the GPU did not idle in time".into()));
@@ -226,6 +252,10 @@ pub(super) fn create(start: u64, len: u64, steady: bool) -> Result<(), Why> {
     mark.phase(Phase::Fill);
     if let Err(why) = fill_copy(&sh) {
         return bail(&sh, &mut gate, why);
+    }
+    if seal.as_ref().is_some_and(|s| !s.commit()) {
+        super::wide::broke(start);
+        return bail(&sh, &mut gate, Why::Aborted);
     }
     // The poison goes over the edges' host copy before the shadow is live and is taken back if a touch wins
     // the race for the state (the host bytes must be exactly the title's when a creation is overtaken).
@@ -245,6 +275,7 @@ pub(super) fn create(start: u64, len: u64, steady: bool) -> Result<(), Why> {
     let publishing = watch::enter("create", Phase::ImportsWait, start, len);
     crate::resource::devmem_publish(start, len, sh.buf.buffer, sh.buf.first(), sh.buf.lead);
     drop(publishing);
+    drop(seal);
     // Gone meanwhile (a fault right after the pages were trapped, a demotion that retracted before the window
     // was in): the window must not outlive it. The state is read without the gate (it may be held for a readback).
     if !sh.life.is_live() {
@@ -369,14 +400,14 @@ pub(super) fn lock_gate(sh: &Shadow) -> Option<parking_lot::MutexGuard<'_, State
 /// The steady ranges (`steady.rs`) that are due.
 fn make_steady() {
     for (start, len) in super::steady::ripe(crate::frame::current()) {
-        // A small one only while every list on its way can be repaired; asked again next tick (`steady::ripe` keeps it).
-        let small = super::steady::plan(start, len).is_some_and(|p| p.is_small());
-        let held = if small { super::counters::begin(start, len) } else { None };
-        if small && held.is_none() {
+        // Only while every list on its way can be repaired; asked again next tick (`steady::ripe` keeps it).
+        let watched = super::steady::watched(start, len);
+        let held = if watched { super::counters::begin(start, len) } else { None };
+        if watched && held.is_none() {
             super::counters::still_waiting(start, len);
             continue;
         }
-        let result = create(start, len, true);
+        let result = create(start, len, By::Steady);
         drop(held);
         super::steady::tried(start, len, result.is_ok());
         super::verdict::attempt(start, len, &result);
@@ -413,9 +444,12 @@ fn tick() {
         }
     }
     super::refresh::all(&due);
-    for (start, len) in ripe() {
+    for (start, len, wide) in ripe() {
         let mut held = None;
-        if super::is_small_len(len) && super::counters::enabled() {
+        if wide && super::wide::refused(start, len) {
+            continue;
+        }
+        if (wide || super::is_small_len(len)) && super::counters::enabled() || super::is_medium_len(len) && super::counters::watches_medium(len) {
             // Lists recorded while nobody looked (or a range the full table does not hold) could not be repaired: the next
             // sighting starts the watch again.
             held = super::counters::begin(start, len);
@@ -423,7 +457,7 @@ fn tick() {
                 continue;
             }
         }
-        let result = create(start, len, false);
+        let result = create(start, len, if wide { By::Wide } else { By::Lists });
         drop(held);
         super::verdict::attempt(start, len, &result);
         match result {

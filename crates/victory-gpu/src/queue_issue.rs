@@ -125,7 +125,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     }
     // Per-lane submit lock acquired AFTER slot_wait so GPU waits never stall
     // shown_async / dump_async / framecap or other SUBMITTING waiters.
-    crate::list::roots::stamp_trace::before_submit(&slices);
+    let issuing = crate::list::roots::stamp_trace::before_submit(&slices);
     let locking = crate::counters::time(crate::counters::Stage::SubmitLock);
     let _submitting = if is_compute { crate::record::lock_compute_submitting() } else { crate::record::lock_submitting() };
     locking.done();
@@ -197,6 +197,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
             None
         }
     };
+    drop(issuing);
     drop(after);
     // Levels the card finished writing are read into their images with the
     // queue and the submission lock let go: a walk of a texture's memory.

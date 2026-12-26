@@ -32,7 +32,19 @@ fn limit() -> Duration {
 
 /// Waits for the GPU to finish what was issued before now, at most [`limit`]. `true`: idle (or no device).
 pub(super) fn idle() -> bool {
-    let lanes = crate::devmem::issued_after_backlog();
+    idle_after(|| true)
+}
+
+/// [`idle`]; `seal` runs once the backlog is issued and before the lanes' values are read, and says whether to go on.
+fn idle_after(seal: impl FnOnce() -> bool) -> bool {
+    let mut lanes = crate::devmem::issued_after_backlog();
+    if !seal() {
+        return false;
+    }
+    // What was issued meanwhile counts too.
+    for (l, now) in lanes.iter_mut().zip(crate::devmem::issued()) {
+        *l = now.max(*l);
+    }
     let Some(q) = crate::record::shared() else { return true };
     let limit = limit();
     let began = Instant::now();
@@ -70,8 +82,8 @@ fn ungated() -> bool {
 }
 
 /// [`idle`] for a creation, with its gate open meanwhile. `false`: not idle in time. The caller looks at `Life` again after it, as it did.
-pub(super) fn idle_ungated(gate: &mut MutexGuard<'_, State>) -> bool {
-    timed(0, || wait_open(gate, ungated(), idle))
+pub(super) fn idle_ungated(gate: &mut MutexGuard<'_, State>, seal: impl FnOnce() -> bool) -> bool {
+    timed(0, || wait_open(gate, ungated(), || idle_after(seal)))
 }
 
 /// `wait` with `gate` open (`open`) or held. The state is the creator's own: nobody else moves a shadow out of `Creating`.

@@ -275,7 +275,7 @@ mod tests {
         if !super::super::counters::enabled() || cfg.steady || !cfg.hits_by_frame || !super::super::scratch::enabled() {
             return; // switches of the environment
         }
-        assert_eq!((cfg.small_max, cfg.wide_max), (1024, 4096));
+        assert_eq!((cfg.small_max, cfg.wide_max), (1024, 32 << 10));
         let list = 0x5c4a_9103;
         let proposed = |r: (u64, u64)| super::super::CANDS.lock().seen.get(&r).map_or(0, |c| c.hits);
         let r = [(0x7e50_0000_3000u64, 3072u64)];
@@ -293,8 +293,35 @@ mod tests {
             assert_eq!(proposed(r[0]), 0, "{len}");
         }
         // The worker takes it as a small one: nothing trapped.
-        assert!(super::super::is_small_len(3072) && !super::super::is_medium_len(3072));
-        assert!(super::super::plan::Plan::small(r[0].0, 3072, super::super::small_min(), super::super::wide_max()).unwrap().is_small());
+        assert!(super::super::CANDS.lock().seen[&r[0]].wide);
+    }
+
+    #[test]
+    fn a_wide_range_needs_its_own_program_and_no_reader_on_the_cpu() {
+        use super::super::admit::{Kernel, Made};
+        use super::super::{counters, wide};
+        let cfg = super::super::range_cfg();
+        if !counters::enabled() || cfg.steady || !cfg.hits_by_frame || !super::super::scratch::enabled() {
+            return; // switches of the environment
+        }
+        let of = |small, medium, wide| Kernel { small, medium, read_back: false, wide };
+        assert_eq!(cfg.admits(&of(true, true, 0), 1024), Some(Made::Small));
+        assert_eq!(cfg.admits(&of(true, false, 0), 1028), None);
+        assert_eq!(cfg.admits(&of(false, false, 16 << 10), 1024), None, "a counter is the counters' list's");
+        assert_eq!(cfg.admits(&of(false, false, 16 << 10), 16 << 10), Some(Made::Wide));
+        assert_eq!(cfg.admits(&of(true, true, 0), 16 << 10), Some(Made::Medium), "the medium programs keep their 16 to 32 KiB ranges");
+        assert_eq!(cfg.admits(&of(false, false, 16 << 10), 28_800), None);
+        assert_eq!(cfg.admits(&of(false, true, 4 << 10), 65_540), Some(Made::Medium));
+
+        // The same range from a read-back program first: refused for its own program too.
+        let list = 0x5c4a_9104;
+        let r = [(0x7e50_0200_0000u64, 2048u64)];
+        let hits = || super::super::CANDS.lock().seen.get(&r[0]).map_or(0, |c| c.hits);
+        crate::indirect_audit::note_compute_pipeline(list, "065f7f6b00000000", true);
+        noted(list, &r);
+        crate::indirect_audit::note_compute_pipeline(list, "1436802b00000000", true);
+        noted(list, &r);
+        assert!(hits() == 0 && wide::refused(r[0].0, r[0].1));
     }
 
     #[test]

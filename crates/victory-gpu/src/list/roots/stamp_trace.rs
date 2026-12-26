@@ -37,7 +37,7 @@ fn parse(get: impl Fn(&str) -> Option<String>) -> Option<Filter> {
         return None;
     };
     let watched = !trace && size == "watched";
-    let bytes = if watched { crate::phys::vram_shadow::steady::SMALL_MAX } else { u64::from(size.parse::<u32>().ok()?) };
+    let bytes = if watched { counters::LONGEST } else { u64::from(size.parse::<u32>().ok()?) };
     let kernels: Vec<_> = names
         .split(',')
         .map(str::trim)
@@ -261,9 +261,11 @@ fn take(pending: &mut Samples, slices: &[Slice]) -> Vec<Sample> {
 
 // Before taking the submit lock, after the lane's slot wait. A title table can
 // have disappeared or changed identity while its list was waiting to issue.
-pub(crate) fn before_submit(slices: &[Slice]) {
-    let Some(filter) = config() else { return };
+// The guard goes once the submission is issued: a move under way waits for it (`phys/vram_shadow/seal.rs`).
+pub(crate) fn before_submit(slices: &[Slice]) -> crate::phys::vram_shadow::seal::Issuing {
+    let Some(filter) = config() else { return crate::phys::vram_shadow::seal::enter(|_, _| false) };
     let samples = take(&mut PENDING.lock(), slices);
+    let issuing = crate::phys::vram_shadow::seal::enter(|start, end| samples.iter().any(|s| start < s.host + s.len && s.host < end));
     for s in samples {
         // Avoid the cross-process read syscall on every steady-state bind.
         // A live small shadow must actually have moved since recording.
@@ -299,6 +301,7 @@ pub(crate) fn before_submit(slices: &[Slice]) {
             stamp == Some(current)
         );
     }
+    issuing
 }
 
 fn needs_check(stamp: u64, device: Option<u64>) -> bool {

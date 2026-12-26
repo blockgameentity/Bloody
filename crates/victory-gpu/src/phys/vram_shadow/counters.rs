@@ -41,8 +41,23 @@ pub(super) const KERNELS: &str = "\
      d7afc2a7,d90c6caa,d9653f9c,db0805b2,e72257ea,ebd0f308,ec3e6dbf,ee0e9720,f154ff53,f2c83cc9,f5ee6f5f,f8e9acf4,fc788baf";
 /// Programs whose 16..256 KiB atomic targets are worth a trapped shadow too (w276: `host.cooling`, one dispatch a frame,
 /// 65,540 to 233,280 bytes; `fc788baf` six a frame); the meshlet culling programs `05a5cd9c`, `4641096a`, `6336e4df` and `0e1636ad`, which write their lists of 32 to 125 KiB
-/// beside indirect arguments (w305 against w303 and w304: `6336e4df` 278 us a frame, was 419 and 468, `05a5cd9c` 97, was 211 and 152).
-const MEDIUM_KERNELS: &str = "05a5cd9c,0e1636ad,19f092b5,3ae8718a,3f425c44,4641096a,4f426e1f,6336e4df,7de70a3e,fc788baf";
+/// beside indirect arguments (w305 against w303 and w304: `6336e4df` 278 us a frame, was 419 and 468, `05a5cd9c` 97, was 211 and 152);
+/// and three writers of ranges the steady shadows had (result-265): `d0719b77` (117,760 bytes, read by `CS_SSSPrefilterHalf`), `b6242075` (65,540,
+/// shader bins) and `6e91a64c` (65,280, ray coordinates).
+const MEDIUM_KERNELS: &str = "05a5cd9c,0e1636ad,19f092b5,3ae8718a,3f425c44,4641096a,4f426e1f,6336e4df,6e91a64c,7de70a3e,b6242075,d0719b77,fc788baf";
+
+/// The programs of `wide.rs` with the KiB of their longest small range: ranges written and read by the GPU alone, none of them ever
+/// sent home by the CPU in w308, w309, w313, w314 or w323 (result-265.md has the bytes, readers and ms of each).
+///
+/// `CS_ResetShadowMaskScreenBounds` clears the 3,072 bytes of light bounds every frame. The light proxies add to them from the
+/// pixel stage, which proposes nothing itself: two atomics a tile and light in system memory were 0.7 to 1.5 ms a frame (w303, w324,
+/// w325), 0.1 to 0.3 in the runs that had them in video memory (w308..w313). `1436802b` UpdateVirtualTable (4 to 16 KiB tables of the probe cache),
+/// `40c2f696` ClearShaderBins (11.5 KiB bin offsets), `d887f49d` FogVolumeMixer (2,560 bytes read per step by the sky and fog marches), `e6885664`
+/// and `f2a28c4c` (28,800 and 14,400 bytes of the screen probe filters), `edf7426a` ClearRayBins (1,920).
+pub(super) const WIDE_KERNELS: &str = "1436802b:16,40c2f696:12,d840c795:4,d887f49d:4,e6885664:32,edf7426a:2,f2a28c4c:16";
+
+/// The longest range that is watched (a medium one is under the large minimum, 256 KiB).
+pub(crate) const LONGEST: u64 = 256 << 10;
 
 /// `CS_ResetShadowMaskScreenBounds`: clears the 3,072 bytes of light bounds every frame. The light proxies add to them from the
 /// pixel stage, which proposes nothing itself: two atomics a tile and light in system memory were 0.7 to 1.5 ms a frame (w303, w324,
@@ -62,6 +77,14 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_COUNTERS").is_none_or(|v| v != "0") && super::raybin::enabled())
 }
 
+/// Whether a range with trapped pages of `len` bytes moves as a small one does: watched, and only while its lists can be repaired
+/// (`VICTORY_SHADOW_MEDIUM_WATCH`, default on, `=0` = moved at once). Without it a list on its way wrote the poisoned edges and the open or trapped
+/// pages behind the shadow: w309, w314 and w323 sent `0x737d2838a0+28800` home for that and banned it.
+pub(crate) fn watches_medium(len: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    len < LONGEST && enabled() && *ON.get_or_init(|| std::env::var("VICTORY_SHADOW_MEDIUM_WATCH").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The preset's value of `name` (an explicit variable wins, `raybin::var`).
 pub(super) fn preset(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -70,7 +93,7 @@ pub(super) fn preset(name: &str) -> Option<&'static str> {
         "VICTORY_VRAM_SHADOW_SMALL_MAX_KIB" => "1",
         "VICTORY_VRAM_SHADOW_SMALL_KERNELS" => KERNELS,
         "VICTORY_VRAM_SHADOW_SMALL_REFRESH" => "1",
-        "VICTORY_VRAM_SHADOW_SMALL_CAP" => "128",
+        "VICTORY_VRAM_SHADOW_SMALL_CAP" => "192",
         "VICTORY_VRAM_SHADOW_MEDIUM" => "1",
         "VICTORY_VRAM_SHADOW_MEDIUM_KERNELS" => MEDIUM_KERNELS,
         "VICTORY_VRAM_SHADOW_WIDE_KERNELS" => WIDE_KERNELS,
@@ -157,7 +180,7 @@ fn insert(all: &[Watched], start: u64, end: u64, now: u64, keep_ms: u64, served:
 
 fn contains(all: &[Watched], start: u64, end: u64) -> bool {
     // No range is longer than this: only those that start within it before `start` can hold `start`.
-    let lo = all.partition_point(|r| r.start + super::steady::SMALL_MAX < start);
+    let lo = all.partition_point(|r| r.start + LONGEST < start);
     all[lo..].iter().take_while(|r| r.start <= start).any(|r| end <= r.end)
 }
 

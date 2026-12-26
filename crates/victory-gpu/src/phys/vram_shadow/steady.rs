@@ -12,6 +12,11 @@
 //! frame. A GPU-only range is written in every frame. So: written in at least 9 of 10 frames over [`WINDOW`] frames, and never by
 //! a program of [`READ_BACK`]. (The CPU would see bytes at most one tick old, not garbage: `refresh.rs`.)
 //!
+//! **Why it is off, and what is repaired** (2026-12-26). (1) Ranges with trapped pages moved without a look at the lists on their way: those wrote the
+//! host copy, poison and all, and `0x737d2838a0+28800` went home for it in w309, w314 and w323. They are watched now ([`watched`]). (2) A list issued
+//! between the copy and the publish of a move lost its writes: `seal.rs` (`VICTORY_SHADOW_SEAL=all` for these). (3) It admits programs nobody looked
+//! at, so a CPU reader not in [`READ_BACK`] sees bytes a tick old. That is why the default names the writers instead: `wide.rs`.
+//!
 //! Coherence is that of the shadows as they are: up to [`SMALL_MAX`] a small one (nothing trapped, compared and refreshed once a tick), above
 //! it, and from 16 KiB where four whole pages fit, one that traps its pages. A range the CPU stores into goes home and is banned
 //! (`bans.rs`); besides, each try here waits four times as long as the last.
@@ -69,6 +74,11 @@ pub(super) fn plan(start: u64, len: u64) -> Option<Plan> {
         return Some(p);
     }
     Plan::small(start, len, 4, SMALL_MAX).ok()
+}
+
+/// Whether the range moves only after its lists were looked at: a small one always, one with trapped pages unless `VICTORY_SHADOW_MEDIUM_WATCH=0`.
+pub(super) fn watched(start: u64, len: u64) -> bool {
+    plan(start, len).is_some_and(|p| p.is_small()) || super::counters::watches_medium(len)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,10 +183,10 @@ pub(super) fn ripe(frame: u64) -> Vec<(u64, u64)> {
             continue;
         }
         let small = plan(start, len).is_some_and(|p| p.is_small());
-        if small {
+        if watched(start, len) {
             let first = BOOK.lock().get_mut(&(start, len)).is_some_and(|s| !std::mem::replace(&mut s.looking, true));
             if first {
-                if super::standing::in_arena(start, len) {
+                if small && super::standing::in_arena(start, len) {
                     tried(start, len, false);
                     continue;
                 }

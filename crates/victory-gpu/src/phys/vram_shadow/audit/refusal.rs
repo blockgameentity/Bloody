@@ -65,6 +65,14 @@ fn shadow_refusal_outside(hash: &str, host: u64, len: u64) -> String {
                 Ok(p) => p,
                 Err(r) => return format!("shadow.plan_{r:?}"),
             }
+        } else if len <= shadow::wide::max_of(hash) {
+            if shadow::wide::refused(host, len) {
+                return "shadow.wide_refused".to_owned();
+            }
+            match shadow::plan::Plan::small(host, len, cfg.small_min, shadow::steady::SMALL_MAX) {
+                Ok(p) => p,
+                Err(r) => return format!("shadow.plan_{r:?}"),
+            }
         } else if len < trap_min {
             return "shadow.gap_small_to_medium".to_owned();
         } else if !cfg.medium_enabled {
