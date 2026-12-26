@@ -161,3 +161,110 @@ fn pages_mapped_one_by_one_join_into_one_run() {
     assert_eq!(books.run_at(0x100_0000).map(|r| r.len), Some((64 * PAGE) as u64));
     assert_eq!(books.views.len(), 2);
 }
+
+/// `range_alone` checks full page coverage and alias exclusivity under a single read lock:
+/// exclusive multi-run spans pass, unaligned spans cover every touched page, holes/empty/overflow
+/// return `None`, and external or in-range aliases return `Some(false)`.
+#[test]
+fn range_alone_checks_coverage_holes_and_aliases() {
+    let backing = super::super::pages::test_backing();
+    let other = super::super::pages::test_backing();
+    let mut books = Books::default();
+    let page = PAGE as u64;
+    let base = 0x20_0000usize;
+
+    // Empty books / zero length / overflow.
+    assert_eq!(books.range_alone(base as u64, page), None, "unmapped range");
+    assert_eq!(books.range_alone(base as u64, 0), None, "zero length");
+    assert_eq!(books.range_alone(base as u64 + 7, 0), None, "unaligned zero length");
+    assert_eq!(books.range_alone(u64::MAX - 8, 16), None, "va + len overflow");
+    assert_eq!(books.range_alone(u64::MAX - 0x1000, 0x100), None, "page round-up overflow");
+
+    // Two adjacent runs of different backings form continuous exclusive coverage.
+    books.insert(base, &slice(0, &backing), 3);
+    books.insert(base + 3 * PAGE, &slice(0, &other), 2);
+    assert_eq!(books.range_alone(base as u64, 5 * page), Some(true));
+    assert_eq!(books.range_alone(base as u64 + 0x123, 0x100), Some(true), "sub-page interior");
+    assert_eq!(books.range_alone(base as u64 + 2 * page + 0xff00, 0x200), Some(true), "cross-run boundary");
+    // Touching unmapped page before start or past end -> None.
+    assert_eq!(books.range_alone(base as u64 - 1, 2), None, "leading hole");
+    assert_eq!(books.range_alone(base as u64 + 4 * page, page + 1), None, "trailing hole");
+
+    // Hole in the middle -> None; flanking sides stay exclusive.
+    books.forget(base + 2 * PAGE, PAGE);
+    assert_eq!(books.range_alone(base as u64, 5 * page), None, "interior hole");
+    assert_eq!(books.range_alone(base as u64, 2 * page), Some(true));
+    assert_eq!(books.range_alone(base as u64 + 3 * page, 2 * page), Some(true));
+    // Fill the hole with an unrelated exclusive page -> exclusive again.
+    books.insert(base + 2 * PAGE, &slice(9, &backing), 1);
+    assert_eq!(books.range_alone(base as u64, 5 * page), Some(true));
+
+    // External alias outside the queried range -> Some(false).
+    let ext = 0x90_0000usize;
+    books.insert(ext, &slice(1, &backing), 1);
+    assert_eq!(books.range_alone(base as u64, 5 * page), Some(false), "external alias");
+    assert_eq!(books.range_alone(base as u64 + page, page), Some(false), "aliased single page");
+    assert_eq!(books.range_alone(base as u64, page), Some(true), "unaliased neighbour");
+    assert_eq!(books.range_alone(ext as u64, page), Some(false), "alias target itself");
+
+    // Removing the external alias restores exclusivity.
+    books.forget(ext, PAGE);
+    assert_eq!(books.range_alone(base as u64, 5 * page), Some(true));
+
+    // Self-alias: same physical page mapped twice inside the queried range -> Some(false).
+    books.forget(base + 4 * PAGE, PAGE);
+    books.insert(base + 4 * PAGE, &slice(0, &backing), 1);
+    assert_eq!(books.range_alone(base as u64, 5 * page), Some(false), "self-alias");
+    assert_eq!(books.range_alone(base as u64 + page, 3 * page), Some(true), "middle pages unaffected");
+
+    // Alias before hole -> Some(false); hole before alias -> None.
+    books.forget(base + 2 * PAGE, PAGE);
+    assert_eq!(books.range_alone(base as u64, 5 * page), Some(false), "alias before hole");
+    assert_eq!(books.range_alone(base as u64 + 2 * page, 3 * page), None, "hole before alias");
+}
+
+/// Remapping a page updates `range_alone` atomically per operation: unmapping yields `None`,
+/// remapping to an exclusive page restores `Some(true)`, and remapping to a shared page yields
+/// `Some(false)`. Also verifies inconsistent `shown` state fails closed with `None`.
+#[test]
+fn range_alone_tracks_remaps_and_inconsistent_shown() {
+    let backing = super::super::pages::test_backing();
+    let mut books = Books::default();
+    let page = PAGE as u64;
+    let base = 0x50_0000usize;
+    let other_va = 0x60_0000usize;
+
+    books.insert(base, &slice(0, &backing), 3);
+    books.insert(other_va, &slice(10, &backing), 1);
+    assert_eq!(books.range_alone(base as u64, 3 * page), Some(true));
+
+    // Remap middle page to nothing (unmap) -> hole.
+    books.forget(base + PAGE, PAGE);
+    assert_eq!(books.range_alone(base as u64, 3 * page), None);
+
+    // Remap middle page to an aliased backing page -> Some(false).
+    books.insert(base + PAGE, &slice(10, &backing), 1);
+    assert_eq!(books.range_alone(base as u64, 3 * page), Some(false));
+    assert_eq!(books.range_alone(other_va as u64, page), Some(false));
+
+    // Remap middle page to a fresh exclusive page -> Some(true) again.
+    books.forget(base + PAGE, PAGE);
+    books.insert(base + PAGE, &slice(11, &backing), 1);
+    assert_eq!(books.range_alone(base as u64, 3 * page), Some(true));
+    assert_eq!(books.range_alone(other_va as u64, page), Some(true));
+
+    // Corrupt `shown` entry (missing or pointing elsewhere) must fail closed with None.
+    let mid_key = key(&slice(11, &backing));
+    books.shown.insert(mid_key, vec![other_va]);
+    assert_eq!(books.range_alone(base as u64, 3 * page), None, "mismatched shown addr");
+    books.shown.remove(&mid_key);
+    assert_eq!(books.range_alone(base as u64, 3 * page), None, "missing shown entry");
+}
+
+/// Global `range_alone_lookup` hook works through `books_read()` and matches `Books::range_alone`
+/// for an unmapped range without panicking.
+#[test]
+fn range_alone_lookup_hook_fails_closed_on_unmapped() {
+    assert_eq!(range_alone_lookup(0xdead_0000, PAGE as u64), None);
+    assert_eq!(range_alone_lookup(0xdead_0000, 0), None);
+}

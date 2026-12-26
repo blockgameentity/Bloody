@@ -56,6 +56,7 @@ fn books_lock() -> &'static parking_lot::RwLock<Books> {
         victory_gpu::counters::register_provider(census);
         victory_gpu::set_title_memory_runs(run_lookup);
         victory_gpu::set_title_memory_next_run(next_run_lookup);
+        victory_gpu::set_title_memory_range_alone(range_alone_lookup);
         victory_gpu::set_title_memory_views(views_lookup);
         victory_gpu::set_title_memory_backing_views(backing_views_lookup);
         // The fault hook of `VICTORY_DEVMEM`: Linux registers it here; Windows has its own
@@ -148,6 +149,13 @@ pub(super) fn run_lookup(address: u64) -> Option<victory_gpu::PhysRun> {
 fn next_run_lookup(address: u64) -> Option<u64> {
     let after = (address as usize).checked_add(1)?;
     books_read().views.range(after..).next().map(|(&start, _)| start as u64)
+}
+
+/// Zero-allocation single-lock predicate: whether every 64 KiB page covering `[va, va + len)`
+/// is mapped and shown exclusively at that address (`None` = unknown or hole, `Some(false)` =
+/// aliased).
+fn range_alone_lookup(va: u64, len: u64) -> Option<bool> {
+    books_read().range_alone(va, len)
 }
 
 fn key(slice: &PageSlice) -> (usize, usize) {
@@ -338,6 +346,50 @@ impl Books {
             && Arc::ptr_eq(&run.first.backing, &first.backing)
             && run.first.index + (start - s) / PAGE == first.index;
         if same { Relation::Same } else { Relation::Other }
+    }
+
+    /// Whether every 64 KiB page covering `[va, va + len)` is mapped in `views` and shown
+    /// exclusively at its own virtual address (`shown[page] == [addr]`). Checks run by run with
+    /// zero allocations and no synthetic fallback: returns `Some(true)` only when full coverage
+    /// and exclusivity hold, `Some(false)` on the first aliased page (`shown.len() > 1`), and
+    /// `None` on empty length, overflow, unaligned run, hole, or inconsistent `shown` entry.
+    fn range_alone(&self, va: u64, len: u64) -> Option<bool> {
+        if len == 0 {
+            return None;
+        }
+        let raw_end = va.checked_add(len)?;
+        let page = PAGE as u64;
+        let start = usize::try_from(va & !(page - 1)).ok()?;
+        let end = usize::try_from(raw_end.checked_next_multiple_of(page)?).ok()?;
+        let (&first_s, _) = self.views.range(..=start).next_back()?;
+        let mut at = start;
+        for (&s, run) in self.views.range(first_s..end) {
+            let run_end = s.checked_add(run.pages.checked_mul(PAGE)?)?;
+            if run_end <= at {
+                continue;
+            }
+            if s > at || (at - s) % PAGE != 0 {
+                return None;
+            }
+            let stop = run_end.min(end);
+            let backing = Arc::as_ptr(&run.first.backing) as usize;
+            let first_k = (at - s) / PAGE;
+            let last_k = (stop - s) / PAGE;
+            for k in first_k..last_k {
+                let expected = s.checked_add(k.checked_mul(PAGE)?)?;
+                let page_key = (backing, run.first.index.checked_add(k)?);
+                match self.shown.get(&page_key).map(Vec::as_slice) {
+                    Some(&[only]) if only == expected => {}
+                    Some(list) if list.len() > 1 => return Some(false),
+                    _ => return None,
+                }
+            }
+            at = stop;
+            if at >= end {
+                return Some(true);
+            }
+        }
+        None
     }
 }
 

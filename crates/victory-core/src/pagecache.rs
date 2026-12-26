@@ -14,6 +14,8 @@
 //!   `VICTORY_DROP_HEADROOM_MIB` (6144) free, or (when `VICTORY_DROP_HOST_AVAIL_MIB`
 //!   is non-zero) while the host's `MemAvailable` is below that threshold, so an
 //!   unpressed run keeps its cache.
+//! * [`drop_file_later`]: [`drop_file`] of a file the caller is done with. `VICTORY_DROP_BATCH=1` (off) hands it,
+//!   and every [`drop_range_pressed`], to one `cache-drop` thread that merges and advises them (`batch.rs`).
 //! * [`start_writeback_range`]: initiates async writeback (`sync_file_range`) for a
 //!   write-once trace file so a later [`drop_range`] can actually free the pages.
 //! * [`reclaim`]: asks the kernel to reclaim from the own cgroup (`memory.reclaim`, `swappiness=0`);
@@ -26,6 +28,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
+
+mod batch;
 
 static DROPS: AtomicU64 = AtomicU64::new(0);
 static DROP_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -342,8 +346,21 @@ pub fn drop_file(file: &std::fs::File) {
     drop_range(file, 0, 0);
 }
 
+/// [`drop_file`] for a file whose `len` bytes were just read and that the caller needs no more. With
+/// `VICTORY_DROP_BATCH=1` the `cache-drop` thread owns it until its drop; when that queue is full the file is
+/// closed with its pages left in the cache (`pagecache.batch.full_skips`), never dropped on this thread.
+pub fn drop_file_later(file: std::fs::File, len: u64) {
+    match batch::queue() {
+        Some(q) => {
+            q.offer(0, len, move || Ok(file));
+        }
+        None => drop_file(&file),
+    }
+}
+
 /// [`drop_range`] while the cgroup is within `VICTORY_DROP_HEADROOM_MIB` of its limit,
-/// or (when `VICTORY_DROP_HOST_AVAIL_MIB` > 0) while host `MemAvailable` is below it.
+/// or (when `VICTORY_DROP_HOST_AVAIL_MIB` > 0) while host `MemAvailable` is below it. With `VICTORY_DROP_BATCH=1`
+/// the drop is queued under a descriptor of its own, so `file` may be closed at once; `len` 0 then drops nothing.
 pub fn drop_range_pressed(file: &std::fs::File, offset: u64, len: u64) {
     if !enabled() {
         return;
@@ -351,7 +368,12 @@ pub fn drop_range_pressed(file: &std::fs::File, offset: u64, len: u64) {
     let host_below = host_avail_below();
     let host_avail = if host_below > 0 { host_avail_cached() } else { None };
     if should_drop_pressed(headroom_cached(), pressed_below(), host_avail, host_below) {
-        drop_range(file, offset, len);
+        match batch::queue() {
+            Some(q) => {
+                q.offer(offset, len, || file.try_clone());
+            }
+            None => drop_range(file, offset, len),
+        }
     } else {
         PRESSED_SKIPS.fetch_add(1, Relaxed);
     }
@@ -394,6 +416,7 @@ pub fn fields() -> Vec<(String, u64)> {
         ("pagecache.reclaims".to_owned(), RECLAIMS.load(Relaxed)),
         ("pagecache.reclaim_fails".to_owned(), RECLAIM_FAILS.load(Relaxed)),
     ];
+    batch::fields(&mut out);
     if let Some(m) = memcg() {
         let h = if m.max == u64::MAX { 0 } else { m.headroom() };
         for (k, v) in [

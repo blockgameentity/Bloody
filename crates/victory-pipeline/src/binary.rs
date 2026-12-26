@@ -445,7 +445,7 @@ fn encode_hex<'a>(bytes: &[u8], out: &'a mut [u8]) -> &'a str {
 
 /// Reads a store entry and drops its pages from the page cache: an entry is read once per run and
 /// its bytes go to the driver (b15: 4.15 GB read, charged to the 24 GiB cgroup as file cache).
-/// `VICTORY_DROP_READ_CACHE=0` keeps them.
+/// `VICTORY_DROP_READ_CACHE=0` keeps them; `VICTORY_DROP_BATCH=1` drops them on the `cache-drop` thread.
 fn read_uncached(path: &Path) -> io::Result<(Vec<u8>, Option<SystemTime>)> {
     use std::io::Read as _;
     let mut file = fs::File::open(path)?;
@@ -453,6 +453,6 @@ fn read_uncached(path: &Path) -> io::Result<(Vec<u8>, Option<SystemTime>)> {
     let modified = meta.as_ref().and_then(|m| m.modified().ok());
     let mut bytes = Vec::with_capacity(meta.map_or(0, |m| m.len() as usize));
     file.read_to_end(&mut bytes)?;
-    victory_core::pagecache::drop_file(&file);
+    victory_core::pagecache::drop_file_later(file, bytes.len() as u64);
     Ok((bytes, modified))
 }

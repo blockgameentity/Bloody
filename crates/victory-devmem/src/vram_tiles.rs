@@ -90,6 +90,9 @@ pub struct TileMap {
     pub(super) pending_eytz: Option<Arc<EytzRanges>>,
     /// Branchless Blood Eytzinger index for `prot_none_spans`.
     pub(super) prot_none_eytz: Option<Arc<EytzRanges>>,
+    /// Source `prot_none_spans` `Arc` that `prot_none_eytz` was built from.
+    /// Keeps `prot_none_eytz()` sound even if callers replace or `Arc::make_mut` the `pub` field.
+    pub(super) prot_none_eytz_src: Option<Arc<Vec<(u64, u64)>>>,
     /// Branchless Blood Eytzinger index for `reach_spans`.
     pub(super) reach_eytz: Option<Arc<EytzRanges>>,
     /// Monotonic generation bumped only when `prot_none_spans` changes (or on a full snapshot).
@@ -196,6 +199,11 @@ fn span_in_with(spans: &[(u64, u64)], eytz: Option<&EytzRanges>, va: u64) -> Opt
     if va < hi { Some((lo, hi)) } else { None }
 }
 
+#[inline]
+fn spans_strictly_sorted(spans: &[(u64, u64)]) -> bool {
+    spans.iter().all(|&(lo, hi)| lo < hi) && spans.windows(2).all(|w| w[0].1 < w[1].0)
+}
+
 impl TileMap {
     pub fn build(
         va_pages: impl Iterator<Item = (u64, bool)>,
@@ -210,22 +218,37 @@ impl TileMap {
             if prot_none { push_span(&mut prot_none_spans, va); }
         }
         let spans_eytz = build_eytz(&spans);
-        let prot_none_eytz = build_eytz(&prot_none_spans);
+        let prot_none_eytz = spans_strictly_sorted(&prot_none_spans)
+            .then(|| build_eytz(&prot_none_spans))
+            .flatten();
+        let prot_none_spans = if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) };
+        let prot_none_eytz_src = prot_none_eytz.as_ref().map(|_| Arc::clone(&prot_none_spans));
         Self {
             spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
             pending_spans: empty_spans(),
-            prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
+            prot_none_spans,
             host_spans: empty_spans(),
             reach_spans: empty_spans(),
             spans_eytz,
             pending_eytz: None,
             prot_none_eytz,
+            prot_none_eytz_src,
             reach_eytz: None,
             prot_none_gen: next_prot_none_gen(),
             window_base,
             window_origin,
             window_size,
         }
+    }
+
+    /// Shared Blood Eytzinger index for `prot_none_spans`, iff it was built from this exact
+    /// `Arc` of strictly sorted, disjoint spans (`Arc::ptr_eq` and equal length).
+    #[inline]
+    pub fn prot_none_eytz(&self) -> Option<Arc<EytzRanges>> {
+        let eytz = self.prot_none_eytz.as_ref()?;
+        let src = self.prot_none_eytz_src.as_ref()?;
+        (Arc::ptr_eq(src, &self.prot_none_spans) && eytz.len() == self.prot_none_spans.len())
+            .then(|| Arc::clone(eytz))
     }
 
     /// If `va` starts inside a ready tile span covered by the sparse window, returns the
@@ -828,13 +851,16 @@ mod bounds_tests {
             let win_origin = 0x10_0000_0000u64 + p;
             let win_size = base.saturating_sub(win_origin).saturating_sub(p);
             let spans_eytz = build_eytz(&spans);
+            let prot_none_spans = Arc::new(spans.clone());
+            let prot_none_eytz_src = spans_eytz.as_ref().map(|_| Arc::clone(&prot_none_spans));
             let map = TileMap {
                 spans: Arc::new(spans.clone()),
                 spans_eytz: spans_eytz.clone(),
                 pending_spans: empty_spans(),
                 pending_eytz: None,
-                prot_none_spans: Arc::new(spans.clone()),
+                prot_none_spans,
                 prot_none_eytz: spans_eytz,
+                prot_none_eytz_src,
                 host_spans: empty_spans(),
                 reach_spans: empty_spans(),
                 reach_eytz: None,

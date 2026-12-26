@@ -159,16 +159,19 @@ impl<T> TileRegistry<T> {
         }
         let spans_eytz = super::build_eytz(&spans);
         let pending_eytz = super::build_eytz(&pending_spans);
+        let prot_none_spans = if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) };
         let prot_none_eytz = super::build_eytz(&prot_none_spans);
+        let prot_none_eytz_src = prot_none_eytz.as_ref().map(|_| Arc::clone(&prot_none_spans));
         TileMap {
             spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
             pending_spans: if pending_spans.is_empty() { empty_spans() } else { Arc::new(pending_spans) },
-            prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
+            prot_none_spans,
             host_spans: empty_spans(),
             reach_spans: empty_spans(),
             spans_eytz,
             pending_eytz,
             prot_none_eytz,
+            prot_none_eytz_src,
             reach_eytz: None,
             prot_none_gen: 0,
             window_base,
@@ -195,16 +198,19 @@ impl<T> TileRegistry<T> {
         *self.pn_log.borrow_mut() = Log::default();
         let spans_eytz = super::build_eytz(&spans);
         let pending_eytz = super::build_eytz(&pending_spans);
+        let prot_none_spans = if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) };
         let prot_none_eytz = super::build_eytz(&prot_none_spans);
+        let prot_none_eytz_src = prot_none_eytz.as_ref().map(|_| Arc::clone(&prot_none_spans));
         TileMap {
             spans: if spans.is_empty() { empty_spans() } else { Arc::new(spans) },
             pending_spans: if pending_spans.is_empty() { empty_spans() } else { Arc::new(pending_spans) },
-            prot_none_spans: if prot_none_spans.is_empty() { empty_spans() } else { Arc::new(prot_none_spans) },
+            prot_none_spans,
             host_spans: empty_spans(),
             reach_spans: empty_spans(),
             spans_eytz,
             pending_eytz,
             prot_none_eytz,
+            prot_none_eytz_src,
             reach_eytz: None,
             prot_none_gen: next_prot_none_gen(),
             window_base,
@@ -294,10 +300,12 @@ impl<T> TileRegistry<T> {
         } else {
             super::build_eytz(&pending_spans)
         };
-        let prot_none_eytz = if Arc::ptr_eq(&prot_none_spans, &prev.prot_none_spans) {
-            prev.prot_none_eytz.clone()
+        let (prot_none_eytz, prot_none_eytz_src) = if Arc::ptr_eq(&prot_none_spans, &prev.prot_none_spans) {
+            (prev.prot_none_eytz.clone(), prev.prot_none_eytz_src.clone())
         } else {
-            super::build_eytz(&prot_none_spans)
+            let eytz = super::build_eytz(&prot_none_spans);
+            let src = eytz.as_ref().map(|_| Arc::clone(&prot_none_spans));
+            (eytz, src)
         };
         let reach_eytz = if Arc::ptr_eq(&reach_spans, &prev.reach_spans) {
             prev.reach_eytz.clone()
@@ -313,6 +321,7 @@ impl<T> TileRegistry<T> {
             spans_eytz,
             pending_eytz,
             prot_none_eytz,
+            prot_none_eytz_src,
             reach_eytz,
             prot_none_gen,
             window_base: prev.window_base,
@@ -798,5 +807,54 @@ mod tests {
         let (out, changed) = apply_flips_tracked(&base, &many_change);
         assert!(changed);
         assert_eq!(out, apply_flips(&base, &many_change));
+    }
+
+    #[test]
+    fn prot_none_eytz_getter_tracks_spans_arc_and_light_updates() {
+        let mut reg: TileRegistry<u32> = TileRegistry::default();
+        for i in 0..15u64 {
+            reg.insert_tile((1, i), i as u32, &[(0x200 + i * 2) * P], true);
+        }
+        let m15 = map_of(&reg);
+        assert!(m15.prot_none_eytz().is_none(), "below BLOOD_EYTZ_MIN_SPANS");
+
+        reg.insert_tile((1, 15), 15, &[(0x200 + 30) * P], true);
+        let m16 = map_of(&reg);
+        if !super::super::blood_tile_scan_enabled() {
+            assert!(m16.prot_none_eytz().is_none());
+            return;
+        }
+        let e16 = m16.prot_none_eytz().expect("16 disjoint spans build eytz");
+        assert_eq!(e16.len(), 16);
+
+        // No-op light snapshot keeps exact same Arc<EytzRanges>.
+        let m_noop = reg.snapshot_map_light(&m16).expect("light");
+        let e_noop = m_noop.prot_none_eytz().expect("shared across noop");
+        assert!(Arc::ptr_eq(&e_noop, &e16));
+
+        // Non-prot_none tile insert keeps exact same Arc<EytzRanges>.
+        reg.insert_tile((2, 0), 100, &[0x400 * P], false);
+        let m_ro = reg.snapshot_map_light(&m_noop).expect("light");
+        let e_ro = m_ro.prot_none_eytz().expect("shared across RO insert");
+        assert!(Arc::ptr_eq(&e_ro, &e16));
+
+        // Replacing pub prot_none_spans Arc (even with same len) invalidates getter.
+        let mut m_replaced = m16.clone();
+        let other: Vec<(u64, u64)> = (0..16u64).map(|i| ((0x800 + i * 2) * P, (0x801 + i * 2) * P)).collect();
+        m_replaced.prot_none_spans = Arc::new(other);
+        assert!(m_replaced.prot_none_eytz().is_none());
+
+        // Arc::make_mut copies on write because prot_none_eytz_src retains an Arc ref.
+        let mut m_mut = m16.clone();
+        let orig_ptr = Arc::as_ptr(&m_mut.prot_none_spans);
+        Arc::make_mut(&mut m_mut.prot_none_spans)[0] = (0x900 * P, 0x901 * P);
+        assert_ne!(Arc::as_ptr(&m_mut.prot_none_spans), orig_ptr);
+        assert!(m_mut.prot_none_eytz().is_none());
+        assert!(m16.prot_none_eytz().is_some(), "original map remains valid");
+
+        // Flipping one prot_none page off drops to 15 spans -> None.
+        reg.set_prot_none((1, 0), false);
+        let m_drop = reg.snapshot_map_light(&m_ro).expect("light");
+        assert!(m_drop.prot_none_eytz().is_none());
     }
 }

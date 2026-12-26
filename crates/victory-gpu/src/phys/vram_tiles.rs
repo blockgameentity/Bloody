@@ -125,9 +125,10 @@ static POOL: OnceLock<Arc<TileSlabPool>> = OnceLock::new();
 static PUBLISHED: LazyLock<ArcSwap<TileMap>> = LazyLock::new(|| ArcSwap::from_pointee(TileMap::default()));
 static PUB_SEQ: AtomicU64 = AtomicU64::new(0);
 static PROT_NONE_EYTZ_GEN: AtomicU64 = AtomicU64::new(u64::MAX);
-static PROT_NONE_EYTZ: LazyLock<ArcSwap<(u64, victory_blood::range_scan::EytzRanges)>> =
-    LazyLock::new(|| ArcSwap::from_pointee((u64::MAX, victory_blood::range_scan::EytzRanges::default())));
+static PROT_NONE_EYTZ: LazyLock<ArcSwap<(u64, Arc<victory_blood::range_scan::EytzRanges>)>> =
+    LazyLock::new(|| ArcSwap::from_pointee((u64::MAX, Arc::new(victory_blood::range_scan::EytzRanges::default()))));
 static PROT_NONE_EYTZ_REBUILDS: AtomicU64 = AtomicU64::new(0);
+static PROT_NONE_EYTZ_SHARED: AtomicU64 = AtomicU64::new(0);
 static PROT_NONE_EYTZ_SKIPS: AtomicU64 = AtomicU64::new(0);
 static REG: LazyLock<reglock::RegLock> = LazyLock::new(reglock::RegLock::global);
 static MAKE: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -272,9 +273,16 @@ fn store_map(reg: &TileRegistry<Arc<TileState>>, map: TileMap) {
     let blood = crate::resource::range_blood::enabled();
     let update_eytz = blood && PROT_NONE_EYTZ_GEN.load(Relaxed) != pn_gen;
     if update_eytz {
-        let eytz = victory_blood::range_scan::EytzRanges::from_spans(map.prot_none_spans.as_ref().clone());
+        let eytz = if let Some(shared) = map.prot_none_eytz() {
+            PROT_NONE_EYTZ_SHARED.fetch_add(1, Relaxed);
+            shared
+        } else {
+            PROT_NONE_EYTZ_REBUILDS.fetch_add(1, Relaxed);
+            Arc::new(victory_blood::range_scan::EytzRanges::from_spans(
+                map.prot_none_spans.as_ref().clone(),
+            ))
+        };
         PROT_NONE_EYTZ.store(Arc::new((pn_gen, eytz)));
-        PROT_NONE_EYTZ_REBUILDS.fetch_add(1, Relaxed);
     } else if blood {
         PROT_NONE_EYTZ_SKIPS.fetch_add(1, Relaxed);
     }
@@ -686,6 +694,7 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> { sync::
 fn counts_provider(out: &mut Vec<(String, u64)>) {
     out.push(("vram_tiles.live_tiles".into(), LIVE.load(Relaxed)));
     out.push(("vram_tiles.eytz_rebuilds".into(), PROT_NONE_EYTZ_REBUILDS.load(Relaxed)));
+    out.push(("vram_tiles.eytz_shared".into(), PROT_NONE_EYTZ_SHARED.load(Relaxed)));
     out.push(("vram_tiles.eytz_skips".into(), PROT_NONE_EYTZ_SKIPS.load(Relaxed)));
     whole::counts(out);
     hostbind::counts(out);

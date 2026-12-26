@@ -70,3 +70,21 @@ pub(crate) fn next_run_start(address: u64) -> NextRun {
 pub fn set_title_memory_next_run(lookup: NextRunLookup) {
     let _ = NEXT.set(lookup);
 }
+
+/// Whether every 64 KiB page covering `[va, va + len)` is mapped and shown exclusively at that
+/// address: `Some(true)` = exclusive, `Some(false)` = aliased, `None` = unknown or has a hole.
+pub type RangeAloneLookup = fn(u64, u64) -> Option<bool>;
+static RANGE_ALONE: OnceLock<RangeAloneLookup> = OnceLock::new();
+
+/// Answers whether `[va, va + len)` is fully covered by exclusively mapped physical pages under
+/// a single books read lock (`None` when no hook is registered or coverage is unknown/incomplete).
+#[allow(dead_code)]
+pub(crate) fn range_alone(va: u64, len: u64) -> Option<bool> {
+    RANGE_ALONE.get()?(va, len)
+}
+
+/// Registers the title memory manager's single-lock alias-exclusivity predicate (the first one
+/// stays).
+pub fn set_title_memory_range_alone(lookup: RangeAloneLookup) {
+    let _ = RANGE_ALONE.set(lookup);
+}
