@@ -301,3 +301,35 @@ fn canonical_pairs_collapse_suffixes_stay_distinct_and_book_is_append_only() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+
+/// `wg_fold`'s push range changed every pipeline's layout under an unchanged translator: an index of the layout
+/// before it says "built" for pipelines the next load would compile cold.
+#[test]
+fn an_index_of_the_layout_before_the_fold_push_range_is_dropped() {
+    let dir = tmp("index-state");
+    let done: HashSet<String> = [C1.to_owned()].into();
+    save_index(&dir, &done, "t1").unwrap();
+    assert_eq!(load_index(&dir, Some("t1")), done);
+    let path = dir.join(INDEX);
+    let now = std::fs::read_to_string(&path).unwrap();
+    let old = now.replace(victory_vulkan::cache_identity::STATE_VERSION, "warm-state-2");
+    assert_ne!(now, old, "the index names a state version after warm-state-2");
+    std::fs::write(&path, old).unwrap();
+    assert!(load_index(&dir, Some("t1")).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `scripts/warmd` signs a finished pass by itself: it takes the first `warm-state-N` of `cache_identity.rs` and the
+/// switches it lists by name (`--key-vars` prints translation switches only).
+#[test]
+fn warmd_signs_the_state_version_and_the_layout_switches() {
+    let source = include_str!("../../victory-vulkan/src/cache_identity.rs");
+    let at = source.find("warm-state-").unwrap();
+    assert!(source[at..].starts_with(&format!("{}\"", victory_vulkan::cache_identity::STATE_VERSION)));
+    let warmd = include_str!("../../../scripts/warmd");
+    let keyed = warmd.lines().find(|l| l.trim_start().starts_with("keyed=")).unwrap();
+    let named = keyed.split_once("for v in ").unwrap().1.split_once("$(").unwrap().0;
+    let named: Vec<&str> = named.split_whitespace().collect();
+    assert_eq!(named, ["VICTORY_QUAD_MASK_DYNAMIC", "VICTORY_WG_FOLD"]);
+    assert!(warmd.lines().any(|l| l.trim_start().starts_with("sig=") && l.contains("$sv") && l.contains("$keyed")));
+}

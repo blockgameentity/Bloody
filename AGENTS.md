@@ -167,7 +167,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       `VICTORY_RAYTRACING`** (2026-12-16: a warm into the config's `~/gta6/cache` left the load on
       `~/.cache/victory/cache` with 788 queued, 114k null binds and a black world). With them it takes 7 min
       after a translator change (`WARMD_JOBS=28 WARMD_MAX=22G WARMD_RAMP_MIB=384`: 25-28 compiles at once).
-    - `scripts/warmd` counts the keyed switches that are set as part of "up to date" (since 2026-12-25), so
+    - `scripts/warmd` counts the keyed switches that are set as part of "up to date" (since 2026-12-25), and the two that
+      change the pipeline layout, `VICTORY_QUAD_MASK_DYNAMIC` and `VICTORY_WG_FOLD` (since 2026-12-26), so
       `scripts/load --warm <name> VICTORY_X=1` builds that switch's shaders.
     - A/B top-up warms now run one translate thread per 768 MiB of the ceiling (26 at 20 GiB).
 - **The VRAM pool cut big views: proved, the cause of the black probe lighting.**
