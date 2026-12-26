@@ -42,6 +42,9 @@ pub fn wants_folder(options: &Options) -> bool {
     !options.dump_at_scene.is_empty() || options.shots.is_some() || std::env::var_os("VICTORY_SHOTS").is_some_and(|v| !v.is_empty())
 }
 
+/// Real-time runs have 0 to 20 % silence in the cutscene; the starved ones (w400, w401, w403) 63 %.
+const SLOW_SILENT: f64 = 0.3;
+
 /// What the run's `world clock:` lines and `shots/index.txt` say.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorldClock {
@@ -53,6 +56,8 @@ pub struct WorldClock {
     pub real_s: f64,
     pub presents: u64,
     pub stalls: u64,
+    /// Share of the title's sound that was silence between the first and the last `audio stats:` line after the first world frame.
+    pub silent: Option<f64>,
     /// `(seconds, file)` of the pictures written.
     pub shots: Vec<(f64, String)>,
 }
@@ -63,7 +68,15 @@ impl WorldClock {
         let word = |line: &str, key: &str| line.split_ascii_whitespace().find_map(|w| w.strip_prefix(key).map(str::to_owned));
         let num = |line: &str, key: &str| word(line, key).and_then(|v| v.parse::<f64>().ok());
         let mut out: Option<WorldClock> = None;
+        let mut sound: Option<(f64, f64)> = None;
         for line in log.lines() {
+            if let (Some(w), Some((_, stats))) = (out.as_mut(), line.split_once("audio stats: "))
+                && let (Some(pushed), Some(silent)) = (num(stats, "pushed="), num(stats, "silent="))
+            {
+                let (p0, s0) = *sound.get_or_insert((pushed, silent));
+                w.silent = (pushed > p0).then(|| (silent - s0) / (pushed - p0));
+                continue;
+            }
             let Some((_, rest)) = line.split_once(HEAD) else { continue };
             if rest.starts_with("first world frame") {
                 out = Some(WorldClock {
@@ -105,6 +118,10 @@ impl WorldClock {
         if self.stalls > 0 {
             out.push(format!("scene clock   {} stretches of over 1 s without a present: the clock ran on in them, times after the first do not match other runs", self.stalls));
         }
+        if let Some(silent) = self.silent.filter(|_| self.locked) {
+            let slow = if silent > SLOW_SILENT { ": the title's sound starved and its cutscene ran SLOW by about that share, see VICTORY_FRAME_CLOCK_SOUND_MS" } else { "" };
+            out.push(format!("scene clock   {:.0} % of the title's sound was silent{slow}", silent * 100.0));
+        }
         if let (Some(first), Some(last)) = (self.shots.first(), self.shots.last()) {
             out.push(format!("shots         {} pictures, {:.3} to {:.3} s after the first world frame: shots/index.txt", self.shots.len(), first.0, last.0));
         }
@@ -113,7 +130,7 @@ impl WorldClock {
 
     pub fn json(&self) -> String {
         format!(
-            "{{\"first_frame\":{},\"first_s\":{:.3},\"locked\":{},\"title_s\":{:.3},\"real_s\":{:.3},\"presents\":{},\"stalls\":{},\"shots\":{}}}",
+            "{{\"first_frame\":{},\"first_s\":{:.3},\"locked\":{},\"title_s\":{:.3},\"real_s\":{:.3},\"presents\":{},\"stalls\":{},\"silent\":{},\"shots\":{}}}",
             self.first_frame,
             self.first_s,
             self.locked,
@@ -121,6 +138,7 @@ impl WorldClock {
             self.real_s,
             self.presents,
             self.stalls,
+            self.silent.map_or_else(|| "null".to_owned(), |s| format!("{s:.3}")),
             self.shots.len()
         )
     }
@@ -163,5 +181,23 @@ mod tests {
         }
         assert_eq!(WorldClock::parse("nothing", index), None);
         serde_json::from_str::<serde_json::Value>(&w.json()).unwrap();
+    }
+
+    /// Lines of w400 (cut): the sound before the first world frame does not count.
+    #[test]
+    fn a_starved_sound_engine_is_said() {
+        let stats = |pushed: u64, silent: u64| format!("a INFO x: audio stats: device_frames=1 silenced=0 | WASAPI-Spatial: pushed={pushed} dropped=0 silent={silent} underrun=0\n");
+        let run = |locked: bool, silent: u64| {
+            let head = format!("a INFO x: world clock: first world frame=31410 title_s=27.699 locked={locked}\n");
+            let log = [stats(947_520, 900_000), head, stats(1_000_000, 910_000), stats(1_500_000, 910_000 + silent), stats(2_000_000, 910_000 + 2 * silent)].concat();
+            WorldClock::parse(&log, "").unwrap()
+        };
+        let slow = run(true, 320_000);
+        assert_eq!(slow.silent, Some(0.64));
+        assert!(slow.lines().join("\n").contains("64 % of the title's sound was silent: the title's sound starved"));
+        let good = run(true, 10_000).lines().join("\n");
+        assert!(good.contains("2 % of the title's sound was silent") && !good.contains("starved"), "{good}");
+        assert!(!run(false, 320_000).lines().join("\n").contains("silent"));
+        serde_json::from_str::<serde_json::Value>(&slow.json()).unwrap();
     }
 }
