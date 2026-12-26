@@ -33,6 +33,8 @@ const RANGE_MOST: u64 = 256 << 20;
 /// Page-rounded `[lo, hi)`, disjoint and never touching.
 static RANGES: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 static ANY: AtomicBool = AtomicBool::new(false);
+/// Moves with every change of [`RANGES`] (under its lock).
+static VERSION: AtomicU64 = AtomicU64::new(0);
 static NOTES: AtomicU64 = AtomicU64::new(0);
 static DEMOTED: AtomicU64 = AtomicU64::new(0);
 static SKIPS: AtomicU64 = AtomicU64::new(0);
@@ -177,7 +179,14 @@ fn add(mut lo: u64, mut hi: u64) -> bool {
     }
     ranges.push((lo, hi));
     ANY.store(true, Release);
+    VERSION.fetch_add(1, Release);
     true
+}
+
+/// The version of the kept ranges: what [`overlaps`] said holds until it moves (read it before asking).
+#[inline]
+pub(crate) fn version() -> u64 {
+    VERSION.load(Acquire)
 }
 
 /// Whether nothing was ever kept (the callers' cheap exit).

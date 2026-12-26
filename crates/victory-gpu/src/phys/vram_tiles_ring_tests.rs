@@ -48,7 +48,9 @@ fn a_ring_range_is_kept_by_every_promoter_question_and_its_neighbours_are_not() 
     super::super::TEST_TRACKING.store(true, SeqCst);
     // An address range nothing else in the test binary touches; the view starts and ends inside pages.
     let ring = 0x3c_0000_0000u64;
+    let v0 = version();
     note(ring + 0x8000, 3 * G);
+    assert_ne!(version(), v0, "a new range ends what was remembered of the old ones");
     for page in 0..4 {
         assert!(contains(ring + page * G), "page {page}");
         assert!(super::super::keep_on_host(ring + page * G), "`keep_on_host` is what promote_batch asks");
@@ -60,7 +62,10 @@ fn a_ring_range_is_kept_by_every_promoter_question_and_its_neighbours_are_not() 
     // The second view of the ring touches the first: one range, and a repeat adds none.
     let before = RANGES.read().len();
     note(ring + 4 * G, G);
+    let grown = version();
     note(ring + 0x8000, 3 * G);
+    assert_eq!(version(), grown, "a repeat changes nothing");
+    assert_ne!(grown, v0 + 1, "the range that grew did");
     assert_eq!(RANGES.read().len(), before);
     assert!(contains(ring + 4 * G));
     RANGES.write().retain(|&(a, _)| a != ring);

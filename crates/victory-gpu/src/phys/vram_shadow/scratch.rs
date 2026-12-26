@@ -167,14 +167,15 @@ pub(crate) fn note(list: usize, ranges: &[(u64, u64)]) {
     note_with(list, ranges, cfg.min_bytes, cfg.max_bytes);
 }
 
-/// [`note`] with caller-loaded `enabled` check and `(lo, hi)` bounds.
-pub(super) fn note_with(list: usize, ranges: &[(u64, u64)], lo: u64, hi: u64) {
+/// [`note`] with caller-loaded `enabled` check and `(lo, hi)` bounds. `true`: it did nothing, and would not for these ranges and this
+/// program however often it is asked (marks are never taken back). An answer of [`OTHER`] is `false`: it names the list, not the program.
+pub(super) fn note_with(list: usize, ranges: &[(u64, u64)], lo: u64, hi: u64) -> bool {
     if ranges.is_empty() || !enabled() {
-        return;
+        return true;
     }
     let filter = kernels();
     if filter.is_empty() {
-        return;
+        return true;
     }
     let mark_gen = C_MARKED.load(Acquire);
     let mut todo = [(0u64, 0u64); 8];
@@ -203,21 +204,22 @@ pub(super) fn note_with(list: usize, ranges: &[(u64, u64)], lo: u64, hi: u64) {
         });
     }
     if n == 0 {
-        return;
+        return true;
     }
     let todo = &todo[..n];
     // The list is part of the key: another program's dispatch of the same ranges must not answer for this one.
     let (key, epoch) = (Repeat::key(todo) ^ (list as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, crate::frame::current());
     if OTHER.with(|r| r.seen(key, epoch)) {
-        return;
+        return false;
     }
     if crate::indirect_audit::matching_compute(list, filter, false).is_none() {
         OTHER.with(|r| r.remember(key, epoch));
-        return;
+        return true;
     }
     for &(start, len) in todo {
         mark(start, len);
     }
+    false
 }
 
 #[cfg(test)]
@@ -281,6 +283,22 @@ mod tests_note {
         assert!(is_marked(a, 5_990_400) && is_marked(b, 5_990_400), "both 5.99 MB UAVs");
         assert!(!is_marked(small, 3072), "a 3 KiB range is not a large shadow's");
         assert!(claim(a, 5_990_400) && !claim(a, 5_990_401));
+    }
+
+    #[test]
+    fn only_an_answer_that_names_the_program_is_final() {
+        if !enabled() {
+            return;
+        }
+        let (list, other) = (LIST_SCRATCH + 16, LIST_OTHER + 16);
+        crate::indirect_audit::note_compute_pipeline(list, "fa264909039d99a6", true);
+        crate::indirect_audit::note_compute_pipeline(other, "151fe94a551b2bbe", true);
+        let r = [(0x7e30_0000_0000u64, 5_990_400u64)];
+        let note = |l| note_with(l, &r, 256 << 10, 64 << 20);
+        assert!(note(other), "the program was asked");
+        assert!(!note(other), "the memo was: it would say the same after a rebind of the list");
+        assert!(!note(list), "it marked");
+        assert!(note(list) && note(other), "marked for good");
     }
 
     #[test]

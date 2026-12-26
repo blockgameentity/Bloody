@@ -80,6 +80,7 @@ mod hold;
 mod home;
 mod life;
 mod plan;
+mod quiet;
 pub(crate) mod raybin;
 mod recent;
 mod refresh;
@@ -403,6 +404,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     gpu_wait::counts(out);
     standing::counts(out);
     steady::counts(out);
+    quiet::counts(out);
     recent::counts(out);
     out.push(("vram_shadow.trap_redundant_releases".into(), hold::C_REDUNDANT.load(Relaxed)));
 }
@@ -512,13 +514,24 @@ pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
     }
     // The pre-skinning output ring takes no tiles; a shadow only unless `VICTORY_SKIN_RING_HOST=host` (`vram_tiles_ring.rs`).
     crate::skin_alloc::keep_ring_host(list);
+    if quiet::enabled() {
+        quiet::through(list, ranges, || note_dispatch_now(list, ranges));
+    } else {
+        note_dispatch_now(list, ranges);
+    }
+}
+
+/// The note itself, and how long its answer holds when it did nothing (`quiet.rs`).
+fn note_dispatch_now(list: usize, ranges: &[(u64, u64)]) -> quiet::Quiet {
     use crate::phys::vram_tiles::written::ring;
+    let mut quiet = quiet::Quiet::Always;
     let kept: smallvec::SmallVec<[(u64, u64); 8]>;
     let mut ranges = ranges;
     if !ring::empty() {
         for &(s, l) in ranges {
             if ring::overlaps(s, l) && !serves(s, l) {
                 ring::note_unshadowed();
+                quiet = quiet::Quiet::No;
             }
         }
         if ranges.iter().any(|&(s, l)| ring::kept_from_shadows(s, l)) {
@@ -527,8 +540,10 @@ pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
         }
     }
     let cfg = range_cfg();
-    scratch::note_with(list, ranges, cfg.min_bytes, cfg.max_bytes);
-    note_ranges_with(list, ranges, cfg);
+    if !scratch::note_with(list, ranges, cfg.min_bytes, cfg.max_bytes) {
+        quiet = quiet::Quiet::No;
+    }
+    quiet.min(note_ranges_with(list, ranges, cfg))
 }
 
 /// What the kernel lists say of the program bound on `list`: small ranges, medium ranges, read back by the CPU.
@@ -544,7 +559,8 @@ fn kernel_kind(list: usize) -> [bool; 3] {
 }
 
 /// `ranges` were written in `frame`: into the steady book, once a thread and frame (what a read-back program writes, always).
-fn note_steady(ranges: &mut smallvec::SmallVec<[(u64, u64); 8]>, frame: u64, read_back: bool) {
+/// Whether nothing was left to enter.
+fn note_steady(ranges: &mut smallvec::SmallVec<[(u64, u64); 8]>, frame: u64, read_back: bool) -> bool {
     const MARK: u64 = 1 << 63;
     if !read_back {
         SEEN.with(|s| {
@@ -556,15 +572,17 @@ fn note_steady(ranges: &mut smallvec::SmallVec<[(u64, u64); 8]>, frame: u64, rea
             ranges.retain(|r| s.insert((r.0, r.1 | MARK), frame) != Some(frame));
         });
     }
-    if !ranges.is_empty() {
-        life::start_worker();
-        steady::note(ranges, frame, read_back);
+    if ranges.is_empty() {
+        return true;
     }
+    life::start_worker();
+    steady::note(ranges, frame, read_back);
+    false
 }
 
-fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
+fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) -> quiet::Quiet {
     if ranges.is_empty() || !ranges.iter().any(|&(s, l)| s >= 0x10000 && cfg.is_candidate_len(l)) {
-        return;
+        return quiet::Quiet::Always;
     }
     // Whether the program is on the list of small and of medium ranges, and whether the CPU reads what it writes.
     let mut kernel: Option<[bool; 3]> = None;
@@ -577,7 +595,7 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
     if let Some((key, epoch)) = repeat
         && REPEAT.with(|r| r.seen(key, epoch))
     {
-        return;
+        return quiet::Quiet::Frame;
     }
     let mut pure = true;
     let mut fresh_buf: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
@@ -651,8 +669,16 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
             }
         });
     }
-    if !steady_buf.is_empty() && frame != u64::MAX {
-        note_steady(&mut steady_buf, frame, kernel.is_some_and(|k| k[2]));
+    // With no candidate among them nothing here asked the frame.
+    let mut quiet = if !pure {
+        quiet::Quiet::No
+    } else if any_cand || !steady_buf.is_empty() {
+        quiet::Quiet::Frame
+    } else {
+        quiet::Quiet::Always
+    };
+    if !steady_buf.is_empty() && frame != u64::MAX && !note_steady(&mut steady_buf, frame, kernel.is_some_and(|k| k[2])) {
+        quiet = quiet::Quiet::No;
     }
     if pure
         && let Some((key, _)) = repeat
@@ -662,6 +688,7 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg) {
         let epoch = frame.wrapping_add(SEEN_CLEARS.with(std::cell::Cell::get) << 40);
         REPEAT.with(|r| r.remember(key, epoch));
     }
+    quiet
 }
 
 #[cfg(test)]
