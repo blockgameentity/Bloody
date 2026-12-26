@@ -72,7 +72,7 @@ fn console_census() {
         while pause.as_ref().is_some_and(|p| std::path::Path::new(p).exists()) {
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
-        let (mut stores, mut differs) = (0, None);
+        let (mut stores, mut differs, mut own) = (0, None, false);
         let mut said = String::new();
         for seed in seeds.clone() {
             let run = std::panic::AssertUnwindSafe(|| both(&e.program, seed));
@@ -80,6 +80,8 @@ fn console_census() {
             match v {
                 WgVerdict::Match { stores: n, .. } => stores += n,
                 WgVerdict::Skip(why) => said += &format!("\n    seed {seed} {side} SKIP {}", why.chars().take(200).collect::<String>()),
+                // LDS the program reads before it writes: undefined on the console too, and nothing else differs.
+                WgVerdict::Mismatch(m) if m.iter().all(|(class, _)| class.starts_with("ub:undefined: workgroup")) => own = true,
                 WgVerdict::Mismatch(m) => {
                     differs.get_or_insert(seed);
                     said += &format!("\n    seed {seed} {side} DIFFERS, {} classes", m.len());
@@ -98,6 +100,9 @@ fn console_census() {
         }
         let kind = if differs.is_some() { "differs" } else if !said.is_empty() { "not compared" } else { "match" };
         count(kind.into());
+        if own {
+            count("reads LDS nobody wrote, as on the console".into());
+        }
         if said.is_empty() && stores == 0 {
             count("match, but nothing stored to memory".into());
         }

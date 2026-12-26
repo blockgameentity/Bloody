@@ -246,12 +246,12 @@ impl Native<'_> {
                 let n = if name.contains("format_") && stride != 0 { n.min((stride / 4).max(1) as u32) } else { n };
                 let words = [w(0), w(1), w(2), w(3)];
                 let (bytes, whole) = match sub { Some((b, _)) => (b, true), None => (0, name.contains("format_")) };
-                // A load's channels the format has not: 0, and 1 for the fourth, which is not compared: the fake stamp
-                // names no format, and without one the translation reads 0 there.
+                // A load's channels the format has not: 0, for the fourth too (1 on the console): the fake stamp
+                // names no format, and without one the translation reads 0. `tests_typed.rs` has the formats.
                 if name.starts_with("buffer_load_format_") && self.lane_on() {
                     for k in n..named {
-                        self.tainting = k == 3;
-                        self.write32(&Operand::Vector { reg: d + k as u8, dwords: 1 }, if k == 3 { 1f32.to_bits() } else { 0 })?;
+                        self.tainting = false;
+                        self.write32(&Operand::Vector { reg: d + k as u8, dwords: 1 }, 0)?;
                     }
                 }
                 let past = *idxen && name.starts_with("buffer_load") && starts_past_4g(words, index, stride);
