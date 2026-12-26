@@ -22,7 +22,7 @@ pub const POOL_SLOTS: u32 = 8192;
 pub const START: u64 = u64::MAX - 1;
 
 /// The label of an interval that holds consecutive binds of pipelines outside the hot set
-/// (`VICTORY_GPU_TS_HOT`): they share one mark, so the profiler adds a drain per hot/tail transition
+/// (`VICTORY_GPU_TS_HOT`): they share one mark, so there is one mark per hot/tail transition
 /// instead of one per bind.
 pub const GROUP: u64 = u64::MAX - 2;
 
@@ -70,8 +70,8 @@ pub enum Mode {
     /// No marks.
     Off,
     /// `1`: a mark before every pipeline bind, to say which pipeline the time goes to. Each is an
-    /// `ALL_COMMANDS` write, so the dispatches it sits between no longer overlap: the frame measured
-    /// is longer than the frame run.
+    /// `ALL_COMMANDS` write: later work does not wait for it, but overlapped work is charged to whichever
+    /// job finishes last. About 0-0.3 ms a frame in all (w308/w309 against w314).
     PerBind,
     /// `submit`: two marks per command buffer (`TOP_OF_PIPE` first, `BOTTOM_OF_PIPE` last) and
     /// nothing between, so nothing inside the buffer waits for the profiler. The GPU frame of a plain

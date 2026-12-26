@@ -3,9 +3,9 @@
 //! Two parts, both from the intervals `gpu_time` already resolves (no extra GPU work):
 //!
 //! - **An interval histogram, always on with `VICTORY_GPU_TIMESTAMPS=1`**: how many marks a window had and
-//!   how long each interval was, in 1 us steps up to 16 us and coarser above. Every mark is a full
-//!   `ALL_COMMANDS` drain (`victory_vulkan::timestamps`), so the shortest intervals are a floor the profiler
-//!   puts under every bind; the histogram says how many ms/frame sit under it. Logged as one
+//!   how long each interval was, in 1 us steps up to 16 us and coarser above. A mark is written
+//!   when everything before it has finished (`ALL_COMMANDS`) and holds nothing back: an interval runs from
+//!   one completion to the next, so work that overlapped shows as short intervals beside a long one. Logged as one
 //!   `GPU time intervals:` event per window, read by the harness (`perf tail` lines).
 //! - **`VICTORY_GPU_TIME_ALL=1` (off)**: every pipeline of every window as a row of
 //!   `gpu-time-all-<suffix>.tsv` beside `VICTORY_COUNTERS` (or `VICTORY_GPU_TIME_ALL=<file>`), and the log's
