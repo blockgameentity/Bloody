@@ -40,6 +40,11 @@ refused). Ported from [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) (M
   | `4a24418` | distance at which a box fits the view | kept: 16:9 stands farther back, so the box always fits; the real ratio moves the camera closer than on the console |
 - **Protection:** a patched page gets its own section's protection back (constants were left executable on
   Linux); a page that does not take it ends the run.
+- **3D viewports and CPU occlusion follow the output** (2026-12-26, from the disassembly, not run). Viewports built at `58b60f0`, `5b6d8f0`,
+  `5b6dab0` and `874e80` take the aspect at `+0x8013340`, which `875aa0` copies from `+0xa943960` = output width / height (`224357a`, `1eb9b1b`)
+  just before each read. `5e131e0` puts 4:3 or 16:9 there once, and the next `875aa0` replaces it. The CPU occluder rasteriser (`b281f0`)
+  copies the whole source viewport and changes only its window, to 128x72, and its shift: its picture covers the same wide view.
+  Not identified one by one: shadow cascades, light and probe culling, streaming.
 - **Known imperfect, as upstream says:** some title cards and the intro cutscene are stretched. Not patched
   (2026-12-26): the disassembly names the code that can stretch, not which of it draws them. Read, not run:
 
