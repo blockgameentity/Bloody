@@ -148,6 +148,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_PLACED_VOLATILE_SUBMIT=1` (2026-12-26, **off**, CPU-proved only, no warm): small placed textures the CPU keeps rewriting (the occlusion
       buffer) are compared with their memory again before each submission and written again in place. A bind compares once per `frame::current()`,
       which counts the title's frame-origin waits, not recorded frames. Read `placed_volatile.submit.{checks,rewritten,refused}`.
+    - `VICTORY_PLACED_VOLATILE_UNREAD=1` (2026-12-26, **off**, no warm; needs the ordered rules): a small placed texture filled while the CPU could not
+      read its memory (a page in a VRAM tile) is compared again later; without it, it never is. `placed_volatile.unread` counts such images with
+      the switch on or off (0 = the case does not occur), `unread_remade` the ones made again.
     - `VICTORY_MAP_READBACK` (default on 2026-12-26, CPU-proved only, no warm; `=0` = title memory): a read lock of a texture the GPU
       writes (the exposure value) is answered with a host buffer filled behind each writing submission; it never waits. Read
       `map_readback.{map_buffer,copied,written}`. The water's CPU views do not use `Map` and still read old memory.

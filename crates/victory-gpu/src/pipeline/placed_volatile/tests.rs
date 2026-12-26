@@ -304,6 +304,67 @@ fn an_unreadable_texture_does_not_use_up_the_frames_check() {
     }
 }
 
+fn with_unread<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    TEST_UNREAD.with(|t| t.set(Some(on)));
+    let r = with_rules(true, f);
+    TEST_UNREAD.with(|t| t.set(None));
+    r
+}
+
+/// Fault 5: the image is filled while the CPU cannot read the memory (a page in a VRAM tile, which the
+/// GPU detile reads itself). The page comes home, the CPU rewrites it: that must be found.
+#[test]
+fn an_image_filled_from_unreadable_memory_is_compared_once_it_can_be_read() {
+    let _serial = crate::test_serial::lock();
+    let desc = ResourceDesc::sampled(71, 256, 256);
+    let size = crate::resource::texture_layout(&desc).expect("BC1 layout").size as usize;
+    let mut memory = vec![0u8; size];
+    let addr = memory.as_mut_ptr() as u64;
+    let start = SEEN_COUNT.load(Ordering::Acquire);
+    with_unread(false, || {
+        made(addr, &desc, &Before { seen: seen(addr), bytes: None }, true);
+        crate::frame::test_advance();
+        assert_eq!(status(addr, &desc), Status::Same, "the fault: no record, so no later rewrite is seen");
+    });
+    with_unread(true, || {
+        // What `before` answers for a protected page.
+        made(addr, &desc, &Before { seen: seen(addr), bytes: None }, true);
+        assert_eq!(status(addr, &desc), Status::Same, "not asked again in the frame it was made");
+        // SAFETY: `memory` lives to the end of the test and nothing else borrows it.
+        unsafe { std::ptr::write_volatile((addr as *mut u8).add(100), 1) };
+        crate::frame::test_advance();
+        let Status::Due(due) = status(addr, &desc) else { panic!("an image nobody could check is never compared") };
+        compare(addr, &desc, due);
+        assert_eq!(status(addr, &desc), Status::Dirty);
+        // Made again from readable memory: an ordinary record, no second remake.
+        made(addr, &desc, &before(addr, &desc), true);
+        crate::frame::test_advance();
+        let Status::Due(due) = status(addr, &desc) else { panic!("a new frame asks for a check") };
+        compare(addr, &desc, due);
+        assert_eq!(status(addr, &desc), Status::Same);
+        forget(addr, seen(addr));
+    });
+    assert_eq!(SEEN_COUNT.load(Ordering::Acquire), start);
+}
+
+/// While the page stays away it costs one question a frame and no remake.
+#[test]
+fn an_image_of_memory_that_stays_unreadable_is_asked_about_once_a_frame() {
+    let _serial = crate::test_serial::lock();
+    let desc = ResourceDesc::sampled(71, 256, 256);
+    let addr = 0xDEAD_BEEF_0000u64;
+    with_unread(true, || {
+        made(addr, &desc, &before(addr, &desc), true);
+        for _ in 0..3 {
+            crate::frame::test_advance();
+            let Status::Due(due) = status(addr, &desc) else { panic!("a new frame asks for a check") };
+            assert!(!compare(addr, &desc, due));
+            assert_eq!(status(addr, &desc), Status::Same);
+        }
+        forget(addr, seen(addr));
+    });
+}
+
 #[test]
 fn seen_count_stays_in_sync_across_forget() {
     let _serial = crate::test_serial::lock();

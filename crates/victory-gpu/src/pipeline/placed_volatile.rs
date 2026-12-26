@@ -30,7 +30,14 @@
 //!   hash it was filled with (`target::shared_bytes`), not taken to show the memory of now. One of
 //!   old bytes is given up and the image made in the same bind (`textures::view_of_memory_now`).
 //!
-//! The same switch orders the hash and the record behind `target::stale` (`target/made_fill.rs`).
+//! `VICTORY_PLACED_VOLATILE_UNREAD=1` (off, runtime, no warm; needs the ordered rules) closes a fifth.
+//! An image can be filled while the CPU cannot read the memory (a page in a VRAM tile, which the GPU
+//! detile reads itself). It gets no record, and an address without one is never compared: every later
+//! rewrite is lost. With the switch it keeps a record without a hash and is made again once the memory
+//! can be read, as nothing says what it shows. `placed_volatile.unread` counts such images with the
+//! switch on or off, `unread_remade` the ones made again.
+//!
+//! The ordered rules also order the hash and the record behind `target::stale` (`target/made_fill.rs`).
 //! The upload is hashed once either way, before it instead of after. `placed_volatile.*` counts.
 //!
 //! `VICTORY_PLACED_VOLATILE_SUBMIT=1` compares the ones rewritten often again before each submission ([`submit`]).
@@ -57,12 +64,17 @@ static HASHES: Sharded = Sharded::new();
 static HASHED_BYTES: Sharded = Sharded::new();
 /// Images reused from another address that showed older bytes than the memory.
 static REUSED_OLD: AtomicU64 = AtomicU64::new(0);
+/// Images filled from memory the CPU could not read then, and how many of them were made again since.
+static UNREAD: AtomicU64 = AtomicU64::new(0);
+static UNREAD_REMADE: AtomicU64 = AtomicU64::new(0);
 
 fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("placed_volatile.hashes".to_owned(), HASHES.get()));
     out.push(("placed_volatile.hash_bytes".to_owned(), HASHED_BYTES.get()));
     out.push(("placed_volatile.rewritten".to_owned(), REMADE.load(Ordering::Relaxed)));
     out.push(("placed_volatile.reused_old".to_owned(), REUSED_OLD.load(Ordering::Relaxed)));
+    out.push(("placed_volatile.unread".to_owned(), UNREAD.load(Ordering::Relaxed)));
+    out.push(("placed_volatile.unread_remade".to_owned(), UNREAD_REMADE.load(Ordering::Relaxed)));
     submit::fields(out);
 }
 
@@ -83,6 +95,8 @@ struct Record {
     id: u64,
     /// Known not to show its memory (ordered rules only).
     dirty: bool,
+    /// The memory could not be read when the image was made: `hash` says nothing (ordered rules only).
+    unread: bool,
 }
 
 /// A comparison to make: the record it is for and the frame it began in.
@@ -167,12 +181,31 @@ impl Book {
         if r.dirty {
             return Outcome::Known;
         }
-        if r.hash == now {
+        if r.hash == now && !r.unread {
             r.checked = r.checked.max(due.frame);
             return Outcome::Same;
         }
+        if r.unread {
+            UNREAD_REMADE.fetch_add(1, Ordering::Relaxed);
+        }
         r.dirty = true;
         Outcome::Rewritten
+    }
+
+    /// The comparison `due` asked for could not read the memory. A texture that was never read is asked
+    /// about once a frame: a CPU write brings its page home first, and the next frame sees that.
+    fn unreadable(&mut self, addr: u64, due: Due) {
+        if let Some(r) = self.get_mut(addr).filter(|r| r.unread && r.id == due.id) {
+            r.checked = r.checked.max(due.frame);
+        }
+    }
+
+    /// `addr`'s image was filled in `frame` from memory the CPU could not read. Whether the address is new.
+    fn commit_unread(&mut self, addr: u64, frame: u64) -> bool {
+        let id = self.next;
+        self.next += 1;
+        let record = Record { hash: 0, checked: frame, id, dirty: false, unread: true };
+        self.map.get_or_insert_with(FxHashMap::default).insert(addr, record).is_none()
     }
 
     /// An image for `addr` is there, `hash` taken in `frame` when the record's id was `seen`.
@@ -201,7 +234,7 @@ impl Book {
         }
         let id = self.next;
         self.next += 1;
-        self.map.get_or_insert_with(FxHashMap::default).insert(addr, Record { hash, checked: frame, id, dirty }).is_none()
+        self.map.get_or_insert_with(FxHashMap::default).insert(addr, Record { hash, checked: frame, id, dirty, unread: false }).is_none()
     }
 
     /// Whether a record was removed.
@@ -218,6 +251,8 @@ impl Book {
 thread_local! {
     /// Tests: `Some(on)` overrides the switch on this thread.
     pub(crate) static TEST_ORDERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: [`keep_unread`]'s answer on this thread.
+    static TEST_UNREAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// Tests: runs once in [`compare`], between its hash and its verdict.
     pub(super) static TEST_HASHED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
@@ -234,6 +269,16 @@ pub(crate) fn ordered() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| ordered_from(std::env::var("VICTORY_PLACED_VOLATILE_ORDERED").ok().as_deref()))
+}
+
+/// `VICTORY_PLACED_VOLATILE_UNREAD=1` (module docs).
+fn keep_unread() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UNREAD.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PLACED_VOLATILE_UNREAD").is_ok_and(|v| v == "1"))
 }
 
 /// The largest texture checked, in bytes (`0` = off).
@@ -310,7 +355,15 @@ pub(crate) fn made(addr: u64, desc: &ResourceDesc, before: &Before, uploaded: bo
     let Some((hash, frame)) = bytes else {
         // The old hash is not this image's.
         if ordered && uploaded {
-            forget(addr, before.seen);
+            let small = checked(addr, desc);
+            UNREAD.fetch_add(u64::from(small), Ordering::Relaxed);
+            if small && keep_unread() {
+                if SEEN.write().commit_unread(addr, crate::frame::current()) {
+                    SEEN_COUNT.fetch_add(1, Ordering::Release);
+                }
+            } else {
+                forget(addr, before.seen);
+            }
         }
         return false;
     };
@@ -355,7 +408,12 @@ pub(super) fn status(addr: u64, desc: &ResourceDesc) -> Status {
 /// order nothing keeps it, so `true` = rewritten and the caller has to remember it.
 /// Hold no lock: this reads up to `VICTORY_PLACED_VOLATILE_KIB`.
 pub(super) fn compare(addr: u64, desc: &ResourceDesc, due: Due) -> bool {
-    let Some(bytes) = span(addr, desc) else { return false };
+    let Some(bytes) = span(addr, desc) else {
+        if ordered() {
+            SEEN.write().unreadable(addr, due);
+        }
+        return false;
+    };
     let now = hash(bytes);
     #[cfg(test)]
     if let Some(step) = TEST_HASHED.with(|t| t.borrow_mut().take()) {
