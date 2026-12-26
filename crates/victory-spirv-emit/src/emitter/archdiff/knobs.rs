@@ -30,6 +30,8 @@
 //! `ARCHDIFF_HALF4=1`: every view is a `Buffer<float16_t4>` (`R16G16B16A16_FLOAT`, 8-byte elements):
 //! the tensors of the title's GPU networks (`compute_graph_ops`, the ped heads' blendshapes), whose
 //! `buffer_{load,store}_format_d16_*` the reference then runs (`native_mem.rs::half4`).
+//! Add `ARCHDIFF_U16_SLOTS=0:4,20:4,40:1` for W318's 37c17107. Each entry
+//! gives a table offset in hex bytes and the number of UINT16 channels.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -50,6 +52,35 @@ pub(super) fn half4_views() -> bool {
 /// The stamp's `+24` word of such a view: stride 8 and the format code of four 16-bit floats
 /// (`tests_typed_format.rs`: `(channels - 1) | class << 2 | kind << 4`, low nibble at bit 28, rest at 24).
 pub(super) const HALF4_STAMP: u32 = 8 | (3 | 1 << 2) << 28 | 5 << 24;
+
+/// For networks that store binary16 bit patterns in integer views. R16 and
+/// R16G16B16A16 descriptors can refer to the same arena at different strides.
+pub(super) fn u16_slot(rel: u64) -> Option<(u32, u32)> {
+    let list = std::env::var("ARCHDIFF_U16_SLOTS").ok()?;
+    u16_format(&list, rel & !31)
+}
+
+fn u16_format(list: &str, slot: u64) -> Option<(u32, u32)> {
+    list.split(',').find_map(|s| {
+        let (offset, channels) = s.split_once(':')?;
+        let n = channels.parse::<u32>().ok()?;
+        if u64::from_str_radix(offset, 16).ok()? != slot || !matches!(n, 1 | 2 | 4) {
+            return None;
+        }
+        let stride = 2 * n;
+        let stamp = ((n - 1) | 4) << 28 | 3 << 24 | stride;
+        Some((stride, stamp))
+    })
+}
+
+#[test]
+fn graph_views_match_the_captured_strides_and_type_words() {
+    let list = "0:4,20:4,40:1";
+    assert_eq!(u16_format(list, 0), Some((8, 0x7300_0008)));
+    assert_eq!(u16_format(list, 0x20), Some((8, 0x7300_0008)));
+    assert_eq!(u16_format(list, 0x40), Some((2, 0x4300_0002)));
+    assert_eq!(u16_format(list, 0x60), None);
+}
 
 /// One value: a float, or `0x` bits.
 pub(super) fn value(x: &str) -> Option<u32> {

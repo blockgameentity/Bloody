@@ -334,7 +334,8 @@ impl Native<'_> {
     }
 
     /// `buffer_{load,store}_format_d16_<channels>` of a four-half element (`knobs::half4_views`): no
-    /// conversion, each channel one half of the register pair.
+    /// conversion, each channel one half of the register pair. For a narrow
+    /// integer view, only its declared channels can be stored, even for xyzw.
     fn half4(&mut self, name: &str, f: &Fields) -> Result<(), String> {
         let Fields::Buffer { data: Some(Operand::Vector { reg: d, .. }), addr, rsrc: Operand::Scalar { code: r, .. }, soffset, offset, offen, idxen, .. } = f else {
             return Err(format!("ref: operands of {name}"));
@@ -363,15 +364,24 @@ impl Native<'_> {
             return Ok(());
         }
         let reg = |k: u64| Operand::Vector { reg: d + (k / 2) as u8, dwords: 1 };
+        let channels = stride / 2;
         if name.starts_with("buffer_store") {
-            for k in (0..n).filter(|_| inside) {
+            for k in (0..n.min(channels)).filter(|_| inside) {
                 let half = self.read(&reg(k))? >> (16 * (k % 2)) & 0xffff;
                 self.mem.write(at + 2 * k, 2, u64::from(half));
             }
             return Ok(());
         }
         for k in (0..n).step_by(2) {
-            let half = |j: u64| if inside && j < n { self.mem.read(at + 2 * j, 2) as u32 } else { 0 };
+            let half = |j: u64| {
+                if !inside || j >= n {
+                    0
+                } else if j >= channels {
+                    u32::from(j == 3)
+                } else {
+                    self.mem.read(at + 2 * j, 2) as u32
+                }
+            };
             let word = half(k) | half(k + 1) << 16;
             self.write32(&reg(k), word)?;
         }

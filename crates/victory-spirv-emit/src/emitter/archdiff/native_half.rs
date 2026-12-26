@@ -8,7 +8,8 @@
 //! half with the high half zeroed, or with `op_sel[3]` to the high half with the low half kept.
 //! (The zeroing is the GFX9+ rule for these opcodes as LLVM's `zeroesHigh16BitsOfDest` states
 //! it; the manual's text was not at hand when this was written.) SDWA selects sources and a half
-//! or whole destination; DPP and `omod` are refused.
+//! or whole destination. DPP half adds read the wave before any lane writes.
+//! Other DPP forms and `omod` are refused.
 
 use victory_isa_ref::half::{self, Mode};
 use victory_shader::gfx10::{Operand, Valu};
@@ -53,7 +54,10 @@ fn unary_half(name: &str, x: f32) -> f32 {
 impl Native<'_> {
     /// Source `k` of a 16-bit op: its half by `op_sel`, then `abs`, then `neg`.
     fn half_src(&self, v: &Valu, k: usize, op: &Operand) -> Result<u16, String> {
-        let mut w = self.read16(op)?;
+        Ok(Self::select_half(v, k, self.read16(op)?))
+    }
+
+    fn select_half(v: &Valu, k: usize, mut w: u32) -> u16 {
         if let Some(s) = v.sdwa {
             w = sdwa_pick(w, s.src_sel[k.min(1)], false);
         }
@@ -64,7 +68,33 @@ impl Native<'_> {
         if v.neg >> k & 1 != 0 {
             h ^= 0x8000;
         }
-        Ok(h)
+        h
+    }
+
+    /// Take one snapshot for the whole wave. A reduction can overwrite the
+    /// very register its neighbour still needs, as in 37c17107 at PC 0x1a8.
+    pub(super) fn half_instruction(&mut self, name: &str, v: &Valu) -> Result<(), String> {
+        let Some(dpp) = v.dpp else {
+            return self.per_lane(|n| n.half_lane(name, v).map(|_| ()));
+        };
+        let [first @ Operand::Vector { .. }, second, ..] = v.src.as_slice() else {
+            return Err(format!("ref: DPP operands of {name}"));
+        };
+        let Some(dst @ Operand::Vector { .. }) = v.dst else { return Err(format!("ref: DPP destination of {name}")) };
+        if name != "v_add_f16" || v.omod != 0 || v.sdwa.is_some() || v.opsel & 8 != 0 {
+            return Err(format!("ref: unhandled half DPP on {name}"));
+        }
+        let (source, writes) = self.dpp_source(&self.source(first, false)?, dpp)?;
+        let mode = Mode { clamp: v.clamp, ..Mode::default() };
+        self.tainting = self.tainted(first) || self.tainted(second);
+        self.per_lane(|n| {
+            if (writes & n.wave.exec) >> n.lane & 1 == 0 {
+                return Ok(());
+            }
+            let a = Self::select_half(v, 0, source.lanes[n.lane]);
+            let b = n.half_src(v, 1, second)?;
+            n.write32(&dst, u32::from(half::add(a, b, mode)))
+        })
     }
 
     /// Source `k` of a 32-bit float operand: `abs`, `neg`, then an `f32` subnormal read as zero.
@@ -323,4 +353,24 @@ pub(super) fn class_half(h: u16, mask: u32) -> bool {
         _ => if neg { 3 } else { 8 },
     };
     mask >> bit & 1 != 0
+}
+
+#[test]
+fn dpp_half_add_reads_the_neighbour_before_either_lane_writes() {
+    use super::fake::{Mem, Side};
+    use victory_isa_ref::Wave;
+    // v_add_f16 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+    let code = [0x6402_02e9u32, 0xde54_c101, 0xbf81_0000].map(u32::to_le_bytes).concat();
+    let ops = victory_shader::gfx10::decode(&code).unwrap();
+    let mut mem = Mem::new(0, Side::Native, Vec::new());
+    let mut wave = Wave::new();
+    wave.exec = 0x3_0000_0003;
+    wave.vgpr[1].fill(0x3c00);
+    wave.vgpr[1][1] = 0x4000;
+    wave.vgpr[1][32] = 0xbc00;
+    let mut n = Native::new(wave, true, 0, &mut mem, Default::default());
+    n.full = true;
+    n.step(&ops, &Default::default(), 0).unwrap();
+    assert_eq!(n.wave.vgpr[1][0..3], [0x4200, 0x4200, 0x3c00]);
+    assert_eq!(n.wave.vgpr[1][32..35], [0, 0, 0x3c00]);
 }

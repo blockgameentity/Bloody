@@ -13,7 +13,7 @@ impl Native<'_> {
             // The 16-bit float ALU (`native_half.rs`); the conversions among them that used to be
             // opaque are reached through `opaque` first, which falls back to a tainted zero.
             if super::native_half::HALF.contains(&name) {
-                self.per_lane(|n| n.half_lane(name, v).map(|_| ()))?;
+                self.half_instruction(name, v)?;
                 return Ok(true);
             }
             if self.half_cmp(name, v)? || self.movrel(name, v)? {

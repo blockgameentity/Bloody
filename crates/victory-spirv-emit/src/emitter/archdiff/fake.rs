@@ -219,9 +219,14 @@ impl Mem {
                     }
                 }
                 let half4 = super::knobs::half4_views();
+                let (stride, stamp) = if half4 {
+                    super::knobs::u16_slot(rel).unwrap_or((8, super::knobs::HALF4_STAMP))
+                } else {
+                    (4, 0)
+                };
                 return match (self.side, pos) {
-                    (Side::Native, 1) if half4 => (base >> 32) as u32 | 8 << 16,
-                    (Side::Stamped, 2) if half4 => super::knobs::HALF4_STAMP,
+                    (Side::Native, 1) if half4 => (base >> 32) as u32 | stride << 16,
+                    (Side::Stamped, 2) if half4 => stamp,
                     (_, 0) => base as u32,
                     (Side::Native, 1) => (base >> 32) as u32 | 4 << 16,
                     (Side::Stamped, 1) => (base >> 32) as u32,
