@@ -98,12 +98,22 @@ pub(super) fn translated(coord: [u32; 3], texel: [u32; 4]) {
     TRANSLATED.with(|t| t.borrow_mut().entry(coord).or_default().push(texel.map(Some)));
 }
 
+/// Two packed `f16`s are the same bits, or a NaN on both sides (a NaN's sign and payload are nobody's).
+fn same_halves(a: u32, b: u32) -> bool {
+    let nan = |h: u32| h & 0x7c00 == 0x7c00 && h & 0x3ff != 0;
+    [0, 16].into_iter().all(|k| {
+        let (a, b) = (a >> k & 0xffff, b >> k & 0xffff);
+        a == b || nan(a) && nan(b)
+    })
+}
+
 /// Adds a mismatch class per kind of difference, and returns how many stores the reference made.
 pub(super) fn compare(out: &mut Tally) -> usize {
     let Some(native) = NATIVE.with(|n| n.borrow().clone()) else { return 0 };
     let translated = TRANSLATED.with(|t| std::mem::take(&mut *t.borrow_mut()));
     LAST.with(|l| l.borrow_mut().clone_from(&translated));
     let near_ok = std::env::var_os("ARCHDIFF_NEAR").is_some();
+    let halves = std::env::var_os("ARCHDIFF_PS_OPEN").is_some();
     let count = |m: &Texels| m.values().map(Vec::len).sum::<usize>();
     // A picture of zeros agrees whatever the program did: say how much there was to disagree on.
     let words = || native.values().flatten().flatten().flatten().filter(|w| **w != 0);
@@ -130,7 +140,7 @@ pub(super) fn compare(out: &mut Tally) -> usize {
         }
         let agree = |a: &[Option<u32>; 4], b: &[Option<u32>; 4]| {
             a.iter().zip(b).all(|(a, b)| match (a, b) {
-                (Some(a), Some(b)) => same(*a, *b) || near_ok && near(*a, *b),
+                (Some(a), Some(b)) => same(*a, *b) || near_ok && near(*a, *b) || halves && same_halves(*a, *b),
                 _ => true,
             })
         };

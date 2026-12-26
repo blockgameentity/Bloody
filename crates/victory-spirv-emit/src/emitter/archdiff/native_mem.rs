@@ -179,11 +179,16 @@ impl Native<'_> {
             // The 64-bit `umax` of a pixel program run as compute: every texel holds zero on both sides, so it stores
             // what is not zero (`image_atomic64.rs`).
             Fields::Image { data: Operand::Vector { reg, .. }, dmask: 0x3, cache, .. }
-                if name == "image_atomic_umax" && !cache.glc && std::env::var_os("ARCHDIFF_PS_AS_CS").is_some() =>
+                if name == "image_atomic_umax" && std::env::var_os("ARCHDIFF_PS_AS_CS").is_some() =>
             {
                 let word = |k: u8| self.read(&Operand::Vector { reg: reg + k, dwords: 1 });
                 if word(0)? | word(1)? != 0 {
                     super::wg_images::native(self, f)?;
+                }
+                if cache.glc && self.lane_on() {
+                    for k in 0..2 {
+                        self.write32(&Operand::Vector { reg: reg + k, dwords: 1 }, 0)?;
+                    }
                 }
                 Ok(true)
             }

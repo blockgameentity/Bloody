@@ -114,6 +114,30 @@ pub fn hash16(container: &[u8]) -> String {
     victory_core::hash::hash(container).to_hex()[..16].to_owned()
 }
 
+/// `ARCHDIFF_PS_OPEN=1` (with `ARCHDIFF_PS_AS_CS`): no branch is taken and no lane leaves EXEC, so every instruction runs
+/// once, in code order, in every lane, on both sides. For what lies behind tests of depth and coverage, which no seed
+/// passes while the position reads zero. The control flow itself is not compared then.
+fn open_guards(code: &mut [u8], list: &[victory_shader::gfx10::Instruction]) {
+    const NOP: u32 = 0xBF80_0000;
+    for inst in list {
+        let name = inst.name().unwrap_or("");
+        let w = inst.words[0];
+        let dst = w >> 16 & 0x7f;
+        let first = if name.contains("saveexec") {
+            // `s_mov_b64 dst, exec` / `s_mov_b32 dst, exec_lo`
+            (if name.ends_with("b64") { 0xBE80_047E } else { 0xBE80_037E }) | dst << 16
+        } else if name.starts_with("s_cbranch_") || name.starts_with("v_cmpx_") || (w >> 30 == 2 && w >> 23 & 0x7f < 0x60 && dst == 126) {
+            NOP
+        } else {
+            continue;
+        };
+        for k in 0..inst.words.len() {
+            let word = if k == 0 { first } else { NOP };
+            code[inst.offset + 4 * k..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+}
+
 /// `ARCHDIFF_PS_AS_CS=1`: a pixel program run as a compute program, its export patches applied
 /// and its exports turned into `s_nop`, so the reference and the translation can be compared
 /// register by register (`explain_first` cuts). The pixel system values (barycentrics, position)
@@ -129,6 +153,9 @@ pub fn ps_as_cs(program: NativeProgram) -> NativeProgram {
             for w in 0..inst.words.len() {
                 code[inst.offset + 4 * w..][..4].copy_from_slice(&0xBF80_0000u32.to_le_bytes());
             }
+        }
+        if std::env::var_os("ARCHDIFF_PS_OPEN").is_some() {
+            open_guards(&mut code, &list);
         }
         // Interpolants (a compute stage has none): `v_interp_p1_f32` / `v_interp_mov_f32` become
         // `v_cvt_f32_u32 vdst, v0` (the lane's index as a float) and `v_interp_p2_f32` scales it
