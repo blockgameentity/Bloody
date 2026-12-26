@@ -170,6 +170,7 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       RGBA16F where the device cannot store to it. The title has one such full-screen target (86); without the switch its compute writes are lost.
       And the shadow of a CPU-mapped texture (glyph cache, `target/mapped.rs`): copied before the upload and, for packed linear rows,
       uploaded from that copy; where the image's bytes are not known (reused image, crossed uploads) mip 0 is written once in full.
+    - `VICTORY_TURN_LIMIT=0` (2026-12-26, title patch, runtime, no warm, never run): a fast camera turn is not taken for a camera cut, so it keeps its motion vectors. Unset = the title's own limit.
   - **Emitter (keyed, so a change needs a warm):**
     - `VICTORY_LANE_EXACT_LOOPS=narrow`. The default; `=0` = old split plan, `=1` = every region.
     - `VICTORY_ROTATED_LOOPS` (default on 2026-12-19; `=0` = node splitting): a rotated loop entered at two blocks by one
@@ -180,6 +181,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       `ds_or` raced between the halves); in other blocks with `VICTORY_LDS_NO_SKIP` (keyed, default on since w362, `=0` = old:
       no more dark squares on car doors; about 0 ms a frame in sum). `VICTORY_BARRIER_CLOSED=1` (off) also sends nine programs with an `s_barrier` to the per-lane state machine: +1.0 ms. `VICTORY_MASK_LANE_BITS` (default on) handles EXEC halves written from
       registers and 64-bit constants whose dwords differ.
+    - `VICTORY_LANE_EXACT_FAR` and `VICTORY_WATER_REJECT` (both default on since 2026-12-26, `=0` = old, CPU-proved only, need a warm): exact wave counts in two
+      cascade shadow writers whose body is past a branch's reach (3 -> 40 / 49 barriers), and no radiance from invalid rays in the water resolve. `docs/vodka-rules.md`.
     - `VICTORY_WRITELANE_NO_EXEC` (default on 2026-12-26, CPU-proved only, needs a warm; `=0` = old): `v_writelane_b32` writes its lane whatever EXEC holds (RDNA2 ISA). `e0679769` and
       `2cb99cc6` (ptfx `CS_FarScatter_*`) spilled a mask with it under a narrow EXEC, read 0 back and lost every store of such a group.
     - `VICTORY_LANE_FF1_REUSE`, `VICTORY_LANE_UNIFORM`, `VICTORY_INLOOP_RESOLVE_LCA` = `auto` (2026-12-26, off; nothing left to save in 3971f541 and 8301c3da since `VICTORY_LDS_NO_SKIP` is on): on only in programs where one
