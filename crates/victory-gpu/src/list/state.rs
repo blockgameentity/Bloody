@@ -704,6 +704,7 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
             // The snapshot is let go first: a state still shared is copied
             // whole by the change.
             let shaders = shaders.clone();
+            let quad = crate::pipeline::quad_mask::push_command(draw.quad_bits);
             drop(draw);
             crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
             let offset = super::roots::ensure_published(this, false);
@@ -713,6 +714,9 @@ pub(super) extern "win64" fn topology(this: This, topology: u32) {
                 stream.push(command);
                 if let Some(sets) = sets {
                     stream.push(sets);
+                }
+                if let Some(quad) = quad {
+                    stream.push(quad);
                 }
                 crate::pipeline::dynamic::delta_into(this, stream);
             }
@@ -798,13 +802,23 @@ fn note_slice_view(attached: &crate::target::attach::Attach, depth: bool) {
 
 /// Binds the pipeline in force again under the list's current draw state: the
 /// state it was made for changed after `SetPipelineState` (the quad sample mask,
-/// `pipeline::quad_mask`). When the new variant is not made yet nothing is
-/// pushed, so the list keeps drawing with the pipeline it has.
+/// `pipeline::quad_mask`). When the new variant is not made yet no bind is
+/// pushed, so the list keeps drawing with the pipeline it has; a twin that
+/// reads its mask gets the new one either way.
 pub(super) fn rebind_in_force(this: This) {
     let draw = crate::pipeline::draw_state::snapshot(this);
     let Some((_, shaders)) = &draw.bind else { return };
     // Made before the list is locked, as `set_pipeline` does: making one takes the queue's lock.
-    let Some(command) = crate::pipeline::vulkan::bind_command(&draw, shaders) else { return };
+    let command = crate::pipeline::vulkan::bind_command(&draw, shaders);
+    let quad = crate::pipeline::quad_mask::push_command(draw.quad_bits);
+    let Some(command) = command else {
+        if let Some(quad) = quad
+            && let Some(mut list) = super::vulkan(this)
+        {
+            list.stream_mut().push(quad);
+        }
+        return;
+    };
     let shaders = shaders.clone();
     drop(draw);
     crate::pipeline::vulkan::remember_bind(this, &shaders, command.clone());
@@ -814,6 +828,9 @@ pub(super) fn rebind_in_force(this: This) {
         list.stream_mut().push(command);
         if let Some(sets) = sets {
             list.stream_mut().push(sets);
+        }
+        if let Some(quad) = quad {
+            list.stream_mut().push(quad);
         }
     }
 }

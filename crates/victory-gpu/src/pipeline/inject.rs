@@ -182,6 +182,10 @@ fn append_at_opening(
     if let Some(sets) = stream_sets.or_else(super::vulkan::sets_command) {
         out.push(sets);
     }
+    // The mask this list's draws leave pixels out by, for a twin that reads it (zero without one).
+    if let Some(quad) = super::quad_mask::push_command(draw.quad_bits) {
+        out.push(quad);
+    }
     // The dynamic state the pipeline leaves to the list, for *this* pass:
     // topology, vertex input, blend, depth and stencil. The whole block, not
     // a change: whatever the stream set before is not this pass's to assume.

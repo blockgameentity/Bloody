@@ -31,15 +31,25 @@
 //! The discard-only stage of a depth-only bind is outside the cap (at most 16
 //! exist): a fading object's depth prepass drawn whole lays depth at the
 //! left-out pixels, which the complementary LOD then fails against (holes).
+//!
+//! `VICTORY_QUAD_MASK_DYNAMIC=1` (default off): one twin a program ([`DYNAMIC`])
+//! for every mask. It reads the left-out pixels from a push-constant word
+//! (`victory_vulkan::command::QUAD_MASK_OFFSET`) that [`push_command`] states
+//! where the mask changes and at every pass opening, and the recorder before
+//! every draw. Ten masks made ten modules, library parts and links of a program.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
+use victory_vulkan::stream::Command;
 
 use super::Shader;
 use super::draw_state::State;
+
+/// The "kept pixels" of the twin that reads its mask at run time.
+pub(crate) const DYNAMIC: u8 = 0x10;
 
 /// Default cap on distinct admitted masked twin variants (`0` = unlimited).
 ///
@@ -107,6 +117,39 @@ fn parse_max_twins(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(DEFAULT_MAX_TWINS)
 }
 
+/// Whether twins read their mask at run time (`VICTORY_QUAD_MASK_DYNAMIC`).
+pub(crate) fn dynamic() -> bool {
+    victory_vulkan::command::quad_mask_dynamic()
+}
+
+/// The twin a bind that keeps `pixels` takes.
+fn variant(pixels: u8, dynamic: bool) -> u8 {
+    if dynamic { DYNAMIC } else { pixels }
+}
+
+/// The word a dynamic twin reads for a list's mask: the pixels it leaves out, zero without a mask.
+fn left_out(quad_bits: Option<u8>) -> u32 {
+    quad_bits.map_or(0, |kept| u32::from(!kept & 0xf))
+}
+
+/// The push that puts a list's mask in force for a dynamic twin; `None` with the switch off, or before any
+/// pipeline exists. A list without a mask pushes zero, so a twin still bound keeps every pixel.
+pub(crate) fn push_command(quad_bits: Option<u8>) -> Option<Command> {
+    if !(enabled() && dynamic()) {
+        return None;
+    }
+    Some(push_for(super::vulkan::layout_handle()?, quad_bits))
+}
+
+fn push_for(layout: ash::vk::PipelineLayout, quad_bits: Option<u8>) -> Command {
+    Command::PushConstants {
+        layout,
+        stages: victory_vulkan::command::QUAD_MASK_STAGES,
+        offset: victory_vulkan::command::QUAD_MASK_OFFSET,
+        constants: vec![left_out(quad_bits)],
+    }
+}
+
 /// `VICTORY_QUAD_MASK_MAX_TWINS` (default [`DEFAULT_MAX_TWINS`], `0` = unlimited).
 pub(crate) fn max_twins() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
@@ -132,8 +175,8 @@ pub(crate) fn twin_priority(spirv_bytes: usize) -> usize {
 /// Tracks distinct admitted `(source_hash, kept_pixels)` twin variants.
 #[derive(Default)]
 struct TwinBudget {
-    /// Kept-pixel bitmask (`1 << (pixels & 0xf)`) of admitted twins per source hash.
-    admitted: FxHashMap<String, u16>,
+    /// Bitmask (`1 << pixels`, [`DYNAMIC`] included) of admitted twins per source hash.
+    admitted: FxHashMap<String, u32>,
     count: usize,
     /// Twins the cap turned away, for the demand the run had.
     refused: FxHashSet<(String, u8)>,
@@ -146,12 +189,12 @@ impl TwinBudget {
     }
 
     fn try_admit(&mut self, plain_hash: &str, pixels: u8, limit: usize) -> bool {
-        let bit = 1u16 << (pixels & 0xf);
+        let bit = 1u32 << (pixels & 0x1f);
         if self.admitted.get(plain_hash).is_some_and(|bits| bits & bit != 0) {
             return true;
         }
         if limit != 0 && self.count >= limit {
-            self.refused.insert((plain_hash.to_owned(), pixels & 0xf));
+            self.refused.insert((plain_hash.to_owned(), pixels & 0x1f));
             return false;
         }
         *self.admitted.entry(plain_hash.to_owned()).or_default() |= bit;
@@ -173,7 +216,7 @@ fn try_admit_global(plain_hash: &str, pixels: u8, limit: usize) -> bool {
         if n <= 8 || n.is_power_of_two() {
             tracing::info!(
                 hash = plain_hash,
-                pixels = format_args!("{:04b}", pixels & 0xf),
+                pixels = format_args!("{pixels:04b}"),
                 limit,
                 active = budget.count,
                 capped = n,
@@ -196,7 +239,7 @@ fn twin_hash(source: &str, pixels: u8) -> String {
     let base = u64::from_str_radix(source, 16).unwrap_or_else(|_| {
         source.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3))
     });
-    format!("{:016x}", base ^ (u64::from(pixels & 0xf) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    format!("{:016x}", base ^ (u64::from(pixels & 0x1f) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 /// The twin of pixel shader `source` keeping `pixels`, made once.
@@ -215,7 +258,7 @@ pub(crate) fn twin_of(source: &Arc<Shader>, pixels: u8) -> Arc<Shader> {
                 hash,
                 container: source.container.clone(),
                 inputs: OnceLock::new(),
-                twin: Some((plain, pixels & 0xf)),
+                twin: Some((plain, pixels & 0x1f)),
             })
         })
         .clone()
@@ -319,7 +362,7 @@ pub(crate) fn discard_only_twin(pixels: u8) -> Arc<Shader> {
             twin: None,
         })
     });
-    twin_of(source, pixels & 0xf)
+    twin_of(source, pixels & 0x1f)
 }
 
 /// `shaders` with the pixel stage swapped for its twin under the mask in force,
@@ -329,9 +372,12 @@ pub(crate) fn discard_only_twin(pixels: u8) -> Arc<Shader> {
 /// (incrementing `quad_mask.capped` so the caller stays on the plain pipeline).
 /// A depth-only bind is never capped (see the module doc).
 pub(crate) fn apply(shaders: &[Arc<Shader>], draw: &State) -> Option<Vec<Arc<Shader>>> {
-    apply_inner(shaders, draw, enabled(), max_twins(), try_admit_global)
+    let pixels = draw.quad_bits.filter(|_| enabled())?;
+    apply_twin(shaders, variant(pixels, dynamic()), max_twins(), try_admit_global)
 }
 
+/// [`apply`] with fixed twins and a budget of the caller's.
+#[cfg(test)]
 fn apply_inner(
     shaders: &[Arc<Shader>],
     draw: &State,
@@ -339,7 +385,16 @@ fn apply_inner(
     limit: usize,
     admit: impl FnOnce(&str, u8, usize) -> bool,
 ) -> Option<Vec<Arc<Shader>>> {
-    let pixels = draw.quad_bits.filter(|_| is_enabled)?;
+    apply_twin(shaders, draw.quad_bits.filter(|_| is_enabled)?, limit, admit)
+}
+
+/// `shaders` with the twin `pixels` ([`variant`]).
+fn apply_twin(
+    shaders: &[Arc<Shader>],
+    pixels: u8,
+    limit: usize,
+    admit: impl FnOnce(&str, u8, usize) -> bool,
+) -> Option<Vec<Arc<Shader>>> {
     let pixel_source = shaders.iter().find(|s| s.stage == "pixel");
     if let Some(ps) = pixel_source {
         if !admit(ps.source_hash(), pixels, limit) {
@@ -433,3 +488,7 @@ mod tests;
 #[cfg(test)]
 #[path = "quad_mask_budget_tests.rs"]
 mod budget_tests;
+
+#[cfg(test)]
+#[path = "quad_mask_dynamic_tests.rs"]
+mod dynamic_tests;

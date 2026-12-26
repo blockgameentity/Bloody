@@ -78,6 +78,7 @@ mod dynamic;
 mod indirect;
 pub mod issued;
 pub mod null_bind;
+mod quad_mask;
 mod owned;
 mod reduce;
 mod record;
@@ -86,6 +87,8 @@ mod state_cache;
 mod transfer;
 
 pub use crate::submit2::Sem;
+pub use quad_mask::{QUAD_MASK_OFFSET, QUAD_MASK_STAGES, quad_mask_dynamic, quad_mask_dynamic_from};
+pub(crate) use quad_mask::range as quad_mask_range;
 pub use compute::{
     first_graphics_command, sanitize_barrier_for_compute, sanitize_stream_for_compute, stream_is_compute_eligible,
     streams_are_compute_eligible,

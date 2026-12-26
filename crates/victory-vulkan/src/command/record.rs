@@ -541,6 +541,7 @@ impl<'a> Pool<'a> {
                 mesh_pipeline: std::cell::Cell::new(false),
                 compute_pipeline: std::cell::Cell::new(false),
                 heap_compute: std::cell::Cell::new(false),
+                quad_mask: std::cell::Cell::new(None),
                 fold: std::cell::Cell::new(None),
                 index_buffer: std::cell::Cell::new(false),
                 state: std::cell::RefCell::new(super::state_cache::StateCache::new()),
@@ -589,6 +590,8 @@ pub struct CommandBuffer<'a> {
     /// Whether the bound compute pipeline is a heap pipeline (no layout; its
     /// block comes by push data, `desc_heap::pipeline`).
     pub(crate) heap_compute: std::cell::Cell<bool>,
+    /// The layout and word of the last quad-mask push (`super::quad_mask`), stated again before each draw.
+    pub(crate) quad_mask: std::cell::Cell<Option<(vk::PipelineLayout, u32)>>,
     /// The folded sibling of the bound compute pipeline (`crate::wg_fold`), if it has one.
     pub(crate) fold: std::cell::Cell<Option<crate::wg_fold::Bound>>,
     /// Whether an index buffer has been bound in this recording.
@@ -612,6 +615,7 @@ impl<'a> CommandBuffer<'a> {
             mesh_pipeline: std::cell::Cell::new(false),
             compute_pipeline: std::cell::Cell::new(false),
             heap_compute: std::cell::Cell::new(false),
+            quad_mask: std::cell::Cell::new(None),
             fold: std::cell::Cell::new(None),
             index_buffer: std::cell::Cell::new(false),
             state: std::cell::RefCell::new(super::state_cache::StateCache::new()),
@@ -674,6 +678,7 @@ impl<'a> CommandBuffer<'a> {
         self.mesh_pipeline.set(false);
         self.compute_pipeline.set(false);
         self.heap_compute.set(false);
+        self.quad_mask.set(None);
         self.fold.set(None);
         self.index_buffer.set(false);
         self.state.borrow_mut().reset();
@@ -1020,6 +1025,9 @@ impl<'a> CommandBuffer<'a> {
         }
         if constants.is_empty() {
             return;
+        }
+        if let Some(word) = super::quad_mask::word_of(stages, offset, constants) {
+            self.quad_mask.set(Some((layout, word)));
         }
         let bytes: &[u8] = bytemuck::cast_slice(constants);
         if super::state_cache::enabled()

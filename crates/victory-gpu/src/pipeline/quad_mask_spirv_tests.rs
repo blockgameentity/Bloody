@@ -10,7 +10,7 @@ use victory_spirv_emit::validate::{Validity, validate_subprocess};
 
 /// A pixel shader storing a constant colour; `frag_coord` makes it read `gl_FragCoord`
 /// first, `early` declares `EarlyFragmentTests`.
-fn pixel(frag_coord: bool, early: bool) -> Vec<u8> {
+pub(super) fn pixel(frag_coord: bool, early: bool) -> Vec<u8> {
     let mut module = Module::new(Stage::Pixel);
     let v4 = module.f32_vecs[2];
     let out = module.output_at(0, v4);
@@ -32,11 +32,11 @@ fn pixel(frag_coord: bool, early: bool) -> Vec<u8> {
     })
 }
 
-fn text(spirv: &[u8]) -> String {
+pub(super) fn text(spirv: &[u8]) -> String {
     disassemble_spv(spirv).expect("disassembles")
 }
 
-fn valid(spirv: &[u8]) {
+pub(super) fn valid(spirv: &[u8]) {
     if let Validity::Invalid(why) = validate_subprocess(spirv) {
         panic!("spirv-val refused the module: {why}\n{}", text(spirv));
     }
@@ -120,7 +120,7 @@ fn complementary_masks_cover_each_pixel_once() {
 }
 
 /// `QUAD_MASK_ZST_DIR=<cache>/spirv-<build>` and `QUAD_MASK_MAX=<n>`: the first `n`
-/// cached translations, every fragment module rewritten (masks 0b0101 and 0b1010) and validated.
+/// cached translations, every fragment module rewritten (masks 0b0101 and 0b1010, and the run-time one) and validated.
 #[test]
 #[ignore = "needs QUAD_MASK_ZST_DIR"]
 fn real_cache_entries_rewrite_and_validate() {
@@ -138,7 +138,7 @@ fn real_cache_entries_rewrite_and_validate() {
         let Ok(cached) = victory_shaders::fast_cache::decode_zstd::<victory_shaders::fast_cache::CachedSpirv>(&bytes) else {
             continue;
         };
-        for pixels in [0b0101u8, 0b1010] {
+        for pixels in [0b0101u8, 0b1010, DYNAMIC] {
             match masked(&cached.spirv, pixels, false) {
                 Ok(Some(m)) => {
                     valid(&m);

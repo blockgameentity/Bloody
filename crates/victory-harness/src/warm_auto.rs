@@ -199,7 +199,9 @@ pub fn identity_holds(recorded: &str, now: &str) -> bool {
 /// (the SPIR-V-keyed index inside `translate --warm-pipelines` decides what a
 /// changed translator really needs).
 fn with_translator(identity: &str, translator: &str) -> String {
-    format!("{identity} translator={translator} {}", victory_vulkan::cache_identity::STATE_VERSION)
+    // Run-time quad masks change every pipeline's layout and read a book's twins as others.
+    let quad = if victory_vulkan::command::quad_mask_dynamic() { " quad-mask=dynamic" } else { "" };
+    format!("{identity} translator={translator} {}{quad}", victory_vulkan::cache_identity::STATE_VERSION)
 }
 
 /// The translator build id of `bin` (`translate --translator-id`, static).
@@ -331,7 +333,9 @@ pub fn hashes_of_token(t: &str) -> Vec<String> {
 /// Switches that change what a warm builds without being in a translation key:
 /// how pipelines are made, which programs exist, and where the compiled code
 /// is kept (`VICTORY_PIPELINE_STORE`: a binary-store side warms its own store).
-const PIPELINE_VARS: [&str; 10] = [
+const PIPELINE_VARS: [&str; 11] = [
+    // One quad-mask twin a program, and a push range in every pipeline's layout.
+    "VICTORY_QUAD_MASK_DYNAMIC",
     // A foldable compute pipeline also builds its folded sibling (`victory_vulkan::wg_fold`); the size cap
     // and the subgroup fold change which modules have one.
     "VICTORY_WG_FOLD",

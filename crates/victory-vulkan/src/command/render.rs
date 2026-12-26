@@ -447,15 +447,24 @@ impl CommandBuffer<'_> {
     }
 
     /// Whether a vertex/classic draw may be recorded now: a rendering pass is
-    /// open and a non-mesh graphics pipeline is bound.
+    /// open and a non-mesh graphics pipeline is bound. Every draw asks here first, so this also
+    /// puts the quad mask in force (`super::quad_mask`).
     pub(crate) fn can_draw(&self) -> bool {
-        self.pass_open.get() && self.graphics_pipeline.get() && !self.mesh_pipeline.get()
+        let can = self.pass_open.get() && self.graphics_pipeline.get() && !self.mesh_pipeline.get();
+        if can {
+            self.restate_quad_mask();
+        }
+        can
     }
 
     /// Whether a mesh-shader draw may be recorded now: a rendering pass is open
     /// and a `VK_EXT_mesh_shader` graphics pipeline is bound.
     pub(crate) fn can_draw_mesh(&self) -> bool {
-        self.pass_open.get() && self.graphics_pipeline.get() && self.mesh_pipeline.get()
+        let can = self.pass_open.get() && self.graphics_pipeline.get() && self.mesh_pipeline.get();
+        if can {
+            self.restate_quad_mask();
+        }
+        can
     }
     /// Notes what became of a draw this list was asked to record.
     ///

@@ -62,6 +62,10 @@ pub fn salt_of(wave: u32, get: impl Fn(&str) -> Option<String>) -> String {
     if !sampler_off {
         s.push_str(" VICTORY_SAMPLER_STATE=1");
     }
+    // The layout gains the quad mask's push range. Named only when on, so every other key stays as it was.
+    if victory_vulkan::command::quad_mask_dynamic_from(get("VICTORY_QUAD_MASK_DYNAMIC").as_deref()) {
+        s.push_str(" VICTORY_QUAD_MASK_DYNAMIC=1");
+    }
     for name in SALT_VARS {
         let value = get(name).unwrap_or_default();
         // Only whether a dump directory is set changes the flags, not its path.
@@ -338,6 +342,9 @@ mod tests {
         assert_eq!(samplers("0"), samplers("off"));
         assert_eq!(samplers("0"), samplers("false"));
         assert_eq!(samplers("0"), samplers(" OFF "));
+        let quad = |value: &str| salt_of(32, |k| (k == "VICTORY_QUAD_MASK_DYNAMIC").then(|| value.into()));
+        assert_eq!(plain, quad("0"), "off keeps every key");
+        assert_ne!(plain, quad("1"), "the layout has a push range");
         let stats = salt_of(32, |k| (k == "VICTORY_SHADER_STATS").then(|| "1".into()));
         assert_ne!(plain, stats, "capture-statistics flag is in the driver's key");
         let d1 = salt_of(32, |k| (k == "VICTORY_SASS_DUMP").then(|| "/tmp/a".into()));

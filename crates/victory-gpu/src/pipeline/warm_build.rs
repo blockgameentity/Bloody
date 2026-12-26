@@ -419,6 +419,17 @@ mod quad_tests {
             [vs.clone(), super::super::quad_mask::twin_of(&ps, 0b1010)],
             [vs.clone(), super::super::quad_mask::discard_only_twin(0b0011)],
         ];
+        // With run-time masks a book's fixed twins all read as the one (`hot_pipelines` tests that).
+        let dynamic = super::super::quad_mask::dynamic();
+        let run = if dynamic {
+            vec![
+                [vs.clone(), ps.clone()],
+                [vs.clone(), super::super::quad_mask::twin_of(&ps, super::super::quad_mask::DYNAMIC)],
+                [vs.clone(), super::super::quad_mask::discard_only_twin(super::super::quad_mask::DYNAMIC)],
+            ]
+        } else {
+            run.to_vec()
+        };
         // An empty pixel module stands for every stage's translation.
         let spirv = victory_spirv_emit::translate(&container).expect("translates").spirv;
         let mut keys = std::collections::HashSet::new();

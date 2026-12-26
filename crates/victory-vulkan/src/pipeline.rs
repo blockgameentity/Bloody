@@ -333,7 +333,11 @@ impl Layout {
                 sets = create_title_set_layouts(device, false, push_parameters)?;
             }
         }
-        let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
+        let quad_mask = [crate::command::quad_mask_range()];
+        let mut info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
+        if crate::command::quad_mask_dynamic() {
+            info = info.push_constant_ranges(&quad_mask);
+        }
         // SAFETY: all set layouts were created just above and live until
         // this layout's `Drop`; the create info borrows them for the call.
         let layout = match unsafe { device.device().create_pipeline_layout(&info, None) } {

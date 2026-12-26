@@ -860,6 +860,11 @@ pub(crate) fn world(device: &Device) -> Option<(&'static Layout, Arc<Bound>)> {
     Some((layout, bound))
 }
 
+/// The handle of the one layout, once a pipeline was made against it.
+pub(crate) fn layout_handle() -> Option<ash::vk::PipelineLayout> {
+    LAYOUT.get()?.as_ref().map(Layout::handle)
+}
+
 /// The one layout every pipeline here is made against, with its descriptor
 /// sets made: a bind without them is a draw or dispatch the validator refuses.
 pub(super) fn layout_with_sets(device: &Device, shaders: &[Arc<Shader>]) -> Option<&'static Layout> {

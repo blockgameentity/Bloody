@@ -155,6 +155,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       particle, glass families) read a wrong value before. `docs/status/pack2-row2-2026-12-22.md`.
     - `VICTORY_SAMPLE_C_PCF`: z-compare of `image_sample_c*` when `SAMPLER_STATE` is off; it used to return raw depth.
     - `VICTORY_GATHER_LEVEL`, `VICTORY_CS_SAMPLE_GRAD`, `VICTORY_A16_BIAS`, `VICTORY_CUBE_FACE_COORD`.
+    - `VICTORY_QUAD_MASK_DYNAMIC` (2026-12-26, **off**, not run yet; not keyed): one quad-mask pixel twin a program, the mask in a push-constant word
+      at offset 124, instead of one a mask. Every pipeline layout gains the range, so the first use may need a whole pipeline warm (no
+      retranslation). Old `|quad:<hex>` book lines read as `|quad:dyn`; the shared book then holds both kinds, each run reads its own.
     - `VICTORY_INTERLOCK`: fragment shader interlock for the 10 POPS programs, found by `DB_SHADER_CONTROL` bit 16.
     - Device-detected: `VICTORY_MAX_RECONV`, `VICTORY_QUAD_CONTROL`, `VICTORY_COMPUTE_DERIV` (`VICTORY_SPV_FEATURES=0` = none).
   - **Cache folder:** the device's SPIR-V feature bits and the interlock bit are part of the SPIR-V cache folder name

@@ -17,7 +17,10 @@
 //! format:offset:slot>|<stage:hash,...>`, then `|dual` for the
 //! dual-source variant only (`dual_source`), then `|quad:<kept pixels, hex>` for
 //! a quad-masked twin (`quad_mask`): its pixel hash on the line is the plain
-//! shader's, in memory `<hash>@q<bits>` ([`split_quad`]). Rect-list variants are a
+//! shader's, in memory `<hash>@q<bits>` ([`split_quad`]). With
+//! `VICTORY_QUAD_MASK_DYNAMIC=1` the one twin of a program is `|quad:dyn`, every
+//! `|quad:<hex>` line of an older book reads as it, and with the switch off a
+//! `|quad:dyn` line is passed over. Rect-list variants are a
 //! topology class and need no field of their own. [`build`] runs the same `make` a
 //! bind runs (same device, layout and caches), so what it compiles is what
 //! the run's async compile would have, and the driver's cache is hit.
@@ -26,6 +29,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::Shader;
+use super::quad_mask::DYNAMIC;
 use super::record::STAGES;
 
 /// Marks a log line that carries an entry.
@@ -69,7 +73,7 @@ impl Entry {
                     },
                     join(shaders.iter().map(|(s, h)| format!("{s}:{}", split_quad(h).0)).collect(), ","),
                     if *dual { "|dual" } else { "" },
-                    quad.map_or_else(String::new, |bits| format!("|quad:{bits:x}")),
+                    quad.map_or_else(String::new, |bits| format!("|quad:{}", quad_tag(bits))),
                 )
             }
         }
@@ -92,13 +96,33 @@ impl Entry {
 /// `<hash>@q<bits>` (a quad-masked twin) into the hash and the kept pixels.
 pub(super) fn split_quad(hash: &str) -> (&str, Option<u8>) {
     match hash.split_once("@q") {
-        Some((source, bits)) => (source, u8::from_str_radix(bits, 16).ok().filter(|b| *b < 0xf)),
+        Some((source, bits)) => (source, quad_bits(bits)),
         None => (hash, None),
     }
 }
 
 fn quad_name(source: &str, pixels: u8) -> String {
-    format!("{source}@q{pixels:x}")
+    format!("{source}@q{}", quad_tag(pixels))
+}
+
+/// The twin that reads its mask at run time, as text.
+const DYNAMIC_TAG: &str = "dyn";
+
+fn quad_tag(pixels: u8) -> String {
+    if pixels == DYNAMIC { DYNAMIC_TAG.to_owned() } else { format!("{pixels:x}") }
+}
+
+fn quad_bits(tag: &str) -> Option<u8> {
+    if tag == DYNAMIC_TAG {
+        return Some(DYNAMIC);
+    }
+    u8::from_str_radix(tag, 16).ok().filter(|b| *b < 0xf)
+}
+
+/// The twin a run builds for a book's `bits`: with run-time masks every twin of a program is the one, with
+/// fixed masks that one does not say which mask it was bound under.
+fn quad_wanted(bits: u8, dynamic: bool) -> Option<u8> {
+    if dynamic { Some(DYNAMIC) } else { (bits != DYNAMIC).then_some(bits) }
 }
 
 /// The source hash of `quad_mask`'s discard-only stage.
@@ -127,6 +151,11 @@ pub(super) fn canonicalize_pair<T>(shaders: &mut [T], stage: impl Fn(&T) -> &str
 /// The entry in `line`, wherever the marker sits in it (a log line has a
 /// time stamp, a level and a target before it, and maybe colour codes after).
 pub fn parse_line(line: &str) -> Option<Entry> {
+    parse_line_in(line, super::quad_mask::dynamic())
+}
+
+/// [`parse_line`] for a run with run-time quad masks (`dynamic`) or fixed ones.
+fn parse_line_in(line: &str, dynamic: bool) -> Option<Entry> {
     let rest = &line[line.find(MARK)? + MARK.len()..];
     let rest = rest.split(|c: char| c.is_whitespace() || c == '\u{1b}').next()?;
     let mut f = rest.split('|');
@@ -173,7 +202,7 @@ pub fn parse_line(line: &str) -> Option<Entry> {
             }
             let mut shaders = shaders;
             if let Some(tag) = tail {
-                let bits = u8::from_str_radix(tag.strip_prefix("quad:")?, 16).ok().filter(|b| *b < 0xf)?;
+                let bits = quad_wanted(quad_bits(tag.strip_prefix("quad:")?)?, dynamic)?;
                 let (_, hash) = shaders.iter_mut().find(|(stage, _)| stage == "pixel")?;
                 *hash = quad_name(hash, bits);
             }
@@ -194,9 +223,13 @@ pub fn parse_line(line: &str) -> Option<Entry> {
 /// Every entry in `text` (a log or a `hot-pipelines.txt`), first-seen order,
 /// duplicates dropped: the order a run needed them in is the order to build.
 pub fn parse_text(text: &str) -> Vec<Entry> {
+    parse_text_in(text, super::quad_mask::dynamic())
+}
+
+fn parse_text_in(text: &str, dynamic: bool) -> Vec<Entry> {
     let mut seen = HashSet::new();
     text.lines()
-        .filter_map(parse_line)
+        .filter_map(|line| parse_line_in(line, dynamic))
         .filter(|e| seen.insert(e.clone()))
         .collect()
 }
@@ -382,6 +415,36 @@ mod tests {
         ] {
             assert_eq!(parse_line(bad), None, "{bad}");
         }
+    }
+
+    /// A book of fixed-mask lines names one twin a program once masks are read at run time.
+    #[test]
+    fn old_mask_lines_map_to_the_one_dynamic_twin() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::shader("vertex", b"hot dyn vs");
+        let ps = super::super::shader("pixel", b"hot dyn ps");
+        let entry = |ps: &Arc<Shader>, dual| Entry::graphics(&[vs.clone(), ps.clone()], &[97], None, 4, &[], dual);
+        let masks = [1u8, 2, 4, 8, 7, 0xb, 0xd, 0xe, 6, 9];
+        let mut book = format!("{}\n", entry(&ps, false).format());
+        for dual in [false, true] {
+            for m in masks {
+                book += &format!("{}\n", entry(&super::super::quad_mask::twin_of(&ps, m), dual).format());
+            }
+        }
+        let twin = super::super::quad_mask::twin_of(&ps, DYNAMIC);
+        let want = vec![entry(&ps, false), entry(&twin, false), entry(&twin, true)];
+        assert_eq!(parse_text_in(&book, true), want);
+        assert_eq!(parse_text_in(&book, false).len(), 21, "fixed masks: a line is a twin");
+        // Its own lines read back, and mean nothing to a run with fixed masks.
+        assert!(want[1].format().ends_with("|quad:dyn") && want[2].format().ends_with("|dual|quad:dyn"));
+        for e in &want[1..] {
+            assert_eq!(parse_line_in(&e.format(), true).as_ref(), Some(e));
+            assert_eq!(parse_line_in(&e.format(), false), None);
+            assert_eq!(e.hashes(), want[0].hashes(), "a twin needs its source's container");
+        }
+        let discard = entry(&super::super::quad_mask::discard_only_twin(6), false);
+        let one = entry(&super::super::quad_mask::discard_only_twin(DYNAMIC), false);
+        assert_eq!(parse_line_in(&discard.format(), true), Some(one));
     }
 
     #[test]
