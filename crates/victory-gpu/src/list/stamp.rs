@@ -204,7 +204,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     if is_lean_kind && let Some(stamp) = super::stamp_cbv::stamp_parsed(slot_addr, words, heap, lean_view) {
         return stamp;
     }
-    // A resource's texture this thread stamped in an earlier frame (`VICTORY_STAMP_FRAME_KEEP=1`).
+    // A resource's texture this thread stamped in an earlier frame (`VICTORY_STAMP_FRAME_KEEP`).
     if let Some(stamp) = super::stamp_frame_keep::stamp(slot_addr, words) {
         return stamp;
     }

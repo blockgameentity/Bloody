@@ -25,3 +25,10 @@ game's own and which other programs' is **not known** yet.
 process tells the kernel to look for no huge pages (`PR_SET_THP_DISABLE`), and our advice on the title's memory is left out. With
 `VICTORY_HUGE_TABLES=1` only the blocks advised for the tables stay (`PR_THP_DISABLE_EXCEPT_ADVISED`, Linux 6.18).
 Read `perf memory ... pages/s could not be moved | ... M TLB interrupts/s` (new in every report).
+
+## w370: flipped inside one load (paired, 16 cycles)
+
+`VICTORY_NO_THP=1`: frame -1.6 % [-7.9, +5.1], title and hooks 0: not told apart. In its blocks failed page moves halve (87k -> 44k a second) but the interrupts
+only fall from ~1.1 to 0.8-1.0 M a second, and the blocks of the other arm (no change to huge pages) read the same 0.8-1.0 M. Other programs ask for huge pages too, and
+the machine had 27 GiB in swap. It stays off. What would answer the question for good is the whole machine without huge-page faults, which needs root:
+`echo madvise > /sys/kernel/mm/transparent_hugepage/enabled`.

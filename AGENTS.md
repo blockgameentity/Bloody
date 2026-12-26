@@ -587,7 +587,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **The notes of a dispatch have one memo, and its root tables one question about how far they are readable (2026-12-26, `VICTORY_CH_NOTE_GROUP`, `VICTORY_CH_END_MEMO`,
   runtime, no warm, flippable with `--ab-switches`; the first is off since w362: both off against both on -1.4 % [-3.6, +0.9], no gain; the second is on).** Read `note_group.{shadow,tiles}_{hit,miss}`, `t.ch.{shadow,written,walk_roots}`.
   With the first on, `vram_shadow.quiet.*` stays 0 and `note_repeat.skipped` falls: its hits never reach those memos. `taint/note_group.rs`, `readable_memo.rs`.
-- **`VICTORY_STAMP_FRAME_KEEP=1` (2026-12-26, off, runtime, no warm, flippable with `--ab-switches`, CPU-proved only, never loaded):** the first stamp of a frame for a texture of a
+- **`VICTORY_STAMP_FRAME_KEEP` (default on since 2026-12-26, `=0` = old; runtime, no warm, flippable; w370 paired: `t.stamp` -51 % [-65, -31], `table_stamp` -10 % [-18, -2], frame not told apart):** the first stamp of a frame for a texture of a
   resource object (`stamp_memo.miss_frame`, ~950 a frame in w359, 16 % of `table_stamp`) touches the image and gives the kept answer instead of going the whole way. Read `stamp_frame_keep.{hit,absent,changed,no_image}`,
   `t.stamp.*` and `t.table_stamp.*`; `stamp_memo.whole_entry` counts its hits too. A global "nothing changed since" epoch was priced first: it moves ~46 times a frame, so no table would pass. `list/stamp_frame_keep.rs`.
 - **Slot witnesses, read from w123 (2026-12-19, CPU-proved only; runtime switches, no warm).** w123: `table_stamp` 67-70 ms/frame over

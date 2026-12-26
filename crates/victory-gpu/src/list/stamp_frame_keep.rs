@@ -1,5 +1,5 @@
 //! The first stamp of a frame for a texture of a resource object, without the whole stamp
-//! (`VICTORY_STAMP_FRAME_KEEP=1`, off by default, runtime, no warm).
+//! (`VICTORY_STAMP_FRAME_KEEP`, on by default since w370, `=0` = the whole stamp, runtime, no warm).
 //!
 //! The stamp memo holds a kind-0 texture record (a view of a resource object) for one frame: the next frame's first
 //! stamp goes the whole way (`stamp_memo.miss_frame`: 5.98M in w359, ~950 a frame, 16 % of `table_stamp`). What that whole
@@ -114,7 +114,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
 
 #[cold]
 fn init(slot: &AtomicU8) -> bool {
-    let on = std::env::var_os("VICTORY_STAMP_FRAME_KEEP").is_some_and(|v| v == "1");
+    let on = std::env::var_os("VICTORY_STAMP_FRAME_KEEP").is_none_or(|v| v != "0");
     slot.store(if on { 2 } else { 1 }, Relaxed);
     on
 }
