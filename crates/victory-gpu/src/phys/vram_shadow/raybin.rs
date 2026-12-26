@@ -32,7 +32,7 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| {
         let off = |name: &str| std::env::var_os(name).is_some_and(|v| v == "0");
         let on = !off("VICTORY_RAYBIN_COUNTER") && !off("VICTORY_VRAM_SHADOW");
-        if on {
+        if on && !crate::devmem::unified_memory() {
             tracing::info!("VICTORY_RAYBIN_COUNTER: small VRAM shadow of the 480-byte counter written by program {KERNEL}, with issue-time stamp repair (=0: off)");
         }
         on

@@ -58,11 +58,18 @@ pub(crate) fn parse_for_test(get: impl Fn(&str) -> Option<String>) -> Option<(u6
     parse(get).map(|f| (f.bytes, f.kernels, f.repair, f.trace))
 }
 
+/// Whether `filter` has work on this device: only a shadow moves a range, and unified memory has none. A trace asked for
+/// by name runs anywhere.
+fn useful(filter: &Filter, unified: bool) -> bool {
+    filter.trace || !unified
+}
+
 fn config() -> Option<&'static Filter> {
     static FILTER: OnceLock<Option<Filter>> = OnceLock::new();
     FILTER
         .get_or_init(|| parse(|key| crate::phys::vram_shadow::raybin::var(key)))
         .as_ref()
+        .filter(|f| useful(f, crate::devmem::unified_memory()))
 }
 
 pub(crate) fn enabled() -> bool {
@@ -350,6 +357,14 @@ mod tests {
         assert!(!needs_check(42, None));
         assert!(!needs_check(42, Some(42)));
         assert!(needs_check(42, Some(45)));
+    }
+
+    #[test]
+    fn unified_memory_drops_the_repair_and_keeps_an_asked_for_trace() {
+        let filter = |trace| Filter { bytes: 480, kernels: vec!["abcd".to_owned()], trace, repair: !trace, watched: false };
+        assert!(useful(&filter(false), false) && useful(&filter(true), false), "a discrete card is as before");
+        assert!(!useful(&filter(false), true));
+        assert!(useful(&filter(true), true));
     }
 
     #[test]

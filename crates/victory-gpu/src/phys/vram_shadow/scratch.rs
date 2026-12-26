@@ -57,17 +57,17 @@ const MARKS_MAX: usize = 256;
 /// Program hash prefixes of the scratch writers when the variable is not set.
 const DEFAULT_KERNELS: &str = "fa264909";
 
-/// Whether the preset applies (`VICTORY_SHADOW_SCRATCH` not `0`, shadows on).
+/// Whether the preset applies (`VICTORY_SHADOW_SCRATCH` not `0`, shadows on, not unified memory).
 pub(crate) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let off = |n: &str| std::env::var_os(n).is_some_and(|v| v == "0");
         let on = !off("VICTORY_SHADOW_SCRATCH") && !off("VICTORY_VRAM_SHADOW");
-        if on {
+        if on && !crate::devmem::unified_memory() {
             tracing::info!(kernels = %kernels().join(","), "VICTORY_SHADOW_SCRATCH: shadows over the ranges these programs write keep their edge adoptions (=0: off)");
         }
         on
-    })
+    }) && !crate::devmem::unified_memory()
 }
 
 pub(super) fn parse_kernels(v: Option<&str>) -> Vec<String> {
