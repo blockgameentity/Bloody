@@ -75,4 +75,3 @@ impl Hasher for Either {
 }
 
 pub(crate) type Map<K, V> = std::collections::HashMap<K, V, Build>;
-pub(crate) type Set<K> = std::collections::HashSet<K, Build>;

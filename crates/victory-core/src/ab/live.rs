@@ -19,6 +19,8 @@ pub enum Live {
     BindFacts,
     RoomCache,
     CoveredFast,
+    SpanMemoPage,
+    TaintBindShards,
 }
 
 /// Every flippable switch, by its variable.
@@ -33,6 +35,8 @@ pub const SWITCHES: &[(&str, Live)] = &[
     ("VICTORY_BIND_FACTS", Live::BindFacts),
     ("VICTORY_ROOM_CACHE", Live::RoomCache),
     ("VICTORY_COVERED_FAST", Live::CoveredFast),
+    ("VICTORY_SPAN_MEMO_PAGE", Live::SpanMemoPage),
+    ("VICTORY_TAINT_BIND_SHARDS", Live::TaintBindShards),
 ];
 
 /// Named refusals with their reason (others: "not in the list").
@@ -117,6 +121,8 @@ mod tests {
     #[test]
     fn unsafe_and_unknown_switches_are_refused_by_name() {
         assert_eq!(parse("VICTORY_BIND_FACTS", "0"), Ok((Live::BindFacts, false)));
+        assert_eq!(parse("VICTORY_SPAN_MEMO_PAGE", "0"), Ok((Live::SpanMemoPage, false)));
+        assert_eq!(parse("VICTORY_TAINT_BIND_SHARDS", "1"), Ok((Live::TaintBindShards, true)));
         assert!(parse("VICTORY_CH_BOOK_FX", "0").unwrap_err().contains("hasher"));
         assert!(parse("VICTORY_NOPE", "0").unwrap_err().contains("VICTORY_NOPE"));
         assert!(parse("VICTORY_BIND_FACTS", "7").is_err());

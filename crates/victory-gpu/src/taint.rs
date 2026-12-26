@@ -37,6 +37,9 @@ mod accumulates;
 #[cfg(test)]
 pub(crate) use accumulates::accumulates;
 use accumulates::accumulates_cached;
+mod binds;
+#[cfg(test)]
+mod binds_tests;
 mod book;
 mod book_hash;
 mod index;
@@ -133,7 +136,13 @@ fn raw_all() -> bool {
 
 static BOOK: OnceLock<Mutex<Book>> = OnceLock::new();
 fn book() -> &'static Mutex<Book> {
-    BOOK.get_or_init(|| Mutex::new(if quick::enabled() { Book::default().with_quick(quick_summary()) } else { Book::default() }))
+    BOOK.get_or_init(|| Mutex::new(global_book()))
+}
+
+/// An empty book over the global binds, with the global summary (`VICTORY_TAINT_QUICK`).
+fn global_book() -> Book {
+    let b = Book::default().with_binds(Arc::clone(binds::global()));
+    if quick::enabled() { b.with_quick(quick_summary()) } else { b }
 }
 
 /// The lock-free summary of the global book's frame (`VICTORY_TAINT_QUICK`).
@@ -244,11 +253,7 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8], bound: Bou
     }
     register();
     let rmw = bound == Bound::Ready && !rmw_clears() && accumulates_cached(hash, container);
-    let mut b = book_lock();
-    b.set_pipeline(list, hash, bound);
-    if rmw {
-        b.set_accumulating(list);
-    }
+    binds::file(list, &Arc::<str>::from(hash), bound, rmw);
 }
 
 /// [`set_pipeline`] for a pipeline whose facts were read once (`pipeline::bind_facts`): the shared hash and
@@ -262,11 +267,7 @@ pub(crate) fn set_pipeline_facts(list: usize, hash: &Arc<str>, accumulates: impl
     }
     register();
     let rmw = bound == Bound::Ready && !rmw_clears() && accumulates();
-    let mut b = book_lock();
-    b.set_pipeline(list, Arc::clone(hash), bound);
-    if rmw {
-        b.set_accumulating(list);
-    }
+    binds::file(list, hash, bound, rmw);
 }
 
 /// `VICTORY_TAINT_RMW_CLEARS=1`: a ready dispatch clears what it writes even when its program

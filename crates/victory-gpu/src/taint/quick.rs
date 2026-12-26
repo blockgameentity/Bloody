@@ -31,7 +31,7 @@ const SHIFTS: [u32; 3] = [16, 22, 28];
 const BITS: [u32; 3] = [19, 16, 14];
 /// Direct-mapped cache of lists currently bound to a `Bound::Ready` or `Bound::Policy` compute pipeline.
 /// Power of two; `0` means empty/unknown (conservative: caller takes the book lock).
-const READY_BITS: u32 = 10;
+pub(super) const READY_BITS: u32 = 10;
 const READY_SLOTS: usize = 1 << READY_BITS;
 /// Max distinct policy-drop keys that receive a lock-free sharded counter.
 pub(crate) const POLICY_COUNTERS: usize = 64;
@@ -272,7 +272,14 @@ impl Quick {
         self.frame.load(Acquire) == frame && self.has_tainted.load(Acquire)
     }
 
-    /// Updates the lock-free cache of `Bound::Ready` lists (called under the book lock, before releasing it).
+    /// The cell that holds `list` in the ready and policy caches: colliding lists share it, so its writers hold the lock of the
+    /// shard it belongs to (`super::binds`).
+    #[inline]
+    pub(super) fn cell(list: usize) -> usize {
+        ready_slot(list)
+    }
+
+    /// Updates the lock-free cache of `Bound::Ready` lists (called under the list's bind shard, before releasing it).
     /// Also clears any stale `Bound::Policy` cache entry for `list`.
     pub(crate) fn set_ready(&self, list: usize, ready: bool) {
         if list == 0 {
@@ -291,7 +298,7 @@ impl Quick {
         }
     }
 
-    /// `list` just bound a program the policy skips (after [`Self::set_ready`], under the book lock): its slot holds the list with
+    /// `list` just bound a program the policy skips (after [`Self::set_ready`], under the list's bind shard): its slot holds the list with
     /// the low bit set, which no aligned list handle has. Known from the bind on, where [`Self::policy_of`] is filled by the first dropped
     /// dispatch after it (and for the first [`POLICY_COUNTERS`] programs only): the title binds such a program for one dispatch.
     pub(crate) fn set_dead(&self, list: usize) {
@@ -323,7 +330,7 @@ impl Quick {
         None
     }
 
-    /// Caches a `Bound::Policy` list's drop facts lock-free (called under the book lock).
+    /// Caches a `Bound::Policy` list's drop facts lock-free (called under the book lock and the list's bind shard).
     pub(crate) fn set_policy(&self, list: usize, args_producer: bool, loaded: bool, counter_idx: usize, policy_id: u8) {
         if list == 0 || counter_idx >= POLICY_COUNTERS || usize::from(policy_id) >= POLICY_STRS {
             return;

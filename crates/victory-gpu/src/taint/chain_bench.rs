@@ -116,7 +116,8 @@ pub(super) fn set(on: &[&Switch]) {
     for s in ALL {
         s.force(Some(on.iter().any(|o| std::ptr::eq(*o, s))));
     }
-    *super::book_lock() = super::book::Book::default().with_quick(super::quick_summary());
+    super::binds::global().reset();
+    *super::book_lock() = super::global_book();
 }
 
 #[test]

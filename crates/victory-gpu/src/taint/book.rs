@@ -1,6 +1,7 @@
 //! The pure state of [`super`]: what each list has bound, and what this frame tainted.
 
-use super::book_hash::{Map as HashMap, Set};
+use super::binds::Binds;
+use super::book_hash::Map as HashMap;
 use std::sync::Arc;
 
 use super::index::{self, Index};
@@ -54,10 +55,9 @@ pub(crate) struct Book {
     extra_policy: Index,
     /// Per bound hash: its label and the questions asked of it per dropped dispatch.
     infos: HashMap<String, Info>,
-    /// Per list: the compute shader hash it bound and whether it is ready.
-    pipelines: HashMap<usize, (Arc<str>, Bound)>,
-    /// Lists whose bound compute program updates buffers or images with atomics.
-    accumulating: Set<usize>,
+    /// Per list: the compute program it bound, whether it is ready and whether it updates memory with atomics. The global
+    /// book's are filed without the book's lock ([`super::binds`]).
+    binds: Arc<Binds>,
     /// This frame: an args-producing kernel was dropped and its writes could not
     /// be resolved, so every indirect mesh/dispatch is suspect.
     wild: Option<String>,
@@ -126,8 +126,7 @@ impl Book {
             extra_inputs: Index::default(),
             extra_policy: Index::default(),
             infos: HashMap::default(),
-            pipelines: HashMap::default(),
-            accumulating: Default::default(),
+            binds: Arc::default(),
             wild: None,
             drops: HashMap::default(),
             next_policy_counter: 0,
@@ -135,15 +134,17 @@ impl Book {
         }
     }
 
+    /// Reads and files its lists' binds in `binds`.
+    pub(super) fn with_binds(mut self, binds: Arc<Binds>) -> Self {
+        self.binds = binds;
+        self
+    }
+
     /// Keeps `quick` in step with this book from now on (it describes this book's current frame).
     pub(crate) fn with_quick(mut self, quick: &'static Quick) -> Self {
         quick.reset(self.frame);
         quick.clear_ready();
-        for (&list, &(_, bound)) in &self.pipelines {
-            if bound == Bound::Ready {
-                quick.set_ready(list, true);
-            }
-        }
+        self.binds.seed(quick);
         self.quick = Some(quick);
         self
     }
@@ -163,46 +164,47 @@ impl Book {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_pipeline(&mut self, list: usize, hash: impl Into<Arc<str>>, bound: Bound) {
-        self.pipelines.insert(list, (hash.into(), bound));
-        self.accumulating.remove(&list);
-        if let Some(q) = self.quick {
-            q.set_ready(list, bound == Bound::Ready);
-            if matches!(bound, Bound::Policy(_)) {
-                q.set_dead(list);
-            }
-        }
+        let hash: Arc<str> = hash.into();
+        self.binds.set(list, &hash, bound, false, self.quick);
     }
 
     /// The program `list` bound updates memory with atomics (see [`super::accumulates`]).
+    #[cfg(test)]
     pub(crate) fn set_accumulating(&mut self, list: usize) {
-        self.accumulating.insert(list);
+        if let Some(b) = self.binds.lock(list).get_mut(&list) {
+            b.accumulating = true;
+        }
     }
 
     /// Whether a ready dispatch of `list` would clear what it writes: not when its program
     /// adds to what is there, since an add onto foreign words is still foreign words.
     pub(crate) fn clears(&self, list: usize) -> bool {
-        !self.accumulating.contains(&list)
+        self.binds.lock(list).get(&list).is_none_or(|b| !b.accumulating)
     }
 
     /// The label of the producer `list` would dispatch and the policy that
     /// skips it, if its dispatches are dropped.
     pub(crate) fn dropped(&self, list: usize) -> Option<(String, Option<&'static str>)> {
-        match self.pipelines.get(&list)? {
-            (_, Bound::Ready) => None,
-            (h, Bound::Pending) => Some((victory_shaders::names::label(h), None)),
-            (h, Bound::Policy(why)) => Some((victory_shaders::names::label(h), Some(*why))),
-        }
+        let lists = self.binds.lock(list);
+        let bind = lists.get(&list)?;
+        let policy = match bind.bound {
+            Bound::Ready => return None,
+            Bound::Pending => None,
+            Bound::Policy(why) => Some(why),
+        };
+        Some((victory_shaders::names::label(&bind.hash), policy))
     }
 
     /// See [`super::policy_skipped`].
     pub(crate) fn policy_skipped(&self, list: usize) -> bool {
-        matches!(self.pipelines.get(&list), Some((_, Bound::Policy(_))))
+        self.binds.lock(list).get(&list).is_some_and(|b| matches!(b.bound, Bound::Policy(_)))
     }
 
     /// The label of the compute shader `list` bound, whatever its state.
     pub(crate) fn bound_name(&self, list: usize) -> Option<String> {
-        self.pipelines.get(&list).map(|(h, _)| victory_shaders::names::label(h))
+        self.binds.lock(list).get(&list).map(|b| victory_shaders::names::label(&b.hash))
     }
 
     /// Whether `frame` has tainted anything a write could clear.
@@ -436,11 +438,13 @@ impl Book {
             };
             return Some(Dropped { label: label.into(), args_producer, policy, key });
         }
-        let (hash, bound) = self.pipelines.get(&list)?;
-        let policy = match bound {
+        let lists = self.binds.lock(list);
+        let bind = lists.get(&list)?;
+        let hash = &bind.hash;
+        let policy = match bind.bound {
             Bound::Ready => return None,
             Bound::Pending => None,
-            Bound::Policy(why) => Some(*why),
+            Bound::Policy(why) => Some(why),
         };
         let loaded = victory_shaders::names::loaded();
         let stale = self.infos.get(&**hash).is_none_or(|i| i.loaded != loaded);
@@ -496,11 +500,14 @@ impl Book {
         if !self.fast {
             return None;
         }
-        let Some((hash, bound)) = self.pipelines.get(&list) else { return Some(None) };
-        let policy = match bound {
+        // Held to the end: `set_policy` below writes this list's cell of the summary.
+        let lists = self.binds.lock(list);
+        let Some(bind) = lists.get(&list) else { return Some(None) };
+        let hash = &bind.hash;
+        let policy = match bind.bound {
             Bound::Ready => return Some(None),
             Bound::Pending => None,
-            Bound::Policy(why) => Some(*why),
+            Bound::Policy(why) => Some(why),
         };
         let loaded = victory_shaders::names::loaded();
         let i = match self.infos.get_mut(&**hash) {
@@ -561,7 +568,8 @@ impl Book {
 
     /// The label of the producer `list` bound, if it is still known.
     pub(crate) fn label_of(&self, list: usize) -> Option<Arc<str>> {
-        let (hash, _) = self.pipelines.get(&list)?;
-        self.infos.get(&**hash).map(|i| i.label.clone())
+        let lists = self.binds.lock(list);
+        let bind = lists.get(&list)?;
+        self.infos.get(&*bind.hash).map(|i| i.label.clone())
     }
 }
