@@ -21,9 +21,12 @@
 //! so it may as well be data, and the word stays.
 //!
 //! `VICTORY_MASK_LANE_BITS=0` (keyed) = the words as they fall.
-//! `VICTORY_MASK_LANE_BITS_QUAD=1` (keyed, off by default) = where a fixed mask's diagram
-//! contains `Atom::Quad(_)` (so `lane_bit_now` returns `None`), compute the lane's bit directly
-//! from the instruction's source operands before it writes instead of leaving the raw word.
+//! `VICTORY_MASK_LANE_BITS_QUAD=0` (keyed, default on) = do not compute quad-diagram mask bits
+//! directly from operands; `1` / unset = where a fixed mask's diagram contains `Atom::Quad(_)`
+//! (so `lane_bit_now` returns `None`), compute the lane's bit directly from the instruction's
+//! source operands before it writes instead of leaving the raw word.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::gfx10::{Fields, NULL, Operand};
 use victory_shader::ir::{EXEC, Inst, Program, Reg, Value};
@@ -33,6 +36,59 @@ use victory_spirv::det::{HashMap, HashSet};
 use victory_spirv::module::Id;
 
 use super::Emitter;
+
+/// Emit-time counters for values in `LaneBits::fix` where `lane_bits_after` still got `None`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SkipCounts {
+    pub wqm: u64,
+    pub cselect: u64,
+    pub word: u64,
+    pub quad_bad: u64,
+    pub quad_fix_none: u64,
+    pub non_sgpr: u64,
+    pub other: u64,
+}
+
+static SKIP_WQM: AtomicU64 = AtomicU64::new(0);
+static SKIP_CSELECT: AtomicU64 = AtomicU64::new(0);
+static SKIP_WORD: AtomicU64 = AtomicU64::new(0);
+static SKIP_QUAD_BAD: AtomicU64 = AtomicU64::new(0);
+static SKIP_QUAD_FIX_NONE: AtomicU64 = AtomicU64::new(0);
+static SKIP_NON_SGPR: AtomicU64 = AtomicU64::new(0);
+static SKIP_OTHER: AtomicU64 = AtomicU64::new(0);
+
+fn bump_skip(why: &str) {
+    let ctr = match why {
+        "wqm" => &SKIP_WQM,
+        "cselect" => &SKIP_CSELECT,
+        "word" | "word_src0" | "word_src1" => &SKIP_WORD,
+        "quad_bad" => &SKIP_QUAD_BAD,
+        "quad_fix_none" => &SKIP_QUAD_FIX_NONE,
+        "non_sgpr" => &SKIP_NON_SGPR,
+        _ => &SKIP_OTHER,
+    };
+    ctr.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_skip_counts() {
+    for ctr in [&SKIP_WQM, &SKIP_CSELECT, &SKIP_WORD, &SKIP_QUAD_BAD, &SKIP_QUAD_FIX_NONE, &SKIP_NON_SGPR, &SKIP_OTHER] {
+        ctr.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn skip_counts() -> SkipCounts {
+    SkipCounts {
+        wqm: SKIP_WQM.load(Ordering::Relaxed),
+        cselect: SKIP_CSELECT.load(Ordering::Relaxed),
+        word: SKIP_WORD.load(Ordering::Relaxed),
+        quad_bad: SKIP_QUAD_BAD.load(Ordering::Relaxed),
+        quad_fix_none: SKIP_QUAD_FIX_NONE.load(Ordering::Relaxed),
+        non_sgpr: SKIP_NON_SGPR.load(Ordering::Relaxed),
+        other: SKIP_OTHER.load(Ordering::Relaxed),
+    }
+}
 
 /// What a mask register can hold, as a set.
 type Kind = u8;
@@ -44,7 +100,7 @@ const FULL: Kind = 2;
 const WORD: Kind = 4;
 
 fn quad_fallback_enabled() -> bool {
-    std::env::var_os("VICTORY_MASK_LANE_BITS_QUAD").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_MASK_LANE_BITS_QUAD").is_none_or(|v| v != "0")
 }
 
 /// Bitwise constant operand value extended to 64 bits (literals zero-extend, inline ints sign-extend).
@@ -125,6 +181,9 @@ pub(crate) struct LaneBits {
     /// Values in `fix` whose diagram contains `Atom::Quad(_)` and whose sources
     /// can be combined per lane directly (`VICTORY_MASK_LANE_BITS_QUAD=1`).
     quad_fix: HashSet<Value>,
+    /// Values in `fix` whose diagram contains `Atom::Quad(_)` that could not enter `quad_fix`
+    /// -> reason (`"wqm"`, `"cselect"`, `"word_src0"`, `"word_src1"`, `"quad_bad"`).
+    quad_skip: HashMap<Value, &'static str>,
 }
 
 fn code_of(op: &Operand) -> Option<u8> {
@@ -254,7 +313,7 @@ fn half_write(inst: &Inst, wave64: bool) -> Option<bool> {
 /// The values whose register some instruction tests or reads as a number: selectors, carries,
 /// ballots, scalar compares, the atoms of the diagrams (a joined mask is read from its register),
 /// and what those are made of. A guard or a branch reads the diagrams and not the register.
-fn observed(ir: &Program, st: &Structured, fix: &HashMap<Value, Bool>) -> HashSet<Value> {
+fn observed(ir: &Program, st: &Structured, fix: &HashMap<Value, Bool>, quad_fix: &HashSet<Value>) -> HashSet<Value> {
     let is_exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || ir.wave64 && c == EXEC + 1);
     let mut defs: HashMap<Value, &Inst> = HashMap::default();
     let mut joins: HashMap<Value, &[Value]> = HashMap::default();
@@ -308,8 +367,9 @@ fn observed(ir: &Program, st: &Structured, fix: &HashMap<Value, Bool>) -> HashSe
             };
             work.extend(pair());
             let saved = two && !to_exec;
-            // A result with a bit of its own needs none of its sources, a saved EXEC only EXEC.
-            if saved || !pair().any(|w| fix.contains_key(&w)) {
+            // A result with a bit of its own needs none of its sources, a saved EXEC only EXEC,
+            // except a `quad_fix` result which reads its source operands before writing.
+            if saved || !pair().any(|w| fix.contains_key(&w)) || pair().any(|w| quad_fix.contains(&w)) {
                 let read = |r: Reg| matches!(r, Reg::S(_)) && (!saved || is_exec(r));
                 work.extend(inst.reads.iter().filter(|x| read(x.0)).map(|x| x.1));
             }
@@ -349,6 +409,7 @@ impl LaneBits {
         let mut fix = HashMap::default();
         let mut quad_fix = HashSet::default();
         let mut quad_bad = HashSet::default();
+        let mut quad_skip: HashMap<Value, &'static str> = HashMap::default();
         for &(_, v) in &ir.inputs {
             kinds.insert(v, BIT);
         }
@@ -420,10 +481,20 @@ impl LaneBits {
                                 let c_ok = second.as_ref().is_none_or(|op| {
                                     const_mask_u64(op, ir.wave64).is_some() || c & WORD == 0
                                 });
-                                if !matches!(f, "wqm" | "cselect") && a_ok && c_ok {
-                                    quad_fix.insert(value);
-                                } else {
+                                if f == "wqm" {
                                     quad_bad.insert(value);
+                                    quad_skip.insert(value, "wqm");
+                                } else if f == "cselect" {
+                                    quad_bad.insert(value);
+                                    quad_skip.insert(value, "cselect");
+                                } else if !a_ok {
+                                    quad_bad.insert(value);
+                                    quad_skip.insert(value, "word_src0");
+                                } else if !c_ok {
+                                    quad_bad.insert(value);
+                                    quad_skip.insert(value, "word_src1");
+                                } else {
+                                    quad_fix.insert(value);
                                 }
                             }
                         }
@@ -451,15 +522,22 @@ impl LaneBits {
                 }
             }
             if !changed {
-                let seen = observed(ir, st, &fix);
+                quad_fix.retain(|v| !quad_bad.contains(v));
+                let seen = observed(ir, st, &fix, &quad_fix);
                 fix.retain(|v, _| seen.contains(v));
-                quad_fix.retain(|v| seen.contains(v) && !quad_bad.contains(v));
+                quad_fix.retain(|v| seen.contains(v));
+                quad_skip.retain(|v, _| seen.contains(v));
+                for &v in &quad_bad {
+                    if seen.contains(&v) {
+                        quad_skip.entry(v).or_insert("quad_bad");
+                    }
+                }
                 let halves = insts()
                     .filter(|i| half_write(i, ir.wave64).is_some())
                     .flat_map(|i| i.writes.iter().map(|w| w.1))
                     .filter(|v| seen.contains(v))
                     .collect();
-                return Self { halves, fix, quad_fix };
+                return Self { halves, fix, quad_fix, quad_skip };
             }
         }
     }
@@ -470,6 +548,17 @@ impl LaneBits {
     /// How many instructions get a bit of their own, and half writes of EXEC.
     pub(crate) fn census(&self) -> (usize, usize) {
         (self.fix.len(), self.halves.len())
+    }
+
+    /// `(quad_fix_count, quad_skips)` where each skip is `(value, reason)`.
+    pub(crate) fn quad_census(&self) -> (usize, Vec<(Value, &'static str)>) {
+        let mut skips: Vec<_> = self.quad_skip.iter().map(|(&v, &why)| (v, why)).collect();
+        skips.sort_by_key(|&(v, _)| v);
+        (self.quad_fix.len(), skips)
+    }
+
+    pub(crate) fn is_fixed(&self, v: Value) -> bool {
+        self.fix.contains_key(&v)
     }
 }
 
@@ -567,10 +656,22 @@ impl Emitter<'_> {
         if self.lane_bits.fix.is_empty() {
             return;
         }
-        let written: Vec<(Reg, Bool)> =
-            inst.writes.iter().filter_map(|&(r, v)| Some((r, *self.lane_bits.fix.get(&v)?))).collect();
-        for (reg, mask) in written {
-            let (Reg::S(code), Some(bit)) = (reg, self.lane_bit_now(b, inst, mask)) else { continue };
+        let written: Vec<(Reg, Value, Bool)> =
+            inst.writes.iter().filter_map(|&(r, v)| Some((r, v, *self.lane_bits.fix.get(&v)?))).collect();
+        for (reg, val, mask) in written {
+            let Reg::S(code) = reg else {
+                bump_skip("non_sgpr");
+                continue;
+            };
+            let Some(bit) = self.lane_bit_now(b, inst, mask) else {
+                let why = if self.lane_bits.quad_fix.contains(&val) {
+                    "quad_fix_none"
+                } else {
+                    self.lane_bits.quad_skip.get(&val).copied().unwrap_or("other")
+                };
+                bump_skip(why);
+                continue;
+            };
             self.store_mask_bit(b, inst, code, bit);
         }
     }
