@@ -124,6 +124,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_MASK_LANE_BITS",
         "VICTORY_MASK_LANE_BITS_QUAD",
         "VICTORY_WRITELANE_NO_EXEC",
+        "VICTORY_STALE_LANES",
         "VICTORY_SAMPLER_PICK_REUSE",
         "VICTORY_OUTPUT",
         "VICTORY_TAA_WIDTH",

@@ -80,3 +80,53 @@ fn a_writelane_under_a_narrow_exec_writes_its_lane() {
         assert!(matches!(v, WgVerdict::Mismatch(_)), "the guarded form loses the write: {v:?}");
     }
 }
+
+/// `v3[0] = 0; if (lane < 8) { v3[0] = 5 }`, the region behind an `s_cbranch_execz` that is not taken; every lane stores the word.
+fn spilled_behind_a_skip() -> NativeProgram {
+    let mut code = vec![
+        0xBE8C_0385, // s_mov_b32 s12, 5
+        0xBE8D_0380, // s_mov_b32 s13, 0
+        0xD761_0003, 0x0001_000D, // v_writelane_b32 v3, s13, 0
+    ];
+    code.extend(NARROW);
+    code.extend([
+        0xBF88_0002, // s_cbranch_execz +2
+        0xD761_0003, 0x0001_000C, // v_writelane_b32 v3, s12, 0
+        0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+        0xD760_000D, 0x0001_0103, // v_readlane_b32 s13, v3, 0
+        0x7E08_020D, // v_mov_b32 v4, s13
+        0xE070_1000, 0x8002_0402, // buffer_store_dword v4, v2, s[8:11], 0 offen
+    ]);
+    program(&code)
+}
+
+fn stale_lanes(value: &str) {
+    // SAFETY: nextest runs each test in its own process; this one is single-threaded.
+    unsafe { std::env::set_var("VICTORY_STALE_LANES", value) };
+}
+
+#[test]
+fn a_writelane_in_a_region_some_lanes_skip_is_seen_by_all() {
+    stale_lanes("1");
+    let p = spilled_behind_a_skip();
+    for host in [32, 64] {
+        let v = wg::compare(&p, 7, host, None);
+        assert!(matches!(v, WgVerdict::Match { stores: 64, .. }), "host {host}: {v:?}");
+    }
+    stale_lanes("0");
+    let v = wg::compare(&p, 7, 32, None);
+    assert!(matches!(v, WgVerdict::Mismatch(_)), "the lanes that skip keep the old word: {v:?}");
+}
+
+#[test]
+fn a_region_that_writes_another_lane_keeps_its_skip() {
+    stale_lanes("1");
+    let mut p = spilled_behind_a_skip();
+    // The region's `v_writelane_b32 v3, s12, 0` (word 11) writes lane 1; lane 0 is read.
+    let at = p.code.windows(4).rposition(|w| w == 0x0001_000Cu32.to_le_bytes()).expect("the region's write");
+    p.code[at..at + 4].copy_from_slice(&0x0001_020Cu32.to_le_bytes());
+    let on = crate::driver::translate_program(&p).expect("translates").spirv;
+    stale_lanes("0");
+    let off = crate::driver::translate_program(&p).expect("translates").spirv;
+    assert!(on == off, "no lane reads a word it missed");
+}

@@ -17,6 +17,8 @@ fn main() {
         let list = std::fs::read_to_string(&args[1]).expect("list");
         args = list.lines().filter_map(|l| l.split_whitespace().next()).map(|h| h.chars().take(16).collect()).collect();
     }
+    // `STALE_LANES=0`: scalar registers only.
+    let lanes = std::env::var("STALE_LANES").map_or(true, |v| v != "0");
     let srcs = sources(&data);
     let mut rows: Vec<_> = srcs
         .par_iter()
@@ -34,7 +36,7 @@ fn main() {
                 let name = |at: usize| {
                     ir.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == at).map_or("?", |i| i.name())
                 };
-                found.extend(stale_skips(&ir, &st, &|_| false).into_iter().map(|f| {
+                found.extend(stale_skips(&ir, &st, &|_| false, lanes).into_iter().map(|f| {
                     let end = ir.blocks[f.block].insts.last().map_or(0, |i| i.machine.offset);
                     (ir.wave64, end, f.reg, f.at, name(f.at))
                 }));

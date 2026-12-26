@@ -185,6 +185,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       cascade shadow writers whose body is past a branch's reach (3 -> 40 / 49 barriers), and no radiance from invalid rays in the water resolve. `docs/vodka-rules.md`.
     - `VICTORY_WRITELANE_NO_EXEC` (default on 2026-12-26, CPU-proved only, needs a warm; `=0` = old): `v_writelane_b32` writes its lane whatever EXEC holds (RDNA2 ISA). `e0679769` and
       `2cb99cc6` (ptfx `CS_FarScatter_*`) spilled a mask with it under a narrow EXEC, read 0 back and lost every store of such a group.
+    - `VICTORY_STALE_LANES=1` (2026-12-26, **off**, CPU-proved on a test program): a lane that skips an `s_cbranch_execz` region sees the words
+      `v_writelane_b32` left there. No archive program is known to need it; 12 vehicle `CS_RaytracingResolve` programs change.
     - `VICTORY_LANE_FF1_REUSE`, `VICTORY_LANE_UNIFORM`, `VICTORY_INLOOP_RESOLVE_LCA` = `auto` (2026-12-26, off; nothing left to save in 3971f541 and 8301c3da since `VICTORY_LDS_NO_SKIP` is on): on only in programs where one
       exchanged wave mask answers three or more later ones: 8 of 1,021 compute programs, 39 barriers fewer. `docs/status/lane-auto-2026-12-26.md`.
     - `VICTORY_LANE_EXACT_WAVES`: the exact plan for k x 64-thread groups (tiled shadow writers).

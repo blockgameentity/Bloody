@@ -137,7 +137,7 @@ pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, _io: &Io) ->
 /// point only; elsewhere the region is always entered.
 fn fresh_scalars(program: &NativeProgram, p: &Program, st: Structured) -> Structured {
     let words = super::mask_words::read_as_words(p, &st);
-    let stale = structure::stale::stale_skips(p, &st, &|v| words.contains(&v));
+    let stale = structure::stale::stale_skips(p, &st, &|v| words.contains(&v), stale_lanes());
     if stale.is_empty() {
         return st;
     }
@@ -156,6 +156,13 @@ fn fresh_scalars(program: &NativeProgram, p: &Program, st: Structured) -> Struct
     }
     // Lane conditions too large with the regions entered: the per-lane skips, as before.
     structure::structure_plan(p, enter, wave).unwrap_or(st)
+}
+
+/// A word `v_writelane_b32` leaves in a region counts as well as a scalar register's (`VICTORY_STALE_LANES=1`,
+/// keyed). Off: a lane that skips the region reads the spill slot's old word. No archive program is known to do that; the 12
+/// that change are vehicle `CS_RaytracingResolve`s, and the one read (6cfb63d7) only saves and restores its register.
+fn stale_lanes() -> bool {
+    std::env::var_os("VICTORY_STALE_LANES").is_some_and(|v| v == "1")
 }
 
 /// The exact plan's structure before [`fresh_scalars`].
