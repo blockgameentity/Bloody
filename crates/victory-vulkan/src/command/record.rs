@@ -356,6 +356,7 @@ fn enhanced_memory_barrier_opts(
             if half
                 && is_ask_r2r
                 && (acc_before | acc_after) & 0x40 == 0
+                && acc_after & 0x200 == 0
                 && s_before != S::ALL_COMMANDS
                 && s_after != S::ALL_COMMANDS
                 && d3d12_access_to_vk(acc_before, true).is_empty()

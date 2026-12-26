@@ -82,3 +82,22 @@ fn every_barrier_for_indirect_arguments_reaches_the_argument_read() {
         }
     }
 }
+
+/// A half-open entry whose `AccessAfter` carries `INDIRECT_ARGUMENT` (`0x200`) must never be
+/// dropped by `VICTORY_BARRIER_SYNC_NONE`, even alongside a whole sibling.
+#[test]
+fn half_open_entry_with_indirect_argument_access_after_is_kept() {
+    const VERTEX: u32 = 0x8;
+    for batch in [
+        &[WRITE, [0, COMPUTE, NO_ACCESS, ACC_INDIRECT]][..],
+        &[WRITE, [0, VERTEX, NO_ACCESS, ACC_INDIRECT | ACC_SRV]],
+        &[WRITE, [0, EXECUTE_INDIRECT, NO_ACCESS, ACC_INDIRECT]],
+        &[LAST_READ, WRITE, [0, COMPUTE, NO_ACCESS, ACC_INDIRECT]],
+    ] {
+        let on = masks(batch, true).unwrap();
+        let off = masks(batch, false).unwrap();
+        assert_eq!(on, off, "{batch:x?}");
+        assert!(on.1.contains(S::DRAW_INDIRECT), "{batch:x?}");
+        assert!(on.3.contains(A::INDIRECT_COMMAND_READ), "{batch:x?}");
+    }
+}
