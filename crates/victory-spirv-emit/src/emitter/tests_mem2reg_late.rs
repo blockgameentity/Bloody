@@ -6,6 +6,7 @@ use rspirv::spirv::*;
 
 use super::mem2reg_late::run;
 use super::tests::validate;
+use super::tests_ref::split::{assert_covers, mine, split_tests};
 
 struct Fixture {
     b: Builder,
@@ -202,32 +203,63 @@ fn corpus() {
 
 /// The title's programs as translated with the default switches: each is valid, and a second translation gives
 /// the same bytes (new ids must not follow a hash map's order: pipeline caches key on the module).
-/// Every 400th container; `DEFAULTS_EVERY=<n>` changes that. Skips without the archive.
-#[test]
-fn archive_programs_translate_to_one_valid_module_with_the_defaults() {
-    use crate::validate::{Validity, validate_subprocess};
+/// Every 400th container; `DEFAULTS_EVERY=<n>` changes that. Skips without the archive. The parts split the programs,
+/// so the ray-tracing resolves (neighbours in the archive, and most of the time) are in parts of their own.
+fn archive_programs(part: usize, parts: usize) {
     use victory_shader::native::native_programs;
     use victory_shader::{Container, FourCC};
     let Some(data) = super::archdiff::archive::open() else { return };
     let every: usize = std::env::var("DEFAULTS_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
     let records: Vec<_> = victory_game::sgd5::records(&data).step_by(every).collect();
-    let seen: usize = records
+    let programs: Vec<_> = records
         .par_iter()
         .filter_map(|r| {
             let bytes = r.unpack()?;
             let c = Container::parse(&bytes).ok()?;
             let programs = native_programs(c.part(FourCC::DXIL)?.data).ok()?;
-            Some(programs.iter().filter(|p| check_defaults(r.name.unwrap_or("?"), p)).count())
+            Some(programs.into_iter().map(|p| (r.name.unwrap_or("?").to_owned(), p)).collect::<Vec<_>>())
         })
-        .sum();
-    println!("{seen} programs");
-    assert!(seen > 0);
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect();
+    // Several parts run at once: none keeps the archive's 400 MB while it translates.
+    drop(records);
+    drop(data);
+    assert!(!programs.is_empty());
+    let own: Vec<_> = programs.iter().enumerate().filter(|(index, _)| mine(*index, part, parts)).map(|(_, p)| p).collect();
+    let seen = own.par_iter().filter(|(name, p)| check_defaults(name, p)).count();
+    println!("{seen} of {} programs, part {part} of {parts}", programs.len());
+    assert!(seen > 0 || own.is_empty());
+}
 
-    fn check_defaults(name: &str, p: &victory_shader::native::NativeProgram) -> bool {
-        let Ok(a) = crate::driver::translate_program(p) else { return false };
-        let b = crate::driver::translate_program(p).expect("translated once");
-        assert!(a.spirv == b.spirv, "{name} {:?}: two translations differ", p.stage);
-        assert_eq!(validate_subprocess(&a.spirv), Validity::Valid, "{name} {:?}", p.stage);
-        true
-    }
+/// The second translation runs beside the first and its validation: one after the other, the largest program alone
+/// would set the length of the test.
+fn check_defaults(name: &str, p: &victory_shader::native::NativeProgram) -> bool {
+    use crate::validate::{Validity, validate_subprocess};
+    let (a, b) = rayon::join(
+        || {
+            let a = crate::driver::translate_program(p).ok()?;
+            assert_eq!(validate_subprocess(&a.spirv), Validity::Valid, "{name} {:?}", p.stage);
+            Some(a)
+        },
+        || crate::driver::translate_program(p),
+    );
+    let Some(a) = a else { return false };
+    let b = b.expect("translated once");
+    assert!(a.spirv == b.spirv, "{name} {:?}: two translations differ", p.stage);
+    true
+}
+
+split_tests!(archive_programs, PARTS:
+    archive_programs_translate_to_one_valid_module_with_the_defaults_0 = 0,
+    archive_programs_translate_to_one_valid_module_with_the_defaults_1 = 1,
+    archive_programs_translate_to_one_valid_module_with_the_defaults_2 = 2,
+    archive_programs_translate_to_one_valid_module_with_the_defaults_3 = 3,
+);
+
+#[test]
+fn the_parts_cover_every_archive_program_once() {
+    // The archive's program count follows `DEFAULTS_EVERY`: any count is split without a gap.
+    assert_covers(PARTS, 1000);
 }

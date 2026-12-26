@@ -15,6 +15,9 @@ use victory_shader::native::{ComputeIo, HwStage, NativeProgram, StageIo};
 use super::sim::{self, Val};
 use super::tests_valu::{Mods, V0, V1, V2, mov, smov, vop2, vop3, vop3m};
 
+pub(super) mod split;
+use split::{assert_covers, mine, split_tests};
+
 /// Cases per op.
 const CASES: usize = 10_000;
 /// The destination VGPR every case writes.
@@ -225,12 +228,19 @@ fn emitted(parts: &[Vec<u32>]) -> (u32, u32) {
     (read(Reg::V(DST as u8)), read(Reg::S(VCC)) & 1)
 }
 
-#[test]
-fn the_emitters_arithmetic_agrees_with_the_oracle() {
+/// The ops of one part, each on the operands it has always had: the parts share one random sequence, so the ops of
+/// the others are drawn and dropped.
+fn arithmetic_agrees(part: usize, parts: usize) {
     let mut rng = Rng(0x5DEE_CE66_D1CE_B00D);
     let mut disagreements: Vec<String> = Vec::new();
     let mut compared = 0usize;
-    for case in cases() {
+    for (index, case) in cases().into_iter().enumerate() {
+        if !mine(index, part, parts) {
+            for i in 0..CASES {
+                operands(&mut rng, i, case.sources, &case.mask);
+            }
+            continue;
+        }
         for i in 0..CASES {
             let words = operands(&mut rng, i, case.sources, &case.mask);
             let srcs = (case.oracle)(words);
@@ -279,4 +289,26 @@ fn the_emitters_arithmetic_agrees_with_the_oracle() {
         disagreements.len(),
         disagreements.join("\n")
     );
+}
+
+split_tests!(arithmetic_agrees, PARTS:
+    the_emitters_arithmetic_agrees_with_the_oracle_00 = 0,
+    the_emitters_arithmetic_agrees_with_the_oracle_01 = 1,
+    the_emitters_arithmetic_agrees_with_the_oracle_02 = 2,
+    the_emitters_arithmetic_agrees_with_the_oracle_03 = 3,
+    the_emitters_arithmetic_agrees_with_the_oracle_04 = 4,
+    the_emitters_arithmetic_agrees_with_the_oracle_05 = 5,
+    the_emitters_arithmetic_agrees_with_the_oracle_06 = 6,
+    the_emitters_arithmetic_agrees_with_the_oracle_07 = 7,
+    the_emitters_arithmetic_agrees_with_the_oracle_08 = 8,
+    the_emitters_arithmetic_agrees_with_the_oracle_09 = 9,
+    the_emitters_arithmetic_agrees_with_the_oracle_10 = 10,
+    the_emitters_arithmetic_agrees_with_the_oracle_11 = 11,
+    the_emitters_arithmetic_agrees_with_the_oracle_12 = 12,
+    the_emitters_arithmetic_agrees_with_the_oracle_13 = 13,
+);
+
+#[test]
+fn the_parts_cover_every_op_once() {
+    assert_covers(PARTS, cases().len());
 }

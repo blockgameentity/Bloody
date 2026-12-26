@@ -2,8 +2,6 @@
 //! event, a semaphore and a mutex is measured. Also the round-trip latency of our own wait
 //! primitive (`ping_pong_latency`, prints a line; read it with `--no-capture`).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -29,19 +27,20 @@ fn edges_of(waiter: &str) -> Vec<(sites::Key, sites::Edge)> {
 fn a_blocked_wait_is_an_edge_with_its_signaller_and_a_measured_wake() {
     sites_on();
     let e = event(false);
-    let ready = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&ready);
+    let (tell, told) = std::sync::mpsc::channel();
     let waiter = std::thread::Builder::new()
         .name("edge-waiter-1".into())
         .spawn(move || {
-            flag.store(true, Ordering::SeqCst);
+            tell.send(std::fs::read_link("/proc/thread-self").unwrap()).unwrap();
             WaitForSingleObject(e, 5000)
         })
         .unwrap();
-    while !ready.load(Ordering::SeqCst) {
+    // Asleep in the kernel = blocked in the wait (on a busy machine that is not soon after the message). Then let it
+    // block for 30 ms and signal from a named thread.
+    let stat = std::path::Path::new("/proc").join(told.recv().unwrap()).join("stat");
+    while !std::fs::read_to_string(&stat).unwrap().rsplit(") ").next().unwrap().starts_with('S') {
         std::thread::yield_now();
     }
-    // Let the waiter block, then signal from a named thread.
     std::thread::sleep(Duration::from_millis(30));
     std::thread::Builder::new().name("edge-signaller-1".into()).spawn(move || SetEvent(e)).unwrap().join().unwrap();
     assert_eq!(waiter.join().unwrap(), WAIT_OBJECT_0);
