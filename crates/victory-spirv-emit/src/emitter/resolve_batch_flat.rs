@@ -5,9 +5,9 @@
 //! answers is the same. Every instruction carries its *round*, the loads that must have answered before it can start, and
 //! [`Flat::take`] hands the code out round by round: the loads of one round stand together, whichever call they come from.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use victory_spirv::enums::StorageClass;
+use victory_spirv::enums::{StorageClass, memory_access};
 use victory_spirv::ops::Op;
 
 use super::guard_spv::{
@@ -17,6 +17,7 @@ use super::guard_spv::{
 
 const OP_LOAD: u32 = Op::Load as u32;
 const OP_PHI: u32 = Op::Phi as u32;
+const OP_IADD: u32 = Op::IAdd as u32;
 const OP_CALL: u32 = Op::FunctionCall as u32;
 const OP_CONSTRUCT: u32 = Op::CompositeConstruct as u32;
 const OP_TO_PTR: u32 = Op::ConvertUToPtr as u32;
@@ -40,6 +41,8 @@ pub(super) struct Decls {
     pub(super) glsl: u32,
     /// Member types of the struct types.
     pub(super) structs: HashMap<u32, Vec<u32>>,
+    /// Types whose values one `bool` cannot select between.
+    pub(super) whole: HashSet<u32>,
     /// Storage class of each pointer type, and of each module-scope variable.
     pub(super) pointers: HashMap<u32, u32>,
     pub(super) variables: HashMap<u32, u32>,
@@ -66,12 +69,16 @@ pub(super) struct Flat<'a> {
     made: HashMap<Vec<u32>, u32>,
     /// `Private` variables read.
     pub(super) private: Vec<u32>,
+    /// It reads title memory: an address not made of a `u64` in a `Private` variable, the guard header's.
+    pub(super) title: bool,
+    /// Addresses made of the header's.
+    guard: HashSet<u32>,
 }
 
 impl<'a> Flat<'a> {
     pub(super) fn new(decls: &'a Decls, bound: u32, zeros: u32) -> Self {
-        let (code, ready, made, private) = Default::default();
-        Self { decls, bound, zeros, code, ready, made, private }
+        let (code, ready, made, private, guard) = Default::default();
+        Self { decls, bound, zeros, code, ready, made, private, title: false, guard }
     }
 
     /// The code so far, by rounds.
@@ -104,6 +111,9 @@ impl<'a> Flat<'a> {
         .then_some(())?;
         self.code.push((round, words));
         self.ready.insert(id, round + usize::from(op == OP_LOAD));
+        if op == OP_IADD && rest.iter().any(|v| self.guard.contains(v)) {
+            self.guard.insert(id);
+        }
         self.made.insert(key, id);
         Some(id)
     }
@@ -118,13 +128,17 @@ impl<'a> Flat<'a> {
         if a == b {
             return Some(a.clone());
         }
+        let whole = |ty: &u32| self.decls.whole.contains(ty);
         let (Val::Struct(a), Val::Struct(b)) = (a, b) else {
             let (&Val::Id(a), &Val::Id(b)) = (a, b) else { return None };
             // A struct nobody took apart: not one the helpers make.
-            return (!self.decls.structs.contains_key(&ty)).then_some(())
+            return (!self.decls.structs.contains_key(&ty) && !whole(&ty)).then_some(())
                 .and_then(|()| self.emit(OP_SELECT, ty, &[cond, a, b])).map(Val::Id);
         };
         let types = self.decls.structs.get(&ty).filter(|t| t.len() == a.len() && t.len() == b.len())?;
+        if types.iter().zip(a.iter().zip(b)).any(|(ty, (a, b))| a != b && whole(ty)) {
+            return None;
+        }
         let mut out = Vec::new();
         for ((&ty, &a), &b) in types.iter().zip(a).zip(b) {
             out.push(if a == b { a } else { self.emit(OP_SELECT, ty, &[cond, a, b])? });
@@ -195,7 +209,12 @@ impl<'a> Flat<'a> {
                     vals.insert(o[1], Val::Id(id));
                 }
                 OP_LOAD => {
+                    // Volatile, made visible and the like ask for a place of their own.
+                    if !matches!(o[3..], [] | [memory_access::ALIGNED, _]) {
+                        return None;
+                    }
                     let id = if let Some(&(ty, mut addr)) = physical.get(&o[2]) {
+                        self.title |= !self.guard.contains(&addr);
                         if let Some(c) = under {
                             addr = self.emit(OP_SELECT, decls.u64_ty, &[c, addr, self.zeros])?;
                         }
@@ -208,7 +227,11 @@ impl<'a> Flat<'a> {
                         } else if class != StorageClass::StorageBuffer as u32 || under != cond {
                             return None;
                         }
-                        self.emit(op, o[0], &[&[one(&vals, o[2])?], &o[3..]].concat())?
+                        let id = self.emit(op, o[0], &[&[one(&vals, o[2])?], &o[3..]].concat())?;
+                        if class == StorageClass::Private as u32 && o[0] == decls.u64_ty {
+                            self.guard.insert(id);
+                        }
+                        id
                     };
                     vals.insert(o[1], Val::Id(id));
                 }

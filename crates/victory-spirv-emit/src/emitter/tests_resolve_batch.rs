@@ -99,7 +99,7 @@ const VIEWS: [View; 7] = [
 fn the_words_are_those_of_the_calls() {
     let old = module();
     for dwords in [8, 16, 40, 72] {
-        let new = super::batch(&old, dwords).expect("there is something to group");
+        let new = super::batch(&old, dwords, None).expect("there is something to group");
         assert_eq!(validate(&new), None);
         let calls = |m: &[u8]| count(m, Op::FunctionCall);
         println!("{dwords}: calls {} -> {}", calls(&old), calls(&new));
@@ -115,6 +115,19 @@ fn the_words_are_those_of_the_calls() {
     let good = VIEWS[0];
     let words: Vec<u64> = stored(&old, [good; 3]).iter().map(|s| s.1).collect();
     assert_eq!(words, [0x1111_1111, 0x2222_2222, 0x3333_3333, 0x0404_0404], "the fixture reads its views");
+}
+
+/// A pixel module is SPIR-V 1.3: it is grouped too, with selects between scalars only.
+#[test]
+fn an_older_module_is_grouped_too() {
+    let mut old = module();
+    old[4..8].copy_from_slice(&0x0001_0300u32.to_le_bytes());
+    let new = super::batch(&old, 72, None).expect("there is something to group");
+    for a in VIEWS {
+        for b in VIEWS {
+            assert_eq!(stored(&old, [a, b, a]), stored(&new, [a, b, a]), "{a:?} {b:?}");
+        }
+    }
 }
 
 /// In one group the records of all views stand before the first word of any of them.
@@ -134,7 +147,7 @@ fn the_records_are_read_side_by_side() {
         slots(&mem.loads[..first_data]).len()
     };
     assert_eq!(order(&old), 1);
-    assert_eq!(order(&super::batch(&old, 72).expect("it groups")), 3);
+    assert_eq!(order(&super::batch(&old, 72, None).expect("it groups")), 3);
 }
 
 /// A module that writes title memory is left alone, and the same module gives the same bytes twice.
@@ -142,7 +155,7 @@ fn the_records_are_read_side_by_side() {
 fn a_module_that_writes_memory_is_left_alone() {
     let m = module();
     assert!(super::run(&m, 72).is_none());
-    assert_eq!(super::batch(&m, 72), super::batch(&m, 72));
+    assert_eq!(super::batch(&m, 72, None), super::batch(&m, 72, None));
 }
 
 /// `RESOLVE_BATCH_DIR=<dir of <hash>.spv>`: every module of it grouped, valid, and written beside it as `<hash>.new`.

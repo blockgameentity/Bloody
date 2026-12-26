@@ -101,7 +101,7 @@ pub(super) fn run(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// An instruction of a function body that neither writes memory another load could read nor orders memory accesses.
 /// Loads, stores and extended instructions have more to them: [`reads_only`].
-fn harmless(op: u32) -> bool {
+pub(super) fn harmless(op: u32) -> bool {
     matches!(
         op,
         0 | 1 // Nop, Undef

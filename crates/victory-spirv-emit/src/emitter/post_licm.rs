@@ -103,8 +103,8 @@ fn finish(
     super::bounds_unswitch::apply(&mut spirv);
     super::cfg_simplify::apply(&mut spirv);
     super::zero_redirect::apply(&mut spirv);
+    super::resolve_batch::apply(stage, program, roles, interlock, &mut spirv);
     if !super::read_load_cse::wants_fresh(program) {
-        super::resolve_batch::apply(stage, &mut spirv);
         super::read_load_cse::apply(&mut spirv);
     }
     super::pick_reuse::apply(&mut spirv, super::read_load_cse::wants_fresh(program));

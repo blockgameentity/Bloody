@@ -1,4 +1,5 @@
-//! `VICTORY_RESOLVE_BATCH=1` (default off; keyed; mesh programs): the view records a program needs are fetched together.
+//! `VICTORY_RESOLVE_BATCH` (default off; keyed; `=1` mesh programs, `=all` pixel, vertex and compute programs too, `=all:<n>` the
+//! same with n dwords a group): the view records a program needs are fetched together.
 //!
 //! `resolve_table_bounds_root(slot, offset)` reads a view's record from the title's table and then the guard's word for the
 //! address in it; both reads sit behind a branch on what the read before them said, so every call is two waits of its own and
@@ -11,11 +12,12 @@
 //! No call enters or leaves a loop. One that a dominating call with the same arguments has answered goes.
 //!
 //! The checks are the helpers' own, each made before the address it admits is used; a load they refuse reads the zeros. A
-//! moved call can run where none ran before: it reads a table its own check admits. Modules that write title memory or images,
-//! or hold atomics, are left alone.
+//! moved call can run where none ran before: it reads a table its own check admits. Under `=1` a module that writes title memory
+//! or images, or holds atomics, is left alone; under `=all` a call passes a write only where [`super::resolve_batch_order`] says so.
 
 use std::collections::{HashMap, HashSet};
 
+use victory_shader::ir::Program;
 use victory_spirv::enums::StorageClass;
 use victory_spirv::ops::Op;
 
@@ -24,12 +26,16 @@ use super::guard_spv::{
     rewrite_values, scan_meta, to_words,
 };
 use super::resolve_batch_flat::{Decls, Flat, Func, Val};
+use super::resolve_batch_order::{Fences, Native};
 use super::zero_redirect::Main;
+use super::gvn::Roles;
 use crate::module::Stage;
 
 const OP_STORE: u32 = Op::Store as u32;
 const OP_CALL: u32 = Op::FunctionCall as u32;
 const OP_PARAMETER: u32 = Op::FunctionParameter as u32;
+const OP_TYPE_VECTOR: u32 = Op::TypeVector as u32;
+const OP_TYPE_ARRAY: u32 = Op::TypeArray as u32;
 const OP_TYPE_STRUCT: u32 = Op::TypeStruct as u32;
 const OP_TYPE_POINTER: u32 = Op::TypePointer as u32;
 const OP_VARIABLE: u32 = Op::Variable as u32;
@@ -41,23 +47,45 @@ const ATOMICS: std::ops::RangeInclusive<u32> = 227..=242;
 /// 147 rounds; 87, 82 and 75 with 40, 72 and 1000 dwords; b89c24c5: 73 dwords live at once; 81, 95 and 125).
 const DEFAULT_DWORDS: usize = 40;
 
-/// Dwords a group may hold: `=1` the default, a larger number itself; `None` when off.
-fn budget() -> Option<usize> {
-    match std::env::var("VICTORY_RESOLVE_BATCH").ok()?.trim().parse().ok()? {
+/// Whether every stage is taken, and the dwords a group may hold: `=1` the default, a larger number itself; `None` when off.
+fn setting() -> Option<(bool, usize)> {
+    let v = std::env::var("VICTORY_RESOLVE_BATCH").ok()?;
+    let (every, dwords) = match v.trim().strip_prefix("all") {
+        Some("") => (true, 1),
+        Some(n) => (true, n.strip_prefix(':')?.parse().ok()?),
+        None => (false, v.trim().parse().ok()?),
+    };
+    match dwords {
         0 => None,
-        1 => Some(DEFAULT_DWORDS),
-        n => Some(n),
+        1 => Some((every, DEFAULT_DWORDS)),
+        n => Some((every, n)),
     }
 }
 
-pub(crate) fn apply(stage: Stage, spirv: &mut Vec<u8>) {
-    if stage == Stage::Mesh
-        && super::zero_redirect::enabled()
-        && let Some(dwords) = budget()
-        && let Some(out) = run(spirv, dwords)
-    {
+/// Before `read_load_cse`. `interlock`: the module is a primitive-ordered one, whose order is not in it yet.
+pub(crate) fn apply(stage: Stage, program: &Program, roles: &Roles, interlock: bool, spirv: &mut Vec<u8>) {
+    let Some((every, dwords)) = setting().filter(|_| super::zero_redirect::enabled()) else { return };
+    let fresh = super::read_load_cse::wants_fresh(program);
+    let out = if every && !interlock {
+        let order = Order { native: Native::of(program), records: roles.speculable.iter().copied().collect(), fresh };
+        batch(spirv, dwords, Some(&order))
+    } else if stage == Stage::Mesh && !fresh {
+        run(spirv, dwords)
+    } else {
+        None
+    };
+    if let Some(out) = out {
         *spirv = out;
     }
+}
+
+/// What decides whether a call may pass a write.
+pub(super) struct Order {
+    pub(super) native: Native,
+    /// The helpers `f(slot, offset, ..)` that read the record at `offset` of a root parameter's table.
+    pub(super) records: HashSet<u32>,
+    /// The program asks for memory newer than its caches hold: its data is read where it says.
+    pub(super) fresh: bool,
 }
 
 /// One call of a helper: its place in `main`.
@@ -68,6 +96,8 @@ struct Call {
     result: u32,
     ty: u32,
     args: Vec<u32>,
+    /// It may pass a write.
+    free: bool,
 }
 
 struct Group {
@@ -84,6 +114,7 @@ struct Places {
     loops: Vec<Vec<usize>>,
     /// Where each value of `main` is made.
     made: HashMap<u32, usize>,
+    fences: Fences,
 }
 
 impl Places {
@@ -91,6 +122,11 @@ impl Places {
     fn before(&self, a: usize, b: usize) -> bool {
         let (x, y) = (self.block_of[a], self.block_of[b]);
         if x == y { a < b } else { lca(&self.cfg, x, y) == x }
+    }
+
+    /// Whether `c` may run at `at`, which is before it.
+    fn moves(&self, c: &Call, at: usize) -> bool {
+        c.free || !self.fences.between((at, self.block_of[at]), (c.at, c.block))
     }
 }
 
@@ -100,6 +136,8 @@ fn declarations(w: &[u32], insts: &[super::guard_spv::Inst], first: usize, entry
     for &i in &insts[..first] {
         let o = ops_of(w, i);
         match i.op {
+            // Before SPIR-V 1.4 (pixel modules) one `bool` selects between scalars only.
+            OP_TYPE_VECTOR | OP_TYPE_ARRAY if w[1] < 0x0001_0400 => _ = d.whole.insert(o[0]),
             OP_TYPE_STRUCT => _ = d.structs.insert(o[0], o[1..].to_vec()),
             OP_TYPE_POINTER => _ = d.pointers.insert(o[0], o[1]),
             OP_VARIABLE => _ = d.variables.insert(o[1], o[2]),
@@ -138,22 +176,22 @@ fn reads_only(w: &[u32], insts: &[super::guard_spv::Inst], d: &Decls) -> bool {
 pub(super) fn run(bytes: &[u8], dwords: usize) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
     let first = insts.iter().position(|i| i.op == OP_FUNCTION)?;
-    reads_only(&w, &insts, &declarations(&w, &insts, first, 0)).then(|| batch(bytes, dwords)).flatten()
+    reads_only(&w, &insts, &declarations(&w, &insts, first, 0)).then(|| batch(bytes, dwords, None)).flatten()
 }
 
-/// [`run`] for a module known not to write what the helpers read.
-fn batch(bytes: &[u8], dwords: usize) -> Option<Vec<u8>> {
+/// The same for a module that writes nothing the helpers read (`order` `None`), or with the calls kept in `order`.
+fn batch(bytes: &[u8], dwords: usize, order: Option<&Order>) -> Option<Vec<u8>> {
     let mut main = Main::read(bytes)?;
     let (w, insts) = to_words(bytes)?;
-    // `OpSelect` between vectors by one `bool`.
-    if w[1] < 0x0001_0400 {
-        return None;
-    }
     let first = insts.iter().position(|i| i.op == OP_FUNCTION)?;
     let (fs, fe) = *find_functions(&insts).first()?;
     let entry = ops_of(&w, insts[fs])[1];
     let decls = declarations(&w, &insts, first, entry);
-    let places = places(&w, &insts, fs, fe)?;
+    let mut places = places(&w, &insts, fs, fe)?;
+    if order.is_some() {
+        places.fences = Fences::of(&w, &insts, (fs, fe), &places.cfg, decls.glsl);
+    }
+    let constants = scan_meta(&w, &insts).const_u32;
     let zeros = main.page();
     let mut flat = Flat::new(&decls, main.bound(), zeros);
     let settled = usable(&w, &insts, (fs, fe), &mut flat);
@@ -163,13 +201,23 @@ fn batch(bytes: &[u8], dwords: usize) -> Option<Vec<u8>> {
         .filter_map(|k| {
             let (o, at) = (ops_of(&w, insts[k]), k - fs);
             // The guard's variables hold their words from here on.
-            (*settled.get(&o[2])? < at && places.cfg.reachable[places.block_of[at]]).then(|| Call {
+            let &(last, title) = settled.get(&o[2])?;
+            let mut free = true;
+            if let Some(order) = order.filter(|_| title) {
+                let record = order.records.contains(&o[2]);
+                free = record && o.get(4).and_then(|a| constants.get(a)).is_some_and(|&at| order.native.early(at));
+                if !free && (if record { order.native.rereads } else { order.fresh }) {
+                    return None;
+                }
+            }
+            (last < at && places.cfg.reachable[places.block_of[at]]).then(|| Call {
                 at,
                 block: places.block_of[at],
                 func: o[2],
                 result: o[1],
                 ty: o[0],
                 args: o[3..].to_vec(),
+                free,
             })
         })
         .collect();
@@ -226,8 +274,9 @@ fn batch(bytes: &[u8], dwords: usize) -> Option<Vec<u8>> {
     Some(main.write())
 }
 
-/// The helpers that can run without their branches, each with the last place in `main` that sets a variable it reads.
-fn usable(w: &[u32], insts: &[super::guard_spv::Inst], main: (usize, usize), flat: &mut Flat) -> HashMap<u32, usize> {
+/// The helpers that can run without their branches, each with the last place in `main` that sets a variable it reads and
+/// whether it reads title memory.
+fn usable(w: &[u32], insts: &[super::guard_spv::Inst], main: (usize, usize), flat: &mut Flat) -> HashMap<u32, (usize, bool)> {
     let mut stores: HashMap<u32, usize> = HashMap::new();
     for (k, &i) in insts.iter().enumerate().filter(|(_, i)| i.op == OP_STORE) {
         // One in another function can run at any time.
@@ -242,7 +291,7 @@ fn usable(w: &[u32], insts: &[super::guard_spv::Inst], main: (usize, usize), fla
         let args: Vec<Val> = f.params.iter().map(|&p| Val::Id(p)).collect();
         if trial.call(id, &args, None).is_some() {
             let last = trial.private.iter().filter_map(|v| stores.get(v)).copied().max().unwrap_or(0);
-            out.insert(id, last);
+            out.insert(id, (last, trial.title));
         }
     }
     out
@@ -264,7 +313,7 @@ fn places(w: &[u32], insts: &[super::guard_spv::Inst], fs: usize, fe: usize) -> 
         }
     }
     let made = (fs..fe).filter_map(|k| Some((def_id(w, insts[k])?, k - fs))).collect();
-    Some(Places { cfg, block_of, loops, made })
+    Some(Places { cfg, block_of, loops, made, fences: Fences::none() })
 }
 
 /// Results of `main` used other than by taking a member out.
@@ -293,7 +342,10 @@ fn group(calls: Vec<Call>, d: &Decls, places: &Places, dwords: usize) -> (Vec<Gr
     for c in calls {
         let args: Vec<u32> = c.args.iter().map(|a| *same.get(a).unwrap_or(a)).collect();
         let answers = known.entry((c.func, args.clone())).or_default();
-        if let Some(&kept) = answers.iter().find(|r| places.before(groups[owner[*r]].at, c.at)) {
+        if let Some(&kept) = answers.iter().find(|r| {
+            let at = groups[owner[*r]].at;
+            places.before(at, c.at) && places.moves(&c, at)
+        }) {
             same.insert(c.result, kept);
             continue;
         }
@@ -304,6 +356,7 @@ fn group(calls: Vec<Call>, d: &Decls, places: &Places, dwords: usize) -> (Vec<Gr
             let at = &groups[*g];
             at.dwords + size <= dwords
                 && places.before(at.at, c.at)
+                && places.moves(&c, at.at)
                 && places.loops[at.block] == places.loops[c.block]
                 && (constant || at.block == c.block)
                 && args.iter().all(|a| match (owner.get(a), places.made.get(a)) {

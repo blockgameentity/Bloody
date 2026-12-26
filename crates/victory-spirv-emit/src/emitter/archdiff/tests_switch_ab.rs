@@ -79,6 +79,12 @@ fn switch_ab() {
         if off.spirv == on.spirv {
             continue;
         }
+        // `ARCHDIFF_DUMP=<dir>`: both modules, for `spirv-dis` and what counts their text.
+        if let Ok(dir) = std::env::var("ARCHDIFF_DUMP") {
+            for (what, module) in [("off", &off.spirv), ("on", &on.spirv)] {
+                std::fs::write(format!("{dir}/{}.{what}.spv", e.hash), module).expect("the dump is written");
+            }
+        }
         changed += 1;
         let (a, b) = (cost(&off.spirv), cost(&on.spirv));
         sum_off = (sum_off.0 + a.0, sum_off.1 + a.1, sum_off.2 + a.2);

@@ -158,6 +158,7 @@ mod known_range;
 mod zero_redirect;
 mod resolve_batch;
 mod resolve_batch_flat;
+mod resolve_batch_order;
 mod read_load_cse;
 pub(crate) mod scalar_opt;
 pub(crate) mod flag_pack;
