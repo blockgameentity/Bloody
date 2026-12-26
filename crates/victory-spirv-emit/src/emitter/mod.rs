@@ -400,6 +400,8 @@ mod tests_guard_regs;
 #[cfg(test)]
 mod tests_barrier_flow;
 #[cfg(test)]
+mod tests_barrier_closed;
+#[cfg(test)]
 mod tests_barrier_no_skip;
 #[cfg(test)]
 mod tests_lds_barrier;

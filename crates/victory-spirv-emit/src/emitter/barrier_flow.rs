@@ -55,9 +55,8 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
     }
     let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
     let ipdom = immediate_post_dominators(n, &succ);
-    // `VICTORY_LDS_NO_SKIP`: closed over nested branches here too. No skip counts as the wave's test: that
-    // would take programs off the machine, which the switch is not about.
-    let closed: Option<&[bool]> = if super::lds_no_skip::enabled() { Some(&[]) } else { None };
+    // No skip counts as the wave's test: that would take programs off the machine, which closing is not about.
+    let closed: Option<&[bool]> = if closed_for_s_barrier() { Some(&[]) } else { None };
     let ctrl = divergent_control(program, p, st, &succ, &ipdom, closed);
     if barriers.iter().any(|&b| ctrl[b]) {
         return BarrierFlow::Divergent;
@@ -67,6 +66,27 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
         BarrierFlow::UniformLoop
     } else {
         BarrierFlow::Uniform
+    }
+}
+
+/// `VICTORY_BARRIER_CLOSED` (keyed): whether [`classify`] closes control dependence over nested branches.
+/// Unset: as `VICTORY_LDS_NO_SKIP`, so off by default; `0` keeps it open with that switch on.
+///
+/// `if (lane) { if (uniform) { s_barrier } }`: the barrier's own branch is uniform, the one around it is
+/// not, and only the outer arm's lanes arrive. Open, that is `Uniform` and the structured module holds an
+/// `OpControlBarrier` some invocations miss (undefined, a hang at worst). Closed, it is `Divergent` and the
+/// state machine runs it: the lanes at the barrier are let go once no other lane can still run.
+///
+/// Off, because of the 53 programs with `s_barrier` that a world run binds only three differ
+/// (`CS_BatchCullPreSkinnedMeshlets*`: 7b819595016e6412, d7afc2a74c23ebe0, 68fd7d3094257203). Their outer
+/// tests compare an LDS word and a texel every lane reads at one address, uniform in fact but not to this
+/// analysis, so the structured module is right and the machine would only be slower.
+/// Census: `ARCHDIFF_BARRIER_CENSUS=VICTORY_BARRIER_CLOSED`.
+fn closed_for_s_barrier() -> bool {
+    match std::env::var_os("VICTORY_BARRIER_CLOSED") {
+        Some(v) if v == "1" => true,
+        Some(v) if v == "0" => false,
+        _ => super::lds_no_skip::enabled(),
     }
 }
 
