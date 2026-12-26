@@ -2,7 +2,8 @@
 //!
 //! Each cut has a variable of its own that wins over this one (`=0` leaves it out, `=1` turns it on alone):
 //! `VICTORY_VIEW_NUMBERS` (index of the views table), `VICTORY_SHADER_BORROW` (title containers read from the kept
-//! file), `VICTORY_CRIT_RING_LAZY` (recorder rings), `VICTORY_TABLE_STORE_SMALL` (big root-table array).
+//! file), `VICTORY_CRIT_RING_LAZY` (recorder rings), `VICTORY_TABLE_STORE_SMALL` (big root-table array),
+//! `VICTORY_SCRATCH_POOL` (tile upload buffers in one bounded pool).
 
 /// Whether the cut named by the variable `name` is on. Reads the environment: keep the answer.
 pub fn wanted(name: &str) -> bool {

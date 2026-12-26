@@ -220,6 +220,7 @@ pub(crate) fn counts() -> impl Iterator<Item = (&'static str, u64)> {
         .chain(clip::fields())
         .chain(os::fields())
         .chain(backing_io::fields())
+        .chain(backing_io::scratch_fields())
         .chain(trim::fields())
 }
 

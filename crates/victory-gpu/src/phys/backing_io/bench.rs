@@ -139,3 +139,55 @@ fn bench_waiter_latency() {
     }
     eprintln!("{WORKERS} workers x (3 small reads + 1 tile read + 1 small write) per round:\n{table}");
 }
+
+/// The promotion workers' reads with a stack of buffers a thread against the bounded pool of all threads
+/// (`VICTORY_SCRATCH_POOL`): batches of four runs, 64 KiB to 4 MiB each, on 1 and 6 threads, sides alternating.
+/// `scripts/shell cargo nextest run -p victory-gpu --run-ignored only --no-capture bench_scratch_pool`
+#[test]
+#[ignore = "bench"]
+fn bench_scratch_pool() {
+    use super::scratch::{Pool, give_to, take_from};
+    // SAFETY: a memfd of our own.
+    let fd = unsafe { libc::memfd_create(c"scratch-bench".as_ptr(), libc::MFD_CLOEXEC) };
+    const FILE: usize = 64 << 20;
+    // SAFETY: sizing it.
+    assert_eq!(unsafe { libc::ftruncate(fd, FILE as libc::off_t) }, 0);
+    let chunk = vec![7u8; 1 << 20];
+    for at in 0..FILE >> 20 {
+        assert!(write_mode(true, fd, (at as u64) << 20, &chunk));
+    }
+    let pool = Pool::new(32 << 20);
+    for threads in [1usize, 6] {
+        let mut us: [Vec<f64>; 2] = Default::default();
+        for round in 0..10 {
+            let side = round % 2;
+            let on = (side == 1).then_some(&pool);
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                for w in 0..threads {
+                    s.spawn(move || {
+                        let mut x = 0x9E37_79B9u64 + w as u64;
+                        for _ in 0..200 {
+                            let runs: Vec<Vec<u8>> = (0..4)
+                                .map(|_| {
+                                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                                    let n = (64usize << 10) << ((x >> 40) % 7);
+                                    let off = ((x >> 20) as usize % (FILE - n)) & !4095;
+                                    let mut b = take_from(on, n);
+                                    assert!(fill_buf_mode(true, fd, off as u64, n, &mut b));
+                                    b
+                                })
+                                .collect();
+                            runs.into_iter().for_each(|b| give_to(on, b));
+                        }
+                    });
+                }
+            });
+            us[side].push(t.elapsed().as_secs_f64() * 1e6 / 200.0);
+        }
+        us.iter_mut().for_each(|v| v.sort_by(f64::total_cmp));
+        println!("{threads} threads: us a batch of four runs, stack a thread {:.0}, pool {:.0} (medians of 5)", us[0][2], us[1][2]);
+    }
+    // SAFETY: our fd.
+    unsafe { libc::close(fd) };
+}

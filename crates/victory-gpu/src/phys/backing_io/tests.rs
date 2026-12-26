@@ -215,13 +215,6 @@ fn a_read_inside_a_read_gets_its_own_buffer() {
     .unwrap();
     assert_eq!(r.0, a[..PG]);
     assert_eq!(r.1, a[PG..2 * PG]);
-    // Buffers go back; a stack of them is never longer than KEEP.
-    for _ in 0..10 {
-        give_buf(vec![0u8; 16]);
-    }
-    assert!(SCRATCH.with(|s| s.borrow().len()) <= KEEP);
-    give_buf(Vec::with_capacity(SCRATCH_MAX as usize + 1));
-    assert!(SCRATCH.with(|s| s.borrow().iter().all(|v| v.capacity() as u64 <= SCRATCH_MAX)));
 }
 
 #[test]

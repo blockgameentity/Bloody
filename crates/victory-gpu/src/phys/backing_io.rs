@@ -18,7 +18,6 @@
 //! the file's end, which a mapping answers with `SIGBUS`) also falls back to the mapping, so no byte is ever
 //! lost to this path.
 
-use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
 
 /// Largest read answered through the scratch buffer; a bigger one maps (a chunk window is not a tile).
@@ -159,34 +158,8 @@ fn write_mode(on: bool, fd: i32, off: u64, bytes: &[u8]) -> bool {
     true
 }
 
-/// Buffers a thread keeps for the next read (a batch holds one per run of tiles).
-const KEEP: usize = 4;
-
-thread_local! {
-    /// Reusable read buffers of this thread (a buffer is out of the stack while a closure or a batch holds it, so
-    /// a nested read takes another one).
-    static SCRATCH: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// An empty buffer from this thread's stack (or a new one) for [`fill_buf`].
-pub(crate) fn take_buf() -> Vec<u8> {
-    let mut v = SCRATCH.with(|s| s.borrow_mut().pop()).unwrap_or_default();
-    v.clear();
-    v
-}
-
-/// Gives a buffer back for the next [`take_buf`] (dropped when the stack is full or the buffer is a lot bigger
-/// than a batch needs).
-pub(crate) fn give_buf(v: Vec<u8>) {
-    if v.capacity() as u64 <= SCRATCH_MAX {
-        SCRATCH.with(|s| {
-            let mut s = s.borrow_mut();
-            if s.len() < KEEP {
-                s.push(v);
-            }
-        });
-    }
-}
+mod scratch;
+pub(crate) use scratch::{fields as scratch_fields, give_buf, take_buf};
 
 /// Reads `n` bytes at `off` into `buf` with `pread` (no zeroing first). `false`: switch off, error or short read,
 /// `buf` is left empty.
@@ -221,7 +194,7 @@ fn read_with_mode<R>(on: bool, fd: i32, off: u64, n: u64, f: impl FnOnce(&[u8]) 
         return Some(f(&[]));
     }
     if on && n <= SCRATCH_MAX {
-        let mut buf = take_buf();
+        let mut buf = take_buf(n as usize);
         if fill_buf_mode(on, fd, off, n as usize, &mut buf) {
             let r = f(&buf);
             give_buf(buf);

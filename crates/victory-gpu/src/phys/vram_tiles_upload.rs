@@ -81,7 +81,7 @@ pub(super) fn upload_and_init_batch_with<R>(
             let map_len = (end_idx - idx) as u64 * TILE_SIZE;
             let page = map_start & !4095;
             let t = Instant::now();
-            let mut buf = crate::phys::backing_io::take_buf();
+            let mut buf = crate::phys::backing_io::take_buf(map_len as usize);
             let base_ptr: *const u8 = if crate::phys::backing_io::fill_buf(fd_raw, map_start, map_len as usize, &mut buf) {
                 // The heap block does not move when the `Vec` does.
                 let p = buf.as_ptr();

@@ -19,6 +19,8 @@ pub struct Vma {
     pub pss: u64,
     /// Bytes (kB) mapped by 2 MiB entries: `AnonHugePages`, `ShmemPmdMapped`, `FilePmdMapped`.
     pub huge: u64,
+    /// Swapped out (kB): not in `rss` or `pss`.
+    pub swap: u64,
     /// `rw` permissions (a glibc heap's used part).
     pub writable: bool,
     /// `---` permissions (the reserved rest of a glibc heap).
@@ -39,11 +41,12 @@ pub fn parse(text: &str) -> Vec<Vma> {
             let inaccessible = perms.starts_with("---");
             // offset, device, inode, then the path (which may be absent).
             let path = fields.skip(3).collect::<Vec<_>>().join(" ");
-            out.push(Vma { start, end, path, rss: 0, pss: 0, huge: 0, writable, inaccessible });
+            out.push(Vma { start, end, path, rss: 0, pss: 0, huge: 0, swap: 0, writable, inaccessible });
         } else if let Some(vma) = out.last_mut() {
             let kb = |f: &mut std::str::SplitWhitespace| f.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             match first {
                 "Rss:" => vma.rss = kb(&mut fields),
+                "Swap:" => vma.swap = kb(&mut fields),
                 "Pss:" => vma.pss = kb(&mut fields),
                 "AnonHugePages:" | "ShmemPmdMapped:" | "FilePmdMapped:" => vma.huge += kb(&mut fields),
                 _ => {}
@@ -182,6 +185,19 @@ pub fn huge_by(
     out
 }
 
+/// Swapped-out kB by `"<class>.<backing>"`, as [`attribute`] names them (a glibc heap counts as `other.anon`).
+pub fn swapped(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for v in vmas.iter().filter(|v| v.swap > 0) {
+        let bytes = overlap(v.start, v.end);
+        let total: u64 = bytes.iter().sum::<u64>().max(1);
+        for (c, &b) in bytes.iter().enumerate().filter(|&(_, &b)| b > 0) {
+            *out.entry(format!("{}.{}", CLASS_NAMES[c], backing(&v.path))).or_default() += v.swap * b / total;
+        }
+    }
+    out
+}
+
 /// `(rss_kb, pss_kb)` by `"<class>.<backing>"`. `overlap` says how many bytes
 /// of a range lie in each class (the registry's, injected so a test can stand
 /// in for it).
@@ -271,6 +287,8 @@ Pss:                 100 kB
 7f0000200000-7f0000300000 rw-p 00000000 00:00 0 [heap]
 Rss:                  40 kB
 Pss:                  40 kB
+Swap:                 24 kB
+SwapPss:              24 kB
 7f0000300000-7f0000400000 r-xp 00000000 08:01 7 /usr/lib/libc.so.6
 Rss:                  10 kB
 Pss:                  10 kB
@@ -326,6 +344,8 @@ Pss:                  10 kB
         assert_eq!(got["cached.anon"], (100, 100));
         assert_eq!(got["other.heap"], (40, 40));
         assert_eq!(got["other.file"], (10, 10));
+        let swap = swapped(&v, overlap);
+        assert_eq!((swap.len(), swap["other.heap"]), (1, 24), "swap is counted apart from PSS");
     }
 
     /// The shapes of `b11`'s largest `other.anon` mappings: a full 64 MiB heap
@@ -388,6 +408,7 @@ Pss:              102400 kB
                 rss: pss,
                 pss,
                 huge: 0,
+                swap: 0,
                 writable: false,
                 inaccessible: false,
             })

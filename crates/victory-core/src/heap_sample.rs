@@ -7,6 +7,7 @@
 //! the record. Every 10 s a thread logs the live samples grouped by their first
 //! few frames (`heap-sample ...`, each worth `max(size, interval)` bytes) plus
 //! mimalloc's and glibc's own totals. Off: one relaxed load per allocation.
+//! `res_mib` is what the kernel holds (RAM + swap) of a site's blocks; `heap_walk` splits the whole allocator.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;
@@ -18,10 +19,13 @@ use parking_lot::Mutex;
 const SLOTS: usize = 1 << 16;
 static ON: AtomicBool = AtomicBool::new(false);
 static INTERVAL: AtomicUsize = AtomicUsize::new(256 << 10);
+/// Samples lost because both their slots were taken.
+static LOST: AtomicUsize = AtomicUsize::new(0);
 static PTRS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
 static RECS: Mutex<Vec<Option<Rec>>> = Mutex::new(Vec::new());
 
 struct Rec {
+    ptr: usize,
     size: usize,
     trace: std::backtrace::Backtrace,
 }
@@ -90,14 +94,18 @@ fn sample(ptr: usize, size: usize) {
     if hit != Ok(true) || BUSY.try_with(|b| b.replace(true)) != Ok(false) {
         return;
     }
-    let s = slot(ptr);
-    if PTRS[s].compare_exchange(0, ptr, Relaxed, Relaxed).is_ok() {
+    let first = slot(ptr);
+    let free = [first, first ^ 1].into_iter().find(|&s| PTRS[s].compare_exchange(0, ptr, Relaxed, Relaxed).is_ok());
+    if free.is_none() {
+        LOST.fetch_add(1, Relaxed);
+    }
+    if let Some(s) = free {
         let trace = std::backtrace::Backtrace::force_capture();
         let mut recs = RECS.lock();
         if recs.len() < SLOTS {
             recs.resize_with(SLOTS, || None);
         }
-        let old = recs[s].replace(Rec { size, trace });
+        let old = recs[s].replace(Rec { ptr, size, trace });
         drop(recs);
         drop(old);
     }
@@ -106,8 +114,9 @@ fn sample(ptr: usize, size: usize) {
 
 #[cold]
 fn forget(ptr: usize) {
-    let s = slot(ptr);
-    if PTRS[s].load(Relaxed) == ptr && PTRS[s].compare_exchange(ptr, 0, Relaxed, Relaxed).is_ok() {
+    let first = slot(ptr);
+    let held = [first, first ^ 1].into_iter().find(|&s| PTRS[s].load(Relaxed) == ptr);
+    if let Some(s) = held && PTRS[s].compare_exchange(ptr, 0, Relaxed, Relaxed).is_ok() {
         let old = RECS.lock().get_mut(s).and_then(Option::take);
         // Freed outside the lock; its own frees must not be sampled.
         let was = BUSY.try_with(|b| b.replace(true));
@@ -131,15 +140,23 @@ fn interesting(line: &str) -> bool {
             .any(|s| last.contains(s))
 }
 
-/// Live sampled bytes grouped by call site, biggest first.
-fn report() -> Vec<(usize, usize, String)> {
+/// Live sampled bytes grouped by call site, biggest first: `(bytes, samples, site, bytes the kernel holds)`.
+fn report(ranges: &[crate::heap_walk::Range]) -> Vec<(usize, usize, String, usize)> {
     let interval = INTERVAL.load(Relaxed);
-    let traces: Vec<(usize, String)> = {
+    let traces: Vec<(usize, usize, String)> = {
         let recs = RECS.lock();
-        recs.iter().flatten().map(|r| (r.size.max(interval), r.trace.to_string())).collect()
+        recs.iter()
+            .flatten()
+            .map(|r| {
+                // A sample stands for `w` bytes, held in the same share as the block it was taken at.
+                let w = r.size.max(interval);
+                let (res, swap) = crate::heap_walk::held(ranges, r.ptr as u64, r.size as u64);
+                (w, ((res + swap) as f64 / r.size.max(1) as f64 * w as f64) as usize, r.trace.to_string())
+            })
+            .collect()
     };
-    let mut by: HashMap<String, (usize, usize)> = HashMap::new();
-    for (w, t) in traces {
+    let mut by: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    for (w, res, t) in traces {
         let site: Vec<&str> = t
             .lines()
             .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()) && interesting(l))
@@ -149,8 +166,9 @@ fn report() -> Vec<(usize, usize, String)> {
         let e = by.entry(site.join(" < ")).or_default();
         e.0 += w;
         e.1 += 1;
+        e.2 += res;
     }
-    let mut v: Vec<_> = by.into_iter().map(|(k, (b, n))| (b, n, k)).collect();
+    let mut v: Vec<_> = by.into_iter().map(|(k, (b, n, r))| (b, n, k, r)).collect();
     v.sort_unstable_by(|a, b| b.0.cmp(&a.0));
     v
 }
@@ -168,8 +186,8 @@ unsafe extern "C" {
     );
 }
 
-/// mimalloc's own resident and committed MiB (what `other.mimalloc` of smaps
-/// should be compared with the live bytes the sampler finds).
+/// mimalloc's own resident and committed MiB. On Linux both are the commit counter, which no purge lowers: the most
+/// arena memory ever touched, not what is held now ([`crate::heap_walk`], `other.mimalloc` of smaps).
 pub fn mi_numbers() -> (usize, usize) {
     let mut z = [0usize; 8];
     // SAFETY: eight valid out-pointers; mimalloc is linked into every binary that installs `Sampling`.
@@ -231,13 +249,20 @@ pub fn start_from_env() {
         let t0 = std::time::Instant::now();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(10));
-            let (mi_rss, mi_commit) = mi_numbers();
+            let (_, mi_commit) = mi_numbers();
+            let ranges = crate::heap_walk::ranges();
+            let (mut held, mut swapped) = (0, 0);
+            for r in &ranges {
+                let (a, b) = crate::heap_walk::held(std::slice::from_ref(r), r.start, r.pages.len() as u64 * 4096);
+                (held, swapped) = (held + a, swapped + b);
+            }
             let (arena, used, free) = glibc_numbers();
             tracing::info!(
-                t = t0.elapsed().as_secs(), mi_rss_mib = mi_rss, mi_commit_mib = mi_commit,
+                t = t0.elapsed().as_secs(), mi_resident_mib = held >> 20, mi_swapped_mib = swapped >> 20, mi_ever_committed_mib = mi_commit,
                 glibc_arena_mib = arena, glibc_used_mib = used, glibc_free_mib = free,
                 "heap-sample totals"
             );
+            crate::heap_walk::log(t0.elapsed().as_secs(), &ranges);
             if stats {
                 for line in mi_stats_text().lines().filter(|l| !l.trim().is_empty()) {
                     tracing::info!(t = t0.elapsed().as_secs(), "mi-stats {line}");
@@ -246,8 +271,14 @@ pub fn start_from_env() {
             if sample.is_none() {
                 continue;
             }
-            for (b, n, site) in report().into_iter().take(14) {
-                tracing::info!(t = t0.elapsed().as_secs(), mib = b >> 20, samples = n, "heap-sample {site}");
+            let sites = report(&ranges);
+            let (live, res) = sites.iter().fold((0, 0), |a, s| (a.0 + s.0, a.1 + s.3));
+            tracing::info!(
+                t = t0.elapsed().as_secs(), live_mib = live >> 20, res_mib = res >> 20, sites = sites.len(),
+                samples = sites.iter().map(|s| s.1).sum::<usize>(), lost = LOST.load(Relaxed), "heap-sample all sites"
+            );
+            for (b, n, site, r) in sites.into_iter().take(48) {
+                tracing::info!(t = t0.elapsed().as_secs(), mib = b >> 20, res_mib = r >> 20, samples = n, "heap-sample {site}");
             }
         }
     });
@@ -265,11 +296,11 @@ mod tests {
         let l = Layout::from_size_align(1 << 20, 16).unwrap();
         // SAFETY: a valid non-zero layout, freed below with the same layout.
         let p = unsafe { a.alloc(l) };
-        let live = report();
+        let live = report(&[]);
         assert!(live.iter().map(|r| r.0).sum::<usize>() >= 1 << 20, "{live:?}");
         // SAFETY: `p` came from `a.alloc(l)`.
         unsafe { a.dealloc(p, l) };
-        assert!(report().iter().all(|r| r.0 < 1 << 20));
+        assert!(report(&[]).iter().all(|r| r.0 < 1 << 20));
         ON.store(false, Relaxed);
     }
 

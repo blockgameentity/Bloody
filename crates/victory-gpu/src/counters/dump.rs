@@ -117,7 +117,11 @@ fn sample(t: u64, age: f64) {
         out.extend(smaps::huge_by(&vmas, memory::overlap, &spans).into_iter().map(|(k, v)| (format!("smaps.t{t}.{k}"), v)));
     }
     if let Some((rss, commit)) = victory_core::arena::heap_numbers() {
-        out.push((format!("smaps.t{t}.mimalloc_rss_mib"), rss as u64));
+        // On Linux mimalloc's "rss" is its commit counter again (`other.mimalloc.rss_kb` is the resident figure), and
+        // that counter never falls on a purge: the most arena memory ever touched.
+        if cfg!(windows) {
+            out.push((format!("smaps.t{t}.mimalloc_rss_mib"), rss as u64));
+        }
         out.push((format!("smaps.t{t}.mimalloc_commit_mib"), commit as u64));
     }
     for (bucket, (n, kb)) in smaps::other_anon_histogram(&vmas, memory::overlap) {
@@ -128,6 +132,9 @@ fn sample(t: u64, age: f64) {
     for (key, (rss, pss)) in by {
         out.push((format!("smaps.t{t}.{key}.rss_kb"), rss));
         out.push((format!("smaps.t{t}.{key}.pss_kb"), pss));
+    }
+    for (key, kb) in smaps::swapped(&vmas, memory::overlap) {
+        out.push((format!("smaps.t{t}.{key}.swap_kb"), kb));
     }
     for (name, v) in victory_vulkan::budget::fields() {
         out.push((format!("smaps.t{t}.{name}"), v));

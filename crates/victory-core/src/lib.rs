@@ -19,6 +19,8 @@ pub mod heap_sample;
 /// `VICTORY_HUGE_TABLES=1`: hot tables on 2 MiB pages.
 pub mod huge;
 pub mod thp;
+/// Resident, free and never-touched bytes of the allocator, from its page list and the kernel's.
+pub mod heap_walk;
 /// `VICTORY_HOST_SLIM=1`: the cuts of our own host memory.
 pub mod slim;
 pub mod config;
