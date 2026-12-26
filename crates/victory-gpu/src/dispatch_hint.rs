@@ -18,7 +18,7 @@
 //! heap parameter a heap program (paranoid setting); `VICTORY_PRECISE_BOUND=0` makes heap
 //! programs unknown again (the first `precise`).
 //! `VICTORY_PRECISE_DEEP=1` (off) names the exact writes of a program whose UAVs all sit at fixed table
-//! slots, some past those 16 views ([`deep`]).
+//! slots, some past those 16 views ([`deep`]); `=2` also when no fill told a table's length.
 
 use std::sync::Arc;
 use std::sync::{LazyLock, Once, OnceLock};

@@ -115,6 +115,42 @@ fn every_refusal_has_a_counter() {
     assert_eq!(Unproved::Pointer as usize + 1, UNPROVED_REASONS.len());
 }
 
+#[test]
+fn the_switch_and_an_arm_of_the_in_run_test_decide_apart() {
+    let mode = |vars: &[(&str, &str)]| Mode::of(|k| vars.iter().find(|v| v.0 == k).map(|v| v.1.to_owned()));
+    let m = |on, prove, uncounted| Mode { on, prove, uncounted };
+    const DEEP: &str = "VICTORY_PRECISE_DEEP";
+    let arms = (victory_core::ab::SWITCHES_ENV, "VICTORY_PRECISE_DEEP=1");
+    assert_eq!(mode(&[]), m(false, false, false));
+    assert_eq!(mode(&[(DEEP, "0")]), m(false, false, false));
+    assert_eq!(mode(&[(DEEP, "1")]), m(true, true, false));
+    assert_eq!(mode(&[(DEEP, "2")]), m(true, true, true));
+    assert_eq!(mode(&[arms]), m(false, true, false), "proved, but off until an arm says on");
+    for block in ["VICTORY_ROOTS_GLOBAL", "VICTORY_XMEM_ALIAS_ASYNC"] {
+        assert_eq!(mode(&[(DEEP, "2"), arms, (block, "1")]), Mode::default(), "{block}");
+    }
+}
+
+#[test]
+fn a_missing_length_is_taken_only_when_asked_and_a_told_one_always_holds() {
+    let missing = std::cell::Cell::new(false);
+    assert_eq!(length(None, false, &missing), None);
+    assert_eq!((length(Some(40), true, &missing), missing.get()), (Some(40), false));
+    assert_eq!((length(None, true, &missing), missing.get()), (Some(u64::MAX), true));
+
+    let (far, near) = (table(41), table(41));
+    let ((a, ra), (b, rb)) = (buffer(0x4000), buffer(0x2000));
+    far.put(40, View::Unordered(a, 0, None));
+    near.put(7, View::Unordered(b, 0, None));
+    let roots = [(1, near.at), (0, far.at)];
+    let ask = |told: Option<u64>| resolve(&DEEP, &roots, |_| length(told, true, &missing), |_| Ok(()));
+    assert_eq!(ask(None), Ok(vec![ra, rb]));
+    assert_eq!(ask(Some(40)), Err(Why::PastCount), "a table known to be shorter");
+    // SAFETY: the generation word of the record just written, in this test's own table.
+    unsafe { *((far.slot(40) + 8) as *mut u32) += 1 };
+    assert_eq!(ask(None), Err(Why::NoView), "every other check stands");
+}
+
 /// A table of `n` empty slots in memory of its own.
 struct Table {
     _memory: Vec<u8>,
@@ -252,7 +288,11 @@ fn a_dispatch_whose_set_is_not_exact_stays_a_heap_writer() {
     let prog = crate::dispatch_access::Prog { ok: false, root_uav: true };
     let info = super::super::Info { class: Class::Deep(uavs), root_uav: false };
     super::super::set_bound(list, &(info, Arc::from("test_deep"), prog));
-    let before = (WHY[Why::NoCount as usize].get(), KNOWN.get());
+    // With `=2` the length is not asked for; no books in a unit test know the buffer's pages then.
+    let why = if mode().uncounted { Why::PagesUnknown } else { Why::NoCount } as usize;
+    let before = (WHY[why].get(), KNOWN.get());
+    assert!(resolved(list, uavs).is_none());
+    assert_eq!((WHY[why].get(), KNOWN.get()), (before.0 + 1, before.1));
     let Some(victory_vulkan::stream::Command::DispatchHint(hint)) = super::super::hint(list, None) else {
         panic!("a hint is made");
     };
@@ -261,7 +301,6 @@ fn a_dispatch_whose_set_is_not_exact_stays_a_heap_writer() {
     } else {
         assert_eq!(hint.writes, WriteSet::Unknown);
     }
-    assert_eq!((WHY[Why::NoCount as usize].get(), KNOWN.get()), (before.0 + 1, before.1));
     crate::list::roots::clear_list(list as crate::object::This);
 }
 
@@ -294,3 +333,34 @@ fn a_run_of_deep_writers_splits_only_where_one_writes_a_later_record() {
     assert!(split_at(None).is_empty());
     assert_eq!(split_at(Some(20)), vec![21]);
 }
+
+/// Which archive programs the proof takes, without a device: `VICTORY_DEEP_CENSUS=<shaders.rpf>`, with
+/// `VICTORY_DEEP_CENSUS_HASHES=<h1,h2>` for the programs to name (default: PreRenderSprite, which must be proved).
+#[test]
+fn archive_programs_are_proved() {
+    let Some(rpf) = std::env::var_os("VICTORY_DEEP_CENSUS") else { return };
+    let list = std::env::var("VICTORY_DEEP_CENSUS_HASHES").unwrap_or_else(|_| SPRITE.to_owned());
+    let wanted = list.split(',').map(str::to_owned).collect();
+    let found = crate::framereplay::retranslate::containers(std::path::Path::new(&rpf), &wanted).unwrap();
+    for hash in &wanted {
+        let Some(bytes) = found.get(hash) else {
+            println!("{hash}: not in the archive");
+            continue;
+        };
+        let c = victory_shader::Container::parse(bytes).unwrap();
+        let part = c.part(victory_shader::FourCC::DXIL).unwrap();
+        let programs = victory_shader::native::native_programs(part.data).unwrap();
+        for p in programs.iter().filter(|p| p.stage == HwStage::Cs) {
+            let got = prove(p);
+            println!("{hash}: {got:?}");
+            if hash == SPRITE {
+                let near = (7..=11).map(|slot| Uav { root: 1, slot });
+                let all: Vec<_> = std::iter::once(Uav { root: 0, slot: 238 }).chain(near).collect();
+                assert_eq!(got, Ok(all));
+            }
+        }
+    }
+}
+
+/// `ptfx_CS_PreRenderSprite`.
+const SPRITE: &str = "8301c3dac2f4a732";

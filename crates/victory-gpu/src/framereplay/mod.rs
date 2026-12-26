@@ -15,7 +15,7 @@ mod fidelity;
 mod handoff;
 mod keep;
 mod reloc;
-mod retranslate;
+pub(crate) mod retranslate;
 mod memguard;
 mod memory_dl;
 mod memory;

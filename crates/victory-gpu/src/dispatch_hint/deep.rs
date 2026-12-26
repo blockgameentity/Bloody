@@ -19,6 +19,10 @@
 //!   (`phys_run::range_alone`): asked in two steps, a page unmapped in between looked mapped to the
 //!   first and unaliased to the second.
 //!
+//! `VICTORY_PRECISE_DEEP=2` also takes a table no fill told the length of. The slots are the ones the program itself
+//! loads, so whatever descriptor lies there is the one the GPU uses, inside the table or not; the length only refuses
+//! a table known to be shorter. `.known_uncounted` counts the dispatches that needed it.
+//!
 //! What it shares with [`super::Class::Roots`]: tables and page mappings are read when the dispatch is
 //! recorded, and a view is taken to bound its accesses to its resource.
 //!
@@ -29,6 +33,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use smallvec::SmallVec;
+use victory_core::ab::live::Live;
 use victory_shader::gfx10::Fields;
 use victory_shader::ir::Exit;
 use victory_shader::native::{NativeProgram, ResourceType, RootType};
@@ -53,20 +58,47 @@ pub(crate) struct Uav {
     pub slot: u32,
 }
 
-/// `VICTORY_PRECISE_DEEP=1`, and none of the switches under which the books or the roots of a list
-/// may describe another moment or another list.
+/// What the environment asks for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Mode {
+    /// Dispatches are resolved unless the in-run A/B says otherwise.
+    on: bool,
+    /// Programs are proved: `on`, or an arm of the in-run A/B may turn it on.
+    prove: bool,
+    /// A table of unknown length is taken (`=2`).
+    uncounted: bool,
+}
+
+impl Mode {
+    fn of(var: impl Fn(&str) -> Option<String>) -> Self {
+        let set = |k: &str| var(k).is_some_and(|v| v.trim() == "1");
+        // Under these the books or the roots of a list may describe another moment or another list.
+        if set("VICTORY_ROOTS_GLOBAL") || set("VICTORY_XMEM_ALIAS_ASYNC") {
+            return Self::default();
+        }
+        let value = var("VICTORY_PRECISE_DEEP").unwrap_or_default();
+        let on = matches!(value.trim(), "1" | "2");
+        let flipped = var(victory_core::ab::SWITCHES_ENV).is_some_and(|v| v.contains("VICTORY_PRECISE_DEEP="));
+        // An arm can only say 0 or 1: to test `=2` make it the base, against an arm with 0.
+        Self { on, prove: on || flipped, uncounted: value.trim() == "2" }
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| Mode::of(|k| std::env::var(k).ok()))
+}
+
+/// Whether this thread's dispatches are resolved now. Either way leaves the same state behind (the taint walk's
+/// handoff is consumed), so the in-run A/B may flip it between lists.
 fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let set = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
-        set("VICTORY_PRECISE_DEEP") && !set("VICTORY_ROOTS_GLOBAL") && !set("VICTORY_XMEM_ALIAS_ASYNC")
-    })
+    mode().prove && victory_core::ab::live::get(Live::PreciseDeep).unwrap_or(mode().on)
 }
 
 /// The class of a program the root scan cannot see all UAVs of. Asked once per program hash
 /// (`super::CLASSES`), so the leaked slots are bounded by the title's programs.
 pub(super) fn class(p: &NativeProgram) -> Class {
-    if !on() {
+    if !mode().prove {
         return Class::Heap;
     }
     match prove(p) {
@@ -224,13 +256,14 @@ const REASONS: [&str; 12] = [
 static PROVED: Sharded = Sharded::new();
 static UNPROVED: [Sharded; UNPROVED_REASONS.len()] = [const { Sharded::new() }; UNPROVED_REASONS.len()];
 static KNOWN: Sharded = Sharded::new();
+static UNCOUNTED: Sharded = Sharded::new();
 static WHY: [Sharded; REASONS.len()] = [const { Sharded::new() }; REASONS.len()];
 
 pub(super) fn fields(out: &mut Vec<(String, u64)>) {
-    if !on() {
+    if !mode().prove {
         return;
     }
-    for (name, v) in [("programs_proved", &PROVED), ("known", &KNOWN)] {
+    for (name, v) in [("programs_proved", &PROVED), ("known", &KNOWN), ("known_uncounted", &UNCOUNTED)] {
         out.push((format!("dispatch_hint.deep.{name}"), v.get()));
     }
     for (name, v) in UNPROVED_REASONS.iter().zip(&UNPROVED) {
@@ -243,11 +276,20 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
 
 /// Everything the dispatch `list` is about to record can write, or `None`: treat it as a heap writer.
 pub(super) fn writes(list: usize, uavs: &[Uav]) -> Option<Arc<[Range]>> {
+    on().then(|| resolved(list, uavs)).flatten()
+}
+
+fn resolved(list: usize, uavs: &[Uav]) -> Option<Arc<[Range]>> {
     let mut roots = SmallVec::new();
     crate::list::roots::parameters_into(list as crate::object::This, true, &mut roots);
-    match resolve(uavs, &roots, crate::list::count_at, |r| alone(r, crate::phys_run::range_alone)) {
+    let missing = std::cell::Cell::new(false);
+    let count = |table| length(crate::list::count_at(table), mode().uncounted, &missing);
+    match resolve(uavs, &roots, count, |r| alone(r, crate::phys_run::range_alone)) {
         Ok(ranges) => {
             KNOWN.add(1);
+            if missing.get() {
+                UNCOUNTED.add(1);
+            }
             crate::taint::discard_handoff(list);
             Some(ranges.into())
         }
@@ -256,6 +298,16 @@ pub(super) fn writes(list: usize, uavs: &[Uav]) -> Option<Arc<[Range]>> {
             None
         }
     }
+}
+
+/// The slot count to hold a table to: the one its fill told, or with `uncounted` none at all (noted in `missing`).
+fn length(told: Option<u64>, uncounted: bool, missing: &std::cell::Cell<bool>) -> Option<u64> {
+    told.or_else(|| {
+        uncounted.then(|| {
+            missing.set(true);
+            u64::MAX
+        })
+    })
 }
 
 /// The ranges `uavs` name through the root arguments `roots`: all of them, or why not. `count` is the
