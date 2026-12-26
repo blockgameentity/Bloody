@@ -32,6 +32,8 @@ pub mod mmap_census;
 pub mod frame_clock;
 /// The same from the first world frame on (`VICTORY_FRAME_CLOCK`).
 pub mod world_clock;
+/// `--shots` and `--dump-at w:`: moments after the first world frame.
+pub mod shots;
 pub mod guest_pin;
 pub mod hash;
 /// `VICTORY_HOOK_PMC=1`: hardware counters around sampled record hooks.

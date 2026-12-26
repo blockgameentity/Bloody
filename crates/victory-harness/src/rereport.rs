@@ -29,6 +29,7 @@ pub fn lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
         }
     }
     let log = newest_log(dir);
+    out.extend(log.as_deref().and_then(|l| crate::world_clock::WorldClock::load(l, dir)).iter().flat_map(crate::world_clock::WorldClock::lines));
     if let Some(path) = log.as_deref() {
         recount_trace(path, &mut out);
     }

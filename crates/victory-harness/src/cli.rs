@@ -197,6 +197,10 @@ pub struct Options {
     pub dump_at_world: bool,
     /// `--dump-at 60,90`: pass targets at these seconds into the run (`VICTORY_DUMP_AT=t:..`), into `at-<s>/`.
     pub dump_at_times: Vec<f64>,
+    /// `--dump-at w:0.4,4.2`: the same at these seconds after the first world frame, into `at-w<s>/`.
+    pub dump_at_scene: Vec<f64>,
+    /// `--shots <from>:<to>:<step>`: the shown picture at these times after the first world frame (`VICTORY_SHOTS`), into `shots/`.
+    pub shots: Option<String>,
     /// Pre-warm shader cache before launching the title from a `hot-shaders.txt`
     /// file or previous soak `--out` directory (`--warm-from <path>`).
     pub warm_from: Option<PathBuf>,
@@ -310,6 +314,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
         dump_at_settled: false,
         dump_at_world: false,
         dump_at_times: Vec::new(),
+        dump_at_scene: Vec::new(),
+        shots: None,
         warm_from: None,
         warm_all_used: false,
         warm_auto: false,
@@ -466,20 +472,8 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                 })?);
             }
             "--dump-passes" => options.dump_passes = true,
-            "--dump-at" => match value("--dump-at")?.trim() {
-                "settled" => options.dump_at_settled = true,
-                "world" => {
-                    options.dump_at_settled = true;
-                    options.dump_at_world = true;
-                }
-                other => {
-                    options.dump_at_times = other
-                        .split(',')
-                        .map(|s| s.trim().parse::<f64>())
-                        .collect::<Result<_, _>>()
-                        .map_err(|_| anyhow::anyhow!("--dump-at wants `settled` or seconds like `60,90`, not `{other}`"))?;
-                }
-            },
+            "--dump-at" => crate::world_clock::dump_at(&mut options, &value("--dump-at")?)?,
+            "--shots" => options.shots = Some(crate::world_clock::shots(&value("--shots")?)?),
             "--warm-from" => options.warm_from = Some(PathBuf::from(value("--warm-from")?)),
             "--warm-all-used" => options.warm_all_used = true,
             "--idle-probe" => options.idle_probe = crate::idle_probe::parse_offsets(&value("--idle-probe")?).map_err(anyhow::Error::msg)?,
@@ -544,7 +538,7 @@ pub fn parse(argv: impl Iterator<Item = std::ffi::OsString>) -> Result<Options> 
                      [--scenario FILE] [--trials N] [--seed N] [--leak MiB] [--shrink N] \
                      [--dedup | --no-dedup] [--vram MiB | --no-vram] [--slots N] \
                      [--ram MiB] [--reserve-ram MiB] [--max-rss|--max-pss MiB] [--frozen-after SECONDS] [--period MS] \
-                     [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--window] [--trace-dt] \
+                     [--skip-movie 1|all | --no-skip-movie] [--speed N] [--frame-step MS] [--dump-at settled|world|S,..|w:S,..] [--shots FROM:TO:STEP] [--window] [--trace-dt] \
                      [--warm-from PATH|latest] [--warm-all-used] [--warm-auto] [--cold-cache] [--max-wall SECONDS] [--blocker-of DIR] [--rereport DIR] [--shader-times LOG|DIR [--sort work|translate|compile|graphics|queue] [--top N] [--json]] [--ab-variants SIDES --ab-hashes H|@FILE [--ab-variant-block N]] [--ab-switches SIDES [--ab-switch-block N] [--ab-switch-settle N] [--ab-from S]] [--seed-data DIR] [--golden PNG] [--validate] [--vs DIR|latest] [--stop-on-world N] \
                      [--bisect GOOD [--bisect-bad REV] | --bisect-gpu | --bisect-blank | --bisect-hidden default|VAR=v;... | --bisect-world] \
                      -- COMMAND [ARGS...]"

@@ -47,6 +47,14 @@ impl Dumper {
         Dumper { tx, busy }
     }
 
+    /// Waits until the worker is idle, for at most `limit`. Only a run with the title's clock locked does this.
+    pub(crate) fn wait_idle(&self, limit: std::time::Duration) {
+        let until = std::time::Instant::now() + limit;
+        while self.busy.load(std::sync::atomic::Ordering::Acquire) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Takes the worker if it is idle; never waits.
     pub(crate) fn try_claim(&self) -> Option<Claim<'_>> {
         self.busy

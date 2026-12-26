@@ -67,6 +67,7 @@ fn tail(frame: u64, shown: Option<usize>) {
         let _span = crate::critspan::PRESENT_FRAME_DUMP.span();
         crate::frame_dump::on_present(frame, shown);
         crate::settled::on_present(frame, shown);
+        crate::shots::on_present(frame, shown);
     }
     {
         let _span = crate::critspan::PRESENT_FRAMECAP.span();

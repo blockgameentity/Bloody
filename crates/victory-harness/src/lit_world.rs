@@ -452,7 +452,7 @@ fn timed(out: &Path, shown: &[String]) -> Vec<(String, LitWorld)> {
     let mut at: Vec<(f64, String, LitWorld)> = dir
         .filter_map(|e| {
             let name = e.ok()?.file_name().into_string().ok()?;
-            let secs: f64 = name.strip_prefix("at-")?.parse().ok()?;
+            let secs: f64 = victory_core::shots::dir_seconds(&name)?;
             let dir = out.join(&name);
             let lit = LitWorld::parse_with(&std::fs::read_to_string(dir.join("passes.md")).ok()?, Some(&dir), shown)?;
             Some((secs, name, lit))

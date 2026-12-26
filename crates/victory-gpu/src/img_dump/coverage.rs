@@ -137,11 +137,11 @@ fn open(st: &mut State, frame: u64) -> bool {
         return frame < first + FRAMES;
     }
     let timed = crate::settled::timed();
-    let Some(now) = crate::settled::since_first_present() else { return false };
+    let Some(now) = crate::settled::dump_clock() else { return false };
     let due = if timed.is_empty() { (st.next_due == 0).then_some(20.0) } else { timed.get(st.next_due).copied() };
     let Some(at) = due.filter(|&at| now >= at) else { return false };
     st.next_due += 1;
-    st.round = Some((frame, super::base_dir().join(format!("at-{at:.0}"))));
+    st.round = Some((frame, super::base_dir().join(crate::settled::dump_dir(at))));
     true
 }
 

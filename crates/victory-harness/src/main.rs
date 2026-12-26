@@ -39,6 +39,7 @@ mod hot_shaders;
 mod idle_probe;
 mod lit_clock;
 mod pending_at;
+mod world_clock;
 mod report_waits;
 mod profile_fold;
 mod guest_images;

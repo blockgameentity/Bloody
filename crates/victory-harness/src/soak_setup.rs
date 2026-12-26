@@ -213,10 +213,11 @@ impl Setup {
                 .draw_limit
                 .map(|n| ("VICTORY_DRAW_LIMIT", n.to_string())),
         )
-        .envs((options.dump_passes || options.dump_at_settled || !options.dump_at_times.is_empty()).then_some(("VICTORY_PASS_TARGETS", "1")))
+        .envs((options.dump_passes || options.dump_at_settled || !options.dump_at_times.is_empty() || !options.dump_at_scene.is_empty()).then_some(("VICTORY_PASS_TARGETS", "1")))
         .envs(dump_at_env(options).map(|v| ("VICTORY_DUMP_AT", v)))
+        .envs(options.shots.as_ref().map(|v| ("VICTORY_SHOTS", v)))
         .envs(
-            ((options.dump_at_settled || !options.dump_at_times.is_empty()) && options.screenshot.is_none())
+            ((options.dump_at_settled || !options.dump_at_times.is_empty() || crate::world_clock::wants_folder(options)) && options.screenshot.is_none())
                 .then(|| ("VICTORY_SCREENSHOT_DIR", screenshot_dir(options))),
         )
         .envs(extra_env.iter().copied());
@@ -312,6 +313,9 @@ fn dump_at_env(options: &Options) -> Option<String> {
     }
     if options.dump_at_settled {
         return Some("settled".to_owned());
+    }
+    if !options.dump_at_scene.is_empty() {
+        return crate::world_clock::dump_at_env(options);
     }
     (!options.dump_at_times.is_empty()).then(|| {
         let at: Vec<String> = options.dump_at_times.iter().map(f64::to_string).collect();

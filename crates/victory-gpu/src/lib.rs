@@ -154,6 +154,8 @@ pub mod root;
 // `victory_shader`'s translation, neither of which is host D3D12.
 pub mod screenshot;
 mod settled;
+/// `VICTORY_SHOTS`: the shown picture at steps of the scene's time.
+mod shots;
 mod settled_movie;
 mod skin_alloc;
 mod skin_order;

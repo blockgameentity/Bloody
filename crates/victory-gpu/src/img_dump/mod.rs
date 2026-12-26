@@ -268,7 +268,7 @@ fn round_dir(st: &mut State, cfg: &Config, frame: u64, label: &str) -> Option<()
         let r = st.round.take()?;
         match r.due {
             Some(_) => {
-                let now = crate::settled::since_first_present().unwrap_or(0.0);
+                let now = crate::settled::dump_clock().unwrap_or(0.0);
                 let timed = crate::settled::timed();
                 st.next_due = timed.iter().position(|&t| t > now).unwrap_or(timed.len());
             }
@@ -284,12 +284,12 @@ fn round_dir(st: &mut State, cfg: &Config, frame: u64, label: &str) -> Option<()
     }
     let timed = crate::settled::timed();
     let (due, dir) = if !timed.is_empty() {
-        let now = crate::settled::since_first_present()?;
+        let now = crate::settled::dump_clock()?;
         let at = *timed.get(st.next_due)?;
         if now < at {
             return None;
         }
-        (Some(st.next_due), base_dir().join(format!("at-{at:.0}")).join("images"))
+        (Some(st.next_due), base_dir().join(crate::settled::dump_dir(at)).join("images"))
     } else if std::env::var("VICTORY_DUMP_AT").is_ok_and(|v| v == "settled") {
         if st.settled_done || !crate::settled::is_settled() {
             return None;

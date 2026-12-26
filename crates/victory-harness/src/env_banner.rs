@@ -99,6 +99,12 @@ pub fn collect_from(
     if let Some(ms) = options.frame_step {
         out.push(format!("--frame-step={ms}"));
     }
+    if let Some(at) = crate::world_clock::dump_at_env(options) {
+        out.push(format!("--dump-at={at}"));
+    }
+    if let Some(shots) = &options.shots {
+        out.push(format!("--shots={shots}"));
+    }
     // The parent's own glibc arena cap is inherited by every child, so a run
     // that set it is not a plain run (PLAN §16 P10).
     let arena = std::env::var("VICTORY_ARENA_MAX").ok();

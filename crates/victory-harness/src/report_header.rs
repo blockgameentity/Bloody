@@ -126,6 +126,9 @@ impl Report {
         if let Some(lit) = &self.lit_world {
             lines.extend(lit.lines());
         }
+        if let Some(w) = &self.world_clock {
+            lines.extend(w.lines());
+        }
         if let Some(perf) = &self.perf {
             lines.extend(perf.lines());
         }

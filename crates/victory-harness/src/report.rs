@@ -184,6 +184,8 @@ pub struct Report {
     pub blocker: Option<crate::blocker::Blocker>,
     /// What the compile queue still owed at the capture or dump.
     pub pending_at: Option<crate::pending_at::PendingAt>,
+    /// The first world frame, the scene's length on its clock and `--shots`.
+    pub world_clock: Option<crate::world_clock::WorldClock>,
     /// Pipelines the frames waited on (`report_waits`).
     pub waits: Option<crate::report_waits::Waits>,
     pub shader_times: Option<crate::shader_times::Times>,
@@ -269,6 +271,7 @@ impl Report {
             frame_capture: None,
             blocker: None,
             pending_at: None,
+            world_clock: None,
             shader_times: None,
             waits: None,
             profile: None,

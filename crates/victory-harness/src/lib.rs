@@ -86,6 +86,7 @@ pub mod picture;
 pub mod picture_diff;
 pub mod picture_stats;
 pub mod shown_dumps;
+pub mod world_clock;
 pub mod procfs;
 pub mod pss_clock;
 pub mod ptrace_frames;

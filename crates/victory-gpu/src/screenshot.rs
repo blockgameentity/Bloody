@@ -20,7 +20,7 @@
 //! reads back on the title's present thread.
 
 mod duty;
-mod dump_async;
+pub(crate) mod dump_async;
 
 pub(crate) use dump_async::{dump_pass_targets, dump_pass_targets_then};
 

@@ -142,10 +142,33 @@ pub(crate) fn timed() -> &'static [f64] {
     static AT: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
     AT.get_or_init(|| {
         let v = std::env::var("VICTORY_DUMP_AT").unwrap_or_default();
+        if v.starts_with("w:") {
+            return victory_core::shots::parse_world_times(&v).unwrap_or_else(|| {
+                tracing::error!(v, "VICTORY_DUMP_AT=w: wants seconds like w:0.4,4.2: no dump");
+                Vec::new()
+            });
+        }
         let mut at: Vec<f64> = v.strip_prefix("t:").map_or_else(Vec::new, |l| l.split(',').filter_map(|s| s.trim().parse().ok()).collect());
         at.sort_by(f64::total_cmp);
         at
     })
+}
+
+/// `VICTORY_DUMP_AT=w:0.4,4.2`: the times of [`timed`] count from the first world frame (`victory_core::world_clock`: title time with
+/// `VICTORY_FRAME_CLOCK`, real time without), into `at-w<s>/`.
+fn world_times() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("VICTORY_DUMP_AT").is_ok_and(|v| v.starts_with("w:")))
+}
+
+/// The clock the times of [`timed`] are read on; `None` before it runs.
+pub(crate) fn dump_clock() -> Option<f64> {
+    if world_times() { victory_core::world_clock::since_world() } else { since_first_present() }
+}
+
+/// The folder of the dump at `due`.
+pub(crate) fn dump_dir(due: f64) -> String {
+    if world_times() { victory_core::shots::world_dir(due) } else { format!("at-{due:.0}") }
 }
 
 /// The next `VICTORY_DUMP_AT=t:..` time not yet dumped (an index into [`timed`]).
@@ -171,13 +194,22 @@ pub(crate) fn timed_window_open() -> bool {
     if at.is_empty() {
         return true;
     }
-    since_first_present().is_some_and(|now| window_open_for(now, at, NEXT.load(Ordering::Relaxed), lead_s()))
+    // Before the world the first time after it is as near as it says.
+    let now = if world_times() { Some(dump_clock().unwrap_or(0.0)) } else { since_first_present() };
+    now.is_some_and(|now| window_open_for(now, at, NEXT.load(Ordering::Relaxed), lead_s()))
 }
 
 fn on_present_timed(frame: u64, shown: Option<usize>, movie: bool) {
     let at = timed();
     let i = NEXT.load(Ordering::Relaxed);
-    let now = start().elapsed().as_secs_f64();
+    let world = world_times();
+    let now = if world {
+        // The time of the frame shown, not of the title's latest: this may run after its present returned.
+        let Some(at) = victory_core::world_clock::at_frame(frame) else { return };
+        at + 1e-6
+    } else {
+        start().elapsed().as_secs_f64()
+    };
     let Some(&due) = at.get(i) else { return };
     if now < due {
         return;
@@ -193,7 +225,12 @@ fn on_present_timed(frame: u64, shown: Option<usize>, movie: bool) {
     }
     let Some(queue) = crate::record::shared() else { return };
     let base = std::env::var_os("VICTORY_SCREENSHOT_DIR").map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from);
-    let dir = base.join(format!("at-{due:.0}"));
+    let dir = base.join(dump_dir(due));
+    let _held = victory_core::world_clock::hold();
+    if world && victory_core::world_clock::locks() {
+        // The moment is the point of such a dump: the frame waits for the dump before it, with the clock held.
+        crate::screenshot::dump_async::dumper().wait_idle(std::time::Duration::from_secs(10));
+    }
     let _ = std::fs::create_dir_all(&dir);
     let shown_dir = dir.clone();
     let started = crate::screenshot::dump_pass_targets_then(queue.device(), &dir, frame, shown, move || {
@@ -214,7 +251,7 @@ pub(crate) fn on_present(frame: u64, shown: Option<usize>) {
     let (movie, deferred) = crate::settled_movie::take_frame_kind();
     if crate::out_witness::enabled() {
         let due = timed().get(NEXT.load(Ordering::Relaxed)).copied();
-        crate::out_witness::on_present(frame, due.filter(|&d| start().elapsed().as_secs_f64() >= d));
+        crate::out_witness::on_present(frame, due.filter(|&d| dump_clock().is_some_and(|now| now >= d)));
     }
     if !timed().is_empty() {
         on_present_timed(frame, shown, movie);

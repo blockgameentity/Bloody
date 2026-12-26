@@ -22,6 +22,11 @@ use super::TARGETS;
 /// How long a dump may wait for the queue lock on the title's thread before it gives up.
 pub(crate) const LOCK_BUDGET: Duration = Duration::from_millis(5);
 
+/// [`LOCK_BUDGET`], or long enough not to miss the frame when the title's clock is locked and held (`VICTORY_FRAME_CLOCK`).
+fn lock_budget() -> Duration {
+    if victory_core::world_clock::locked() { Duration::from_millis(500) } else { LOCK_BUDGET }
+}
+
 /// How long a worker waits for the copy before it leaks the staging memory and gives up.
 const COPY_CEILING: Duration = Duration::from_secs(10);
 
@@ -98,7 +103,7 @@ pub(crate) fn begin_png(
     }
     let (mip, layer) = sub_of(key);
     // The layout lookup and the copy's submission must not interleave with `execute_streams`.
-    let submitted = with_submitting_bounded(LOCK_BUDGET, || {
+    let submitted = with_submitting_bounded(lock_budget(), || {
         victory_vulkan::readback::with_subresource(mip, layer, || {
             let current = victory_vulkan::target_layout::get(image.handle());
             if current == ash::vk::ImageLayout::UNDEFINED {
@@ -107,7 +112,7 @@ pub(crate) fn begin_png(
             victory_vulkan::readback::begin_rgba(device, &image, current)
         })
     })
-    .ok_or_else(|| format!("read back {key:#x}: the submit lock was busy for {LOCK_BUDGET:?}, dump skipped"))?;
+    .ok_or_else(|| format!("read back {key:#x}: the submit lock was busy for {:?}, dump skipped", lock_budget()))?;
     let (pending, plan) = submitted.map_err(|why| format!("read back {key:#x}: {why}"))?;
     if !allow_fallback && victory_vulkan::readback_grid::enabled() {
         out.grid = Some((plan.width, plan.height));
@@ -129,6 +134,16 @@ impl PendingPng {
     /// still useful in the corresponding raw pass dump.
     pub(crate) fn finish_presented(self) -> Result<RgbaSummary, String> {
         self.write_png(true)
+    }
+
+    /// Writes the picture as shown, at half the size, and nothing else (`VICTORY_SHOTS`).
+    pub(crate) fn finish_half(mut self) -> Result<(), String> {
+        let (pending, width, height) = self.copy.take().ok_or("readback already finished")?;
+        let copied = pending.ok_or("the readback is skipped")?.wait_bounded(COPY_CEILING).map_err(|why| why.to_string())?;
+        let (rgba, _) = victory_vulkan::readback::decode_copied(self.format, copied)?;
+        let _ = victory_vulkan::readback_grid::take();
+        let (w, h, half) = half_size(width as usize, height as usize, &rgba);
+        std::fs::write(&self.png, victory_vulkan::png::rgb_png(w as u32, h as u32, &half)).map_err(|why| format!("cannot write {}: {why}", self.png.display()))
     }
 
     fn write_png(mut self, presented: bool) -> Result<RgbaSummary, String> {
@@ -190,6 +205,31 @@ fn log_colours(key: usize, width: u32, height: u32, rgba: &[u8]) {
     );
 }
 
+
+/// RGBA to RGB of half the size, each pixel the mean of four; an odd last row or column is left out.
+fn half_size(width: usize, height: usize, rgba: &[u8]) -> (usize, usize, Vec<u8>) {
+    let (w, h) = (width / 2, height / 2);
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        let (a, b) = (&rgba[2 * y * width * 4..], &rgba[(2 * y + 1) * width * 4..]);
+        for x in 0..w {
+            for c in 0..3 {
+                let i = x * 8 + c;
+                let sum = u16::from(a[i]) + u16::from(a[i + 4]) + u16::from(b[i]) + u16::from(b[i + 4]);
+                out.push(((sum + 2) / 4) as u8);
+            }
+        }
+    }
+    (w, h, out)
+}
+
+#[test]
+fn half_a_picture_is_the_mean_of_four_pixels_without_alpha() {
+    // 3x2: the third column has no partner.
+    let row = |v: [u8; 3]| v.into_iter().flat_map(|v| [v, 0, 255 - v, 9]).collect::<Vec<u8>>();
+    let rgba = [row([10, 20, 99]), row([30, 40, 99])].concat();
+    assert_eq!(half_size(3, 2, &rgba), (1, 1, vec![25, 0, 230]));
+}
 
 fn opaque_rgb(rgba: &mut [u8]) {
     for px in rgba.chunks_exact_mut(4) {

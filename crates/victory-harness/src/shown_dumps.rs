@@ -135,7 +135,7 @@ pub fn scan(out: &Path) -> Vec<ShownStat> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let secs: f64 = name.strip_prefix("at-")?.parse().ok()?;
+            let secs: f64 = victory_core::shots::dir_seconds(&name)?;
             let (width, height, colours, luma_sd) = measure(&e.path().join("shown.png"))?;
             Some(ShownStat { dir: name, secs, width, height, colours, luma_sd })
         })
@@ -150,7 +150,8 @@ pub fn first_world(stats: &[ShownStat], first_present_t: f64, indirect_t: Option
     let indirect_t = indirect_t?;
     stats
         .iter()
-        .find(|s| s.picture_like() && first_present_t + s.secs + SLACK_S >= indirect_t)
+        // `at-w<s>` counts from the first world frame, not from the first present.
+        .find(|s| !s.dir.starts_with("at-w") && s.picture_like() && first_present_t + s.secs + SLACK_S >= indirect_t)
         .map(|s| ShownWorld { dir: s.dir.clone(), secs: s.secs, colours: s.colours, luma_sd: s.luma_sd })
 }
 
