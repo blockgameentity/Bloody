@@ -116,6 +116,13 @@ pub(super) fn gave_up(start: u64) -> bool {
     BROKE.lock().iter().any(|&(s, n)| s == start && n >= BREAKS)
 }
 
+/// Tests: both books empty (they are bounded, and a full one refuses every range).
+#[cfg(test)]
+pub(super) fn test_reset() {
+    *READ_BACK.lock() = Book::new();
+    BROKE.lock().clear();
+}
+
 /// The seal of a move broke.
 pub(super) fn broke(start: u64) {
     let mut b = BROKE.lock();

@@ -83,7 +83,7 @@ mod home;
 mod life;
 pub(crate) mod named;
 mod plan;
-mod quiet;
+pub(crate) mod quiet;
 pub(crate) mod raybin;
 mod recent;
 mod refresh;
@@ -108,6 +108,8 @@ mod model;
 mod tests_edge;
 #[cfg(test)]
 mod tests_gather;
+#[cfg(test)]
+mod tests_group;
 #[cfg(test)]
 mod tests_model;
 #[cfg(test)]
@@ -144,7 +146,7 @@ pub(crate) use knobs::enabled;
 pub(super) use knobs::{min_hits, small_cap, small_enabled, small_max, small_min, small_refresh_ticks};
 use knobs::{MIN_PAGES, delay_ms, is_medium_len, is_small_len, kernel_allowed, knob, max_bytes, medium_kernels, min_bytes, small_kernels, small_only};
 mod notes;
-pub(crate) use notes::note_dispatch;
+pub(crate) use notes::{note_dispatch, note_dispatch_quiet};
 pub(super) use notes::{RangeCfg, range_cfg};
 use notes::{CANDS, Cand, Cands, SEEN_CLEARS, propose, ripe};
 #[cfg(test)]

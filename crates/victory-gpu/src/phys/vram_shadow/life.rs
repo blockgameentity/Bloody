@@ -495,6 +495,10 @@ fn tick() {
     make_steady();
 }
 
+/// A test that compares books step by step: the worker's ticks take ripe candidates by the wall clock.
+#[cfg(test)]
+pub(super) static TEST_NO_TICKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub(super) fn start_worker() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -502,6 +506,10 @@ pub(super) fn start_worker() {
         super::watch::start_watcher();
         let _ = std::thread::Builder::new().name("vram-shadow".into()).spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_millis(250));
+            #[cfg(test)]
+            if TEST_NO_TICKS.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
             tick();
         });
     });

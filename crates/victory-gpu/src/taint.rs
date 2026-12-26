@@ -47,7 +47,8 @@ mod draws;
 mod drop_fast;
 mod dropped;
 pub(crate) mod dead;
-mod notes;
+pub(crate) mod note_group;
+pub(crate) mod notes;
 mod quick;
 mod walk;
 pub(crate) use walk::VIEW_TAG;
@@ -71,6 +72,8 @@ mod hook_bench;
 mod chain_bench;
 #[cfg(test)]
 mod ch_tests;
+#[cfg(test)]
+mod note_group_bench;
 
 pub(crate) use book::{Book, Bound, Extra};
 pub(crate) use draws::{set_graphics, skip_draw};

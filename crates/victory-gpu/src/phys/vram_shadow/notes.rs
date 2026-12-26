@@ -130,6 +130,15 @@ pub(crate) fn note_dispatch(list: usize, ranges: &[(u64, u64)]) {
     }
 }
 
+/// [`note_dispatch`] for a caller that keeps the answer itself (`taint::note_group`): how long "it does nothing" holds.
+pub(crate) fn note_dispatch_quiet(list: usize, ranges: &[(u64, u64)]) -> quiet::Quiet {
+    if ranges.is_empty() {
+        return quiet::Quiet::Always;
+    }
+    crate::skin_alloc::keep_ring_host(list);
+    note_dispatch_now(list, ranges, None)
+}
+
 /// The note itself, and how long its answer holds when it did nothing (`quiet.rs`).
 /// `program` is `Some(bound)` when [`quiet::through`] already read the list's bound shader, or `None` to look it up lazily.
 pub(super) fn note_dispatch_now(list: usize, ranges: &[(u64, u64)], program: Option<Option<&std::sync::Arc<str>>>) -> quiet::Quiet {

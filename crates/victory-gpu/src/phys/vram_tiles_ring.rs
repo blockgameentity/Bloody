@@ -104,6 +104,21 @@ pub(crate) fn note_unshadowed() {
     UNSHADOWED.fetch_add(1, Relaxed);
 }
 
+/// Tests: [`note_unshadowed`] calls so far.
+#[cfg(test)]
+pub(crate) fn test_unshadowed() -> u64 {
+    UNSHADOWED.load(Relaxed)
+}
+
+/// Tests: no range kept (the list is bounded, and touching ranges merge).
+#[cfg(test)]
+pub(crate) fn test_reset() {
+    let mut ranges = RANGES.write();
+    ranges.clear();
+    ANY.store(false, Release);
+    VERSION.fetch_add(1, Release);
+}
+
 /// Whether the shadow worker may skip its age delay for `[start, start + len)`: a range wholly inside the ring, once. The delay only
 /// filters short-lived buffers; creation waits for the GPU either way.
 pub(crate) fn fast_track(start: u64, len: u64) -> bool {

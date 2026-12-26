@@ -36,7 +36,7 @@ pub(super) fn enabled() -> bool {
 
 /// How long "this note does nothing" holds; the smaller of two parts is the whole's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Quiet {
+pub(crate) enum Quiet {
     /// It did something, or cannot tell.
     No,
     /// Until the next frame.
@@ -47,17 +47,17 @@ pub(super) enum Quiet {
 
 /// What the answer depends on beside the ranges and the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct State {
-    pubs: u64,
-    ring: u64,
-    frame: u64,
-    clears: u64,
+pub(crate) struct State {
+    pub(crate) pubs: u64,
+    pub(crate) ring: u64,
+    pub(crate) frame: u64,
+    pub(crate) clears: u64,
     /// No publish of shadows is under way.
-    settled: bool,
+    pub(crate) settled: bool,
 }
 
 impl State {
-    fn now() -> Self {
+    pub(crate) fn now() -> Self {
         let pubs = super::pub_seq();
         Self {
             pubs,
@@ -136,7 +136,7 @@ fn key_of(ranges: &[(u64, u64)], program: Option<u64>) -> u64 {
     Repeat::key(&[(Repeat::key(ranges), program.unwrap_or(0))])
 }
 
-fn program_word(hash: &str) -> u64 {
+pub(crate) fn program_word(hash: &str) -> u64 {
     let mut h = hash.len() as u64;
     for c in hash.as_bytes().chunks(8) {
         let mut w = [0u8; 8];

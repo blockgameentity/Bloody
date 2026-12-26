@@ -106,8 +106,13 @@ thread_local! {
 /// Pages `[start, start + len)` of each range are written by the GPU.
 /// Returns the number of live tiles demoted by this call.
 pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
+    note_told(ranges).0
+}
+
+/// [`note`], and whether it found nothing to do and will find nothing for these ranges until the tile generation moves.
+pub(crate) fn note_told(ranges: &[(u64, u64)]) -> (u64, bool) {
     if ranges.is_empty() {
-        return 0;
+        return (0, true);
     }
     let tiles_gen = super::generation();
     let gen_even = tiles_gen & 1 == 0;
@@ -116,7 +121,7 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
     if let Some(key) = repeat
         && REPEAT.with(|r| r.seen(key, tiles_gen))
     {
-        return 0;
+        return (0, true);
     }
     let mut fresh: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
     let mut still_live: smallvec::SmallVec<[(u64, u64); 4]> = smallvec::SmallVec::new();
@@ -220,11 +225,11 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
     // this thread: it did this for the others when it marked them, and a marked page gets no grant.)
     let viewed = if fresh.is_empty() { 0 } else { super::hostview::written(&fresh) };
     if newly.is_empty() {
-        return viewed;
+        return (viewed, settled && gen_even && viewed == 0);
     }
     // `GPU_WRITTEN=1`: the marks only classify pages (`coherent::defer_new`, `hostview`); no other tile is demoted.
     if allowed() {
-        return viewed;
+        return (viewed, false);
     }
     // Check `REG` directly (not `PUBLISHED`) after dropping `PAGES`: pairs with `batch`'s
     // `any_on_host` check under `REG` so an in-flight promotion can never slip past.
@@ -236,7 +241,7 @@ pub(crate) fn note(ranges: &[(u64, u64)]) -> u64 {
             total += demoted;
         }
     }
-    total
+    (total, false)
 }
 
 /// Every GPU-write path reports through this when tracking is on (UAV views at creation, dispatch

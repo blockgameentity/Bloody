@@ -147,6 +147,14 @@ pub(super) fn mark(start: u64, len: u64) -> bool {
     true
 }
 
+/// Tests: no mark (they are bounded).
+#[cfg(test)]
+pub(super) fn test_reset() {
+    let mut g = MARKS.write();
+    *g = None;
+    C_MARKED.fetch_add(1, Release);
+}
+
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     out.push(("vram_shadow.scratch.marked".into(), C_MARKED.load(Relaxed)));
     out.push(("vram_shadow.scratch.shadows".into(), C_SHADOWS.load(Relaxed)));
