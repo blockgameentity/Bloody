@@ -227,6 +227,10 @@ pub(crate) fn note_told(ranges: &[(u64, u64)]) -> (u64, bool) {
     if newly.is_empty() {
         return (viewed, settled && gen_even && viewed == 0);
     }
+    #[cfg(test)]
+    if TEST_TRACKING.load(Relaxed) {
+        TEST_ASKED.lock().extend_from_slice(&newly);
+    }
     // `GPU_WRITTEN=1`: the marks only classify pages (`coherent::defer_new`, `hostview`); no other tile is demoted.
     if allowed() {
         return (viewed, false);
@@ -256,6 +260,10 @@ pub(crate) fn note_range(start: u64, len: u64) {
 fn pages_of(start: u64, len: u64) -> (u64, u64) {
     (start / GRANULE, start.saturating_add(len.max(1) - 1) / GRANULE)
 }
+
+/// Tests (while `TEST_TRACKING`): the ranges whose live tiles a note asked to send home, in order.
+#[cfg(test)]
+pub(crate) static TEST_ASKED: parking_lot::Mutex<Vec<(u64, u64)>> = parking_lot::Mutex::new(Vec::new());
 
 /// Tests: the marked pages (sorted) and the mark / skip / demote counters; `reset` empties them first.
 #[cfg(test)]

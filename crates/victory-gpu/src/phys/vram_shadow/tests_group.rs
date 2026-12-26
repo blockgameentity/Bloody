@@ -36,6 +36,8 @@ struct Books {
     pages: Vec<u64>,
     tiles: [u64; 3],
     unshadowed: u64,
+    /// What the tile notes asked to send home since the last look.
+    asked: Vec<(u64, u64)>,
 }
 
 fn books(base: u64, ranges: &[(u64, u64)], unshadowed: u64) -> Books {
@@ -53,6 +55,7 @@ fn books(base: u64, ranges: &[(u64, u64)], unshadowed: u64) -> Books {
         pages: pages.into_iter().filter(|p| inside(p * granule)).map(|p| p - base / granule).collect(),
         tiles,
         unshadowed: written::ring::test_unshadowed() - unshadowed,
+        asked: std::mem::take(&mut *written::TEST_ASKED.lock()).into_iter().map(|(s, l)| (s - base, l)).collect(),
     }
 }
 
@@ -66,6 +69,8 @@ fn script(group: bool, arm: u64, seed: u64) -> Vec<Books> {
         wide::test_reset();
         scratch::test_reset();
         CANDS.lock().seen.clear();
+        written::TEST_ASKED.lock().clear();
+        vram_tiles::test_protect(&[]);
         {
             let _reg = REG.lock();
             publish(Snapshot::default());
@@ -75,9 +80,15 @@ fn script(group: bool, arm: u64, seed: u64) -> Vec<Books> {
         let ranges: Vec<(u64, u64)> =
             (0..36).map(|i| (base + i * (128 << 20) + rng.below(4096) * 16, LENGTHS[i as usize % LENGTHS.len()])).collect();
         // A dispatch is one of a few contents, so that they repeat; each takes some ranges into each of its four lists.
-        let contents: Vec<[Vec<(u64, u64)>; 4]> = (0..14)
+        let mut contents: Vec<[Vec<(u64, u64)>; 4]> = (0..14)
             .map(|_| std::array::from_fn(|_| (0..rng.below(4)).map(|_| ranges[rng.below(36) as usize]).collect()))
             .collect();
+        // And some differ only in the list the shadows do not hear of.
+        for i in 0..6 {
+            let mut c = contents[i].clone();
+            c[1] = vec![ranges[rng.below(36) as usize]];
+            contents.push(c);
+        }
         let lists: Vec<usize> = (0..4).map(|i| 0x5c4b_0000 + arm as usize * 0x1000 + i * 0x10).collect();
         let unshadowed = written::ring::test_unshadowed();
         let mut out = Vec::new();
@@ -97,8 +108,16 @@ fn script(group: bool, arm: u64, seed: u64) -> Vec<Books> {
                     publish(made.filter(|_| now.len() < 6).unwrap_or_default());
                 }
                 8 => {
-                    vram_tiles::test_begin_publish();
-                    vram_tiles::test_end_publish();
+                    // Other tiles are live: none, or those at the start of a few ranges.
+                    let mut p: Vec<u64> = (0..rng.below(4)).map(|_| ranges[rng.below(36) as usize].0 & !(victory_devmem::GRANULE - 1)).collect();
+                    p.sort_unstable();
+                    p.dedup();
+                    vram_tiles::test_protect(&p);
+                }
+                11 if rng.below(4) == 0 => {
+                    // The worker took the candidates, and this thread's `SEEN` was full.
+                    CANDS.lock().seen.clear();
+                    notes::test_clear_seen();
                 }
                 9 if rng.below(12) == 0 => {
                     let (s, l) = ranges[rng.below(36) as usize];
@@ -109,7 +128,7 @@ fn script(group: bool, arm: u64, seed: u64) -> Vec<Books> {
                     wide::broke(s);
                 }
                 _ => {
-                    let c = &contents[rng.below(14) as usize];
+                    let c = &contents[rng.below(20) as usize];
                     let l = Lists { uav: &c[0], raw_full: &c[1], placed: &c[2], extra: &c[3] };
                     tell(lists[rng.below(4) as usize], &l, true, true);
                 }
@@ -135,6 +154,7 @@ fn one_memo_for_all_notes_leaves_the_books_the_single_memos_leave() {
     written::TEST_TRACKING.store(true, Relaxed);
     life::TEST_NO_TICKS.store(true, Relaxed);
     let mut total = Books::default();
+    let mut asked_again = 0;
     for seed in 1..=6u64 {
         let old = script(false, seed * 3, seed * 0x9e37_79b9);
         let again = script(false, seed * 3 + 1, seed * 0x9e37_79b9);
@@ -143,12 +163,16 @@ fn one_memo_for_all_notes_leaves_the_books_the_single_memos_leave() {
         for (i, (a, b)) in old.iter().zip(&new).enumerate() {
             assert_eq!(a, b, "seed {seed}, after step {}", i * 7);
         }
+        // Marking a range for the first time asks too; many more asks than ranges are of live tiles.
+        let asked: usize = old.iter().map(|b| b.asked.len()).sum();
+        // Of the whole run: a step that takes all candidates may come last.
+        total.cands.extend(old.iter().flat_map(|b| b.cands.iter().filter(|c| c.2 > 3 || c.3)));
         let last = old.into_iter().last().unwrap();
-        total.cands.extend(last.cands);
         total.marks.extend(last.marks);
         total.refused.extend(last.refused);
         total.pages.extend(last.pages);
         total.unshadowed += last.unshadowed;
+        asked_again += asked;
     }
     {
         let _reg = REG.lock();
@@ -156,7 +180,9 @@ fn one_memo_for_all_notes_leaves_the_books_the_single_memos_leave() {
     }
     written::TEST_TRACKING.store(false, Relaxed);
     life::TEST_NO_TICKS.store(false, Relaxed);
+    vram_tiles::test_protect(&[]);
     // The script reached every book.
+    assert!(asked_again > 6 * 200, "{asked_again}");
     assert!(total.cands.iter().any(|c| c.2 > 3) && total.cands.iter().any(|c| c.3), "{:?}", total.cands);
     assert!(!total.marks.is_empty() && !total.refused.is_empty() && !total.pages.is_empty() && total.unshadowed > 0);
 }

@@ -309,6 +309,13 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
     quiet
 }
 
+/// Tests: this thread's `SEEN` was full and is cleared.
+#[cfg(test)]
+pub(super) fn test_clear_seen() {
+    SEEN.with(|s| s.borrow_mut().clear());
+    SEEN_CLEARS.with(|c| c.set(c.get() + 1));
+}
+
 #[cfg(test)]
 pub(super) fn kernel_filter_matters(ranges: &[(u64, u64)]) -> bool {
     range_cfg().kernel_filter_matters(ranges)
