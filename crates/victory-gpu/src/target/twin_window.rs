@@ -12,7 +12,8 @@
 //! under the graphics submit lock, where their order is final. A pair (twin, depth image) is *stale* unless the last thing
 //! that could touch either's stencil was a copy of the twin. A copy is left out only when its window's begin was seen and the pair is not
 //! stale; whatever the walk does not understand makes it stale. A mark is a [`DepthCopy`] of no texels, taken out again here;
-//! the frame dump and the capture look at a submission before this and still show marks and left-out copies.
+//! the frame dump and the capture look at a submission before this and still show marks and left-out copies:
+//! capture and replay with the switch off.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -24,7 +25,8 @@ use victory_vulkan::stream::{ClearValue, Command, Stream, handles};
 
 use super::This;
 
-/// Programs whose only storage image is the depth plane (read from the console program: one image descriptor, table offset 0xa0, is stored to).
+/// Programs that write no stencil twin. `CS_MaterialTilesInitial` stores to six images (table offsets 0xa0..0x140): the first is the depth
+/// twin and the other five were none of this resource in w301 (`frame-jobs.txt`). That is a fact of the title's bindings, not of the program.
 const DEPTH_ONLY: [&str; 1] = ["9c6a0916b376a83f"];
 
 /// Why a pair is stale, or its copy was kept.
