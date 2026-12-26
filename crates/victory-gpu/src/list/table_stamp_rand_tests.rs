@@ -236,10 +236,20 @@ fn run_stream(
                 // Refill whole table with a new slot count.
                 let new_len = 2 + (rng.below((MAX_SLOTS - 1) as u64) as usize);
                 lens[t] = new_len;
+                // Every second time as the title's own fill does it: the bytes are copied in, and only the fill hook is told
+                // (the records are made on the page's last 4 KiB, whose writes are not the tables').
+                let silent = rng.below(2) == 0;
+                let made = if silent { page.base + 8192 } else { tbl };
+                assert!(TABLES * TABLE_STRIDE * 32 <= 8192 && 8192 + MAX_SLOTS * 32 <= page.len);
                 for s in 0..new_len {
-                    write_slot(&mut rng, tbl + (s as u64) * 32);
+                    write_slot(&mut rng, made + (s as u64) * 32);
                 }
-                table_cache::bump_range(tbl, tbl + (new_len as u64) * 32);
+                if silent {
+                    // SAFETY: both ranges lie in the mapped page and are apart.
+                    unsafe { std::ptr::copy_nonoverlapping(made as *const u8, tbl as *mut u8, new_len * 32) };
+                } else {
+                    table_cache::bump_range(tbl, tbl + (new_len as u64) * 32);
+                }
                 table_fill::note_count(tbl, new_len as u64);
             }
             _ => {

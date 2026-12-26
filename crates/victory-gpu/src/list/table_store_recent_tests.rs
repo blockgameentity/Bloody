@@ -124,70 +124,63 @@ fn entries_are_read_whole_under_contention() {
     }
 }
 
-/// CPU ns per table of look-up + stamp-sized work + put (the work alone taken off), big array (as `lookup` and `stamp_miss` use
-/// it) and this one taking turns in one process. `cold` = KiB of other memory each thread reads before every table.
+/// ns per table of look-up + put, each timed alone (the clock's own cost taken off, the slowest 2 % left out: descheduled), big array
+/// (as `lookup` and `stamp_miss` use it) and this one taking turns in one process. Cold: every thread reads 1 MiB of its
+/// own before each look-up.
 #[test]
 #[ignore = "timing: ns per table, big array against the array of filled tables"]
 fn bench_table_recent() {
-    const N: u64 = 24_000;
-    const ROUNDS: u64 = 7;
-    fn cpu_ns() -> u64 {
-        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: `t` is a live timespec.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut t) };
-        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
-    }
-    fn work(mut x: u64, cool: &[u64], at: &mut usize, lines: usize) {
-        for _ in 0..200 {
-            x = std::hint::black_box(x.wrapping_mul(0xD6E8_FEB8_6659_FD93));
-        }
-        for _ in 0..lines {
-            *at = (*at + 8 * 67) % cool.len();
-            std::hint::black_box(cool[*at]);
-        }
-    }
+    use std::time::Instant;
+    const N: u64 = 4_000;
+    const ROUNDS: u64 = 8;
     let big = zeroed_slots(1 << super::super::DEFAULT_LOG2);
     let recent = Recent::new(DEFAULT_LOG2);
-    let entry = |t: u64, frame: u64, n: usize| Entry {
+    let entry = |t: u64, frame: u64| Entry {
         hash: 0,
         len: 11,
         max: 16,
         meaning_gen: 1,
         frame,
-        tex: (0..n).map(|k| Tex { key: t as usize + k, epoch: 1, volatile: false }).collect(),
+        tex: (0..4).map(|k| Tex { key: t as usize + k, epoch: 1, volatile: false }).collect(),
     };
     for k in 0..2u64 << super::super::DEFAULT_LOG2 {
         let t = 0x71_0000_0000 + k * 0x340;
-        put_slot_aged(&big, t, &entry(t, 1, 4), 1 << 32, false, false);
-        recent.put(t, &entry(t, 1, 4), 1 << 32);
+        put_slot_aged(&big, t, &entry(t, 1), 1 << 32, false, false);
+        recent.put(t, &entry(t, 1), 1 << 32);
     }
+    let clock = {
+        let mut v: Vec<u64> = (0..10_001).map(|_| Instant::now().elapsed().as_nanos() as u64).collect();
+        v.sort_unstable();
+        v[5_000] as f64
+    };
     let mut frame = 1;
     for threads in [1u64, 5] {
-        for (cold, lines) in [("warm", 0usize), ("cold 256 KiB", 4096)] {
-            let n = if lines == 0 { N } else { N / 16 };
-            // [side: none, big, recent][kind: new, refilled, bound again]
-            let mut ns: [[Vec<f64>; 3]; 3] = Default::default();
+        for cold in [false, true] {
+            // [big, recent][new, filled again, bound again]
+            let mut ns: [[Vec<f64>; 3]; 2] = Default::default();
             for round in 0..ROUNDS {
                 frame += 1;
+                let base = 0x20_0000_0000 + (threads << 35) + (u64::from(cold) << 34) + (round << 30);
                 for kind in 0..3usize {
-                    for turn in 0..3 {
-                        let side = (round as usize + turn) % 3;
-                        // New addresses each round and kind 0; the same again (another fill) for kind 1, the same fill for 2.
-                        let fill = if kind == 0 { 1 } else { 2 };
-                        let base = 0x20_0000_0000 + (threads << 36) + (((lines != 0) as u64) << 35) + (round << 31);
+                    let fill = if kind == 0 { 1 } else { 2 };
+                    for turn in 0..2 {
+                        let side = (round as usize + turn) % 2;
                         let (big, recent) = (&big, &recent);
-                        let total: u64 = std::thread::scope(|s| {
+                        let mut all: Vec<u64> = std::thread::scope(|s| {
                             let hs: Vec<_> = (0..threads)
                                 .map(|t| {
                                     s.spawn(move || {
-                                        let cool = vec![1u64; 4 << 17];
-                                        let mut at = 0;
-                                        let began = cpu_ns();
-                                        for k in (t..n * threads).step_by(threads as usize) {
+                                        let cool = vec![1u64; 1 << 17];
+                                        let mut each = Vec::with_capacity(N as usize);
+                                        for k in (t..N * threads).step_by(threads as usize) {
                                             let table = base + k * 0x340;
-                                            work(table, &cool, &mut at, lines);
+                                            if cold {
+                                                std::hint::black_box(cool.iter().step_by(8).sum::<u64>());
+                                            }
+                                            let e = entry(table, frame);
+                                            let at = Instant::now();
                                             let mut found = false;
-                                            if side == 1 {
+                                            if side == 0 {
                                                 if let Some((e, fg, Home::Slot(i, s1))) = get_slot(big, table, false) {
                                                     found = fg >> 32 == fill;
                                                     std::hint::black_box(&e);
@@ -195,41 +188,47 @@ fn bench_table_recent() {
                                                         remove_slot(big, i, s1, false);
                                                     }
                                                 }
-                                            } else if side == 2 {
-                                                if let Got::Entry(e, ..) = recent.get(table, fill, frame) {
-                                                    found = true;
-                                                    std::hint::black_box(&e);
-                                                }
+                                            } else if let Got::Entry(e, ..) = recent.get(table, fill, frame) {
+                                                found = true;
+                                                std::hint::black_box(&e);
                                             }
-                                            work(table, &cool, &mut at, 0);
-                                            if !found && side != 0 {
-                                                let e = entry(table, frame, 4);
-                                                if side == 1 {
+                                            let look = at.elapsed().as_nanos() as u64;
+                                            // (Stands for the stamp between the two.)
+                                            let mut x = table;
+                                            for _ in 0..1000 {
+                                                x = std::hint::black_box(x.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+                                            }
+                                            let at = Instant::now();
+                                            if !found {
+                                                if side == 0 {
                                                     put_slot_aged(big, table, &e, fill << 32, false, false);
                                                 } else {
                                                     recent.put(table, &e, fill << 32);
                                                 }
                                             }
+                                            each.push(look + at.elapsed().as_nanos() as u64);
                                         }
-                                        cpu_ns() - began
+                                        each
                                     })
                                 })
                                 .collect();
-                            hs.into_iter().map(|h| h.join().unwrap()).sum()
+                            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
                         });
-                        ns[side][kind].push(total as f64 / (n * threads) as f64);
+                        all.sort_unstable();
+                        all.truncate(all.len() - all.len() / 50);
+                        ns[side][kind].push(all.iter().sum::<u64>() as f64 / all.len() as f64 - 2.0 * clock);
                     }
                 }
             }
-            let mid = ns.map(|s| {
+            let [a, b] = ns.map(|s| {
                 s.map(|mut v| {
                     v.sort_by(f64::total_cmp);
                     v[v.len() / 2]
                 })
             });
-            for (kind, name) in ["new table", "filled again", "bound again"].iter().enumerate() {
-                let [none, a, b] = [0, 1, 2].map(|s| mid[s][kind]);
-                println!("{threads} thread(s) {cold:>12} {name:>12}: big {:6.1} ns -> recent {:6.1} ns", a - none, b - none);
+            for (k, name) in ["new table", "filled again", "bound again"].iter().enumerate() {
+                let state = if cold { "cold 1 MiB" } else { "warm" };
+                println!("{threads} thread(s) {state:>10} {name:>12}: big {:6.1} -> recent {:6.1} ns", a[k], b[k]);
             }
         }
     }
