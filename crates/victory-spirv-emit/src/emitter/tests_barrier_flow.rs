@@ -260,3 +260,14 @@ fn barrier_loop_counted_by_a_load_the_loop_stores_to_stays_on_the_machine() {
     let p = counted_by_a_loaded_vgpr(true, true);
     assert_eq!(flow(&p), BarrierFlow::Divergent);
 }
+
+/// Loops around an `s_barrier` and a branch over one, for the module comparison of `tests_lds_holes`.
+pub(super) fn programs() -> Vec<(&'static str, NativeProgram)> {
+    vec![
+        ("scalar compare exit", scalar_compare_exit(false)),
+        ("vector compare exit", scalar_compare_exit(true)),
+        ("loop, uniform load", counted_by_a_loaded_vgpr(true, false)),
+        ("loop, thread load", counted_by_a_loaded_vgpr(false, false)),
+        ("loop, stored load", counted_by_a_loaded_vgpr(true, true)),
+    ]
+}

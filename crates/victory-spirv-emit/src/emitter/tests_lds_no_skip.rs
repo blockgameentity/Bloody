@@ -371,14 +371,12 @@ fn an_s_barrier_behind_a_uniform_branch_in_a_divergent_arm_is_divergent() {
     assert_eq!(classify(&p, &ir, &st), BarrierFlow::Divergent);
 }
 
-/// No barrier under a lane-dependent branch, for every program of this file: by the control dependence
-/// `lane_flow` closes on its own, and in the simulator, where all 64 lanes must arrive at each one together.
-#[test]
-fn no_barrier_is_under_a_lane_dependent_branch() {
+/// The programs [`no_barrier_is_under_a_lane_dependent_branch`] looks at.
+pub(super) fn programs() -> Vec<(&'static str, NativeProgram)> {
     let whole = [64, 1, 1];
     let mut exact = vec![V_READFIRSTLANE_S2_V0];
     exact.extend(phases());
-    let programs = [
+    vec![
         ("phases, all lanes", skipped(64, &phases(), whole)),
         ("phases, lower half", skipped(32, &phases(), whole)),
         ("phases, some lanes", skipped(7, &phases(), whole)),
@@ -389,9 +387,15 @@ fn no_barrier_is_under_a_lane_dependent_branch() {
         ("shared last block", shared_last_block()),
         ("one skip without a site", one_skip_without_a_site()),
         ("uniform in divergent", uniform_in_divergent()),
-    ];
+    ]
+}
+
+/// No barrier under a lane-dependent branch, for every program of this file: by the control dependence
+/// `lane_flow` closes on its own, and in the simulator, where all 64 lanes must arrive at each one together.
+#[test]
+fn no_barrier_is_under_a_lane_dependent_branch() {
     let mut barriers = 0;
-    for (name, p) in &programs {
+    for (name, p) in &programs() {
         let (ir, st) = planned(p);
         let emits = SplitWaveLdsPlan::analyze(p, &ir, &st, 32).emits;
         let flow = Flow::of(&ir, &st);

@@ -14,6 +14,7 @@
 
 use victory_shader::ir::{Exit, Program};
 
+use super::super::scalar_alias::{is_memory_store, is_scalar_load};
 use super::{LdsAccess, lds_access};
 
 pub(super) fn boundaries(
@@ -87,7 +88,8 @@ fn prove(
     }
     // A previous or enclosing divergent loop can consume unequal amounts of
     // flow.rs's per-invocation loop_total budget. The added limit test would
-    // then let one subgroup exit early even if both native back edges agree.
+    // then let one subgroup exit early even if both native back edges agree
+    // (with VICTORY_LDS_NO_SKIP they count apart, `loop_budget.rs`).
     if in_cycle.iter().enumerate().any(|(b, &cycle)| cycle && !(head..=latch).contains(&b) && !uniform[b]) {
         return Err("nonuniform shared loop budget");
     }
@@ -96,9 +98,8 @@ fn prove(
     let mut reload = false;
     let mut store = false;
     for inst in blocks[head..=latch].iter().flat_map(|b| &b.insts) {
-        let name = inst.name();
-        reload |= name.starts_with("s_load") || name.starts_with("s_buffer_load");
-        store |= !name.starts_with("ds_") && (name.contains("_store") || name.contains("_atomic"));
+        reload |= is_scalar_load(inst);
+        store |= is_memory_store(inst);
     }
     if reload && store {
         return Err("possible alias of loop load and write");

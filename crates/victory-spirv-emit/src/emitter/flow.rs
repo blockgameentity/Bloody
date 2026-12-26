@@ -154,7 +154,7 @@ impl<'a> Emitter<'a> {
                         b.store(steps, taken);
                         let bound = b.constant_i32(super::machine::machine_budget());
                         let mut over = b.ugt(self.types.bool_, taken, bound);
-                        if let Some(total) = self.loop_total {
+                        if let Some(total) = self.loop_total.get(&h).copied() {
                             let all = b.load(self.types.i32_, total);
                             let all = b.iadd(self.types.i32_, all, one);
                             b.store(total, all);
@@ -269,7 +269,7 @@ impl<'a> Emitter<'a> {
         if back_on_true {
             let mut ok = b.ule(bool_t, taken_cnt, bound);
             let mut over = super::loop_count::enabled().then(|| b.ugt(bool_t, taken_cnt, bound));
-            if let Some(total) = self.loop_total {
+            if let Some(total) = self.loop_total.get(&h).copied() {
                 let inc = b.select(u32_t, condition, one, zero);
                 let cur_total = b.load(u32_t, total);
                 let all = b.iadd(u32_t, cur_total, inc);
@@ -291,7 +291,7 @@ impl<'a> Emitter<'a> {
             (stay, header_b, merge_b)
         } else {
             let mut over = b.ugt(bool_t, taken_cnt, bound);
-            if let Some(total) = self.loop_total {
+            if let Some(total) = self.loop_total.get(&h).copied() {
                 let inc = b.select(u32_t, condition, zero, one);
                 let cur_total = b.load(u32_t, total);
                 let all = b.iadd(u32_t, cur_total, inc);

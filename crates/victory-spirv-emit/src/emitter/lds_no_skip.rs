@@ -17,7 +17,9 @@
 //! two ways, for every compute program: control dependence is closed over nested branches wherever a barrier
 //! is placed or kept in structured flow (`barrier_flow`), and a block that may get a barrier, of the LDS plan
 //! or of an exchange between the halves, is never copied by `cfg_norm` ([`held_blocks`]). A program that
-//! does not nest with those blocks emitted once is translated as with the switch off ([`falling_back`]).
+//! does not nest with those blocks emitted once loses the new wave tests and exchanges ([`falling_back`]).
+//! What only takes barriers away or keeps the halves together stays in that second run too ([`strict`]): the closed
+//! control dependence, loads that may alias a store (`scalar_alias`), loop budgets apart (`loop_budget`).
 //! Blocks on a cycle or behind a guarded exit are left out by `lds_barrier.rs`.
 
 use std::cell::Cell;
@@ -35,8 +37,14 @@ use super::lds_barrier::{LdsAccess, blocks_in_cycles, lds_access};
 use super::wave_branches::{entered, wave_tests};
 use super::{Emitter, wave};
 
+/// The switch, whichever plan the program ends up with.
+pub(super) fn strict() -> bool {
+    std::env::var_os("VICTORY_LDS_NO_SKIP").is_some_and(|v| v == "1")
+}
+
+/// The switch, and the program keeps the plan that needs its blocks held.
 pub(super) fn enabled() -> bool {
-    std::env::var_os("VICTORY_LDS_NO_SKIP").is_some_and(|v| v == "1") && PLAN.get() != Plan::Old
+    strict() && PLAN.get() != Plan::Old
 }
 
 /// Whether the workgroup is exactly one console wave64, run as two 32-lane host subgroups.
@@ -89,8 +97,12 @@ pub(super) fn exchanged_first(block: &[Inst], k: usize, tainted: &[bool]) -> boo
     }
 }
 
-/// Blocks every invocation of the workgroup reaches or none does.
+/// Blocks every invocation of the workgroup reaches or none does. The old plan knows of no exchange: it may
+/// copy the block that makes one.
 pub(super) fn uniform_blocks(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
+    if !enabled() {
+        return workgroup_uniform_closed(program, p, st, Exchanged::default());
+    }
     let reads = exact_points(program, p, st);
     let waves = tests_at(st, &reads);
     workgroup_uniform_closed(program, p, st, Exchanged { waves: &waves, reads: &reads })
@@ -142,7 +154,7 @@ enum Plan {
     Held,
     /// No nesting emits them once.
     Refused,
-    /// The second run: as with the switch off.
+    /// The second run: no new wave test, no block held.
     Old,
 }
 
@@ -152,7 +164,7 @@ thread_local! {
 
 /// Called when no nesting was legal, before the per-lane state machine. True where blocks were held: the
 /// machine makes no exchange outside the entry block, so the plan built on those exchanges ends here and
-/// [`falling_back`] runs the whole translation without the switch.
+/// [`falling_back`] runs the whole translation with the old plan.
 pub(crate) fn refuse() -> bool {
     let held = PLAN.get() == Plan::Held;
     if held {
@@ -161,7 +173,7 @@ pub(crate) fn refuse() -> bool {
     held
 }
 
-/// Runs a translation, and again as with the switch off if its blocks could not be held.
+/// Runs a translation, and again with the old plan if its blocks could not be held.
 pub(crate) fn falling_back<T>(f: impl Fn() -> Result<T, crate::Error>) -> Result<T, crate::Error> {
     if !enabled() {
         return f();

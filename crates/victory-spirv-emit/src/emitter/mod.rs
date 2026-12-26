@@ -264,6 +264,8 @@ mod tests_tsharp;
 mod tests_counted_views;
 mod lds_barrier;
 mod lds_no_skip;
+mod loop_budget;
+mod scalar_alias;
 mod lds_rmw;
 mod machine;
 mod literal_mask;
@@ -413,6 +415,8 @@ mod tests_lds_barrier;
 mod tests_lds_first;
 #[cfg(test)]
 mod tests_lds_guard;
+#[cfg(test)]
+mod tests_lds_holes;
 #[cfg(test)]
 mod tests_lds_no_skip;
 #[cfg(test)]
@@ -686,10 +690,11 @@ pub(crate) struct Emitter<'a> {
     pub(crate) cfg: structure::Structured,
     /// Per-lane trip counter variable (`i32`) for each structured loop header.
     pub(crate) loop_steps: HashMap<usize, Id>,
-    /// Per-lane count of every structured back edge taken, across all loops: the
+    /// By loop header: the per-lane count of structured back edges taken, across all
+    /// loops of its kind (one kind unless `loop_budget`): the
     /// bound a nest of loops answers to (each loop's own counter restarts on
     /// every entry, so a nest of depth k otherwise runs limit^k).
-    pub(crate) loop_total: Option<Id>,
+    pub(crate) loop_total: HashMap<usize, Id>,
     /// Multi-exit loop dispatch variables (`i32`), one per normalized multi-exit loop.
     pub(crate) exit_vars: Vec<Id>,
     /// Currently emitting normalized CFG node index (used by `flow::exit`).
@@ -975,7 +980,7 @@ impl<'a> Emitter<'a> {
             decls_at: None,
             cfg: structure::Structured::default(),
             loop_steps: HashMap::default(),
-            loop_total: None,
+            loop_total: HashMap::default(),
             exit_vars: Vec::new(),
             current_node: 0,
             node_labels: Vec::new(),

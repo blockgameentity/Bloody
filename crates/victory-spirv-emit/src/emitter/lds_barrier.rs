@@ -194,7 +194,7 @@ impl SplitWaveLdsPlan {
             // hang; it just does not post-dominate the entry. Without this the lens-flare mip chains
             // (`CS_GeneratePowerOfTwoMips`: ds_write by lane 32, ds_read by lane 0 in one console
             // wave, no `s_barrier`) got no barrier at all (archdiff `ub:race`, host 32 only).
-            let wg_uniform = if super::lds_no_skip::enabled() {
+            let wg_uniform = if super::lds_no_skip::strict() {
                 super::lds_no_skip::uniform_blocks(program, ir, st)
             } else {
                 super::barrier_flow::workgroup_uniform_blocks(program, ir, st)

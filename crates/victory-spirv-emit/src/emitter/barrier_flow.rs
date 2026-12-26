@@ -86,7 +86,7 @@ fn closed_for_s_barrier() -> bool {
     match std::env::var_os("VICTORY_BARRIER_CLOSED") {
         Some(v) if v == "1" => true,
         Some(v) if v == "0" => false,
-        _ => super::lds_no_skip::enabled(),
+        _ => super::lds_no_skip::strict(),
     }
 }
 
@@ -276,6 +276,8 @@ fn divergent_control(
     } else {
         Default::default()
     };
+    // Each half loads a scalar word itself: a store of the program may fall between the two.
+    let reloads = (closed.is_some() && super::lds_no_skip::strict()).then(|| super::scalar_alias::Reloads::of(p, succ));
     let mut divergent = vec![false; n];
     let mut ctrl = vec![false; n];
     loop {
@@ -301,7 +303,11 @@ fn divergent_control(
                     let hot = match &uniform {
                         _ if point && super::lds_no_skip::exchanged_first(&blk.insts, k, &tainted) => false,
                         Some(u) if !name.starts_with("s_") => u.vector_hot(inst, &tainted),
-                        _ => !scalar || inst.reads.iter().any(|r| tainted[r.1.0 as usize]),
+                        _ => {
+                            !scalar
+                                || inst.reads.iter().any(|r| tainted[r.1.0 as usize])
+                                || reloads.as_ref().is_some_and(|r| r.may_differ(p, succ, b, k))
+                        }
                     };
                     if hot {
                         for w in &inst.writes {

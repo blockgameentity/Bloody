@@ -35,6 +35,7 @@ use victory_spirv::builder::{Block, Builder};
 use victory_spirv::module::Id;
 
 use super::Emitter;
+use super::loop_budget::Budget;
 
 /// The shape of the state machine.
 /// How far one lane may run before it is made to leave: block dispatches in
@@ -278,15 +279,23 @@ impl<'a> Emitter<'a> {
         }
         let mut headers: Vec<usize> = self.cfg.loops.keys().copied().collect();
         headers.sort_unstable();
-        for header in headers {
+        for &header in &headers {
             let steps = self.new_variable(b, self.types.i32_);
             self.loop_steps.insert(header, steps);
         }
-        if !self.loop_steps.is_empty() {
-            let total = self.new_variable(b, self.types.i32_);
-            let zero = b.constant_i32(0);
-            b.store(total, zero);
-            self.loop_total = Some(total);
+        let mut totals: Vec<(Budget, Id)> = Vec::new();
+        for (&header, budget) in headers.iter().zip(self.loop_budgets(&headers)) {
+            let total = match totals.iter().find(|(of, _)| *of == budget) {
+                Some(&(_, total)) => total,
+                None => {
+                    let total = self.new_variable(b, self.types.i32_);
+                    let zero = b.constant_i32(0);
+                    b.store(total, zero);
+                    totals.push((budget, total));
+                    total
+                }
+            };
+            self.loop_total.insert(header, total);
         }
     }
 
