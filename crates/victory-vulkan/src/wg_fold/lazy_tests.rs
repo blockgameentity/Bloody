@@ -18,17 +18,9 @@ fn pipe(raw: u64) -> vk::Pipeline {
 }
 
 #[test]
-fn lazy_switch_defaults_off_and_opts_in_only_with_one() {
-    assert!(!lazy_from(None));
-    assert!(!lazy_from(Some("")));
-    assert!(!lazy_from(Some("0")));
-    assert!(!lazy_from(Some("2")));
-    assert!(!lazy_from(Some("true")));
-    assert!(lazy_from(Some("1")));
-    assert!(lazy_from(Some(" 1 ")));
-    if std::env::var_os("VICTORY_WG_FOLD_LAZY").is_none() {
-        assert!(!super::lazy_enabled());
-    }
+fn lazy_switch_defaults_on_and_zero_turns_it_off() {
+    assert!(lazy_from(None) && lazy_from(Some("1")) && lazy_from(Some("")));
+    assert!(!lazy_from(Some("0")) && !lazy_from(Some(" 0 ")));
 }
 
 #[test]

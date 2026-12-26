@@ -6,7 +6,7 @@
 //! the base; a direct dispatch records the sibling. A refused or failed sibling leaves the base as
 //! it was.
 //!
-//! With `VICTORY_WG_FOLD_LAZY=1` (default off), the sibling is registered as pending and queued
+//! With `VICTORY_WG_FOLD_LAZY` (default on), the sibling is registered as pending and queued
 //! onto the compute workers on the first direct dispatch that could use it (`x >= k`).
 //! An offline warm builds it with the base all the same ([`Siblings::Eager`]).
 

@@ -119,7 +119,7 @@ impl Pool {
 fn pool() -> Option<&'static Pool> {
     static POOL: OnceLock<Option<Pool>> = OnceLock::new();
     POOL.get_or_init(|| {
-        victory_core::slim::wanted("VICTORY_SCRATCH_POOL").then(|| {
+        victory_core::slim::asked("VICTORY_SCRATCH_POOL").then(|| {
             let mib = std::env::var("VICTORY_SCRATCH_POOL_MIB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(32);
             Pool::new(mib.min(1024) << 20)
         })

@@ -105,10 +105,10 @@ pub fn lazy_bind_enabled() -> bool {
 }
 
 pub(crate) fn lazy_from(var: Option<&str>) -> bool {
-    var.is_some_and(|v| v.trim() == "1")
+    var.is_none_or(|v| v.trim() != "0")
 }
 
-/// `VICTORY_WG_FOLD_LAZY=1` (default off): queue the folded sibling on the first direct dispatch
+/// `VICTORY_WG_FOLD_LAZY` (default on, `=0` = with the base pipeline): queue the folded sibling on the first direct dispatch
 /// that could use it instead of building it with the base pipeline. Until it is ready, the base
 /// pipeline is bound and dispatched without waiting.
 pub fn lazy_enabled() -> bool {
