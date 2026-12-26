@@ -77,6 +77,11 @@ pub fn rereport_lines(dir: &Path, vs: Option<&Path>) -> Vec<String> {
             out.push(line);
         }
     }
+    if let Some(scene) = crate::scene::Track::load_dir(dir) {
+        out.extend(scene.lines());
+        let prev = vs.map(|p| if p.is_dir() { p } else { p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")) });
+        out.extend(prev.map(|p| crate::scene::vs_lines(p, &scene)).unwrap_or_default());
+    }
     if let Some(path) = crate::inrun_report::newest_in(dir) {
         let ab = crate::inrun_report::Section::load(&path, None);
         out.extend(ab.lines());

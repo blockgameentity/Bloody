@@ -139,11 +139,37 @@ pub fn other_anon_vmas(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES
         .collect()
 }
 
+const TOP_FILES: usize = 6;
+
+fn insert_top(top: &mut Vec<(u64, usize)>, pss: u64, idx: usize) {
+    if top.len() == TOP_FILES && pss <= top[TOP_FILES - 1].0 {
+        return;
+    }
+    let pos = top.partition_point(|&(p, _)| p > pss);
+    top.insert(pos, (pss, idx));
+    if top.len() > TOP_FILES {
+        top.pop();
+    }
+}
+
+fn format_top_files(vmas: &[Vma], top: &[(u64, usize)]) -> Vec<String> {
+    top.iter()
+        .map(|&(_, i)| {
+            let v = &vmas[i];
+            format!("{}({}MiB/{}MiB)", v.path, v.pss >> 10, (v.end - v.start) >> 20)
+        })
+        .collect()
+}
+
 /// `(rss_kb, pss_kb)` by `"<class>.<backing>"`. `overlap` says how many bytes
 /// of a range lie in each class (the registry's, injected so a test can stand
 /// in for it).
 pub fn attribute(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> BTreeMap<String, (u64, u64)> {
     let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let mut big_anon: Vec<(u64, u64, u64)> = Vec::new();
+    let mut top_files: Vec<(u64, usize)> = Vec::with_capacity(TOP_FILES);
+    let mut file_pss: u64 = 0;
+    let mut file_vma_count: usize = 0;
     for (i, v) in vmas.iter().enumerate() {
         if v.rss == 0 && v.pss == 0 {
             continue;
@@ -151,6 +177,13 @@ pub fn attribute(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> 
         let bytes = overlap(v.start, v.end);
         let total: u64 = bytes.iter().sum::<u64>().max(1);
         let back = backing(&v.path);
+        if back == "anon" && v.pss > 4096 && bytes[3] > 0 {
+            big_anon.push((v.pss, v.start, v.end));
+        } else if back == "file" && v.pss > 0 {
+            file_pss += v.pss;
+            file_vma_count += 1;
+            insert_top(&mut top_files, v.pss, i);
+        }
         // A glibc heap outside every title reservation: its part goes to `other.arena`.
         let arena = if bytes[3] == total { arena_part(v, vmas.get(i + 1)) } else { 0 };
         if arena > 0 {
@@ -174,13 +207,8 @@ pub fn attribute(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> 
         }
     }
     if out.get("other.anon").is_some_and(|&(_, pss)| pss > (1 << 20)) {
-        let mut big: Vec<(u64, u64, u64)> = vmas
-            .iter()
-            .filter(|v| backing(&v.path) == "anon" && v.pss > 4096 && overlap(v.start, v.end)[3] > 0)
-            .map(|v| (v.pss, v.start, v.end))
-            .collect();
-        big.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-        let top: Vec<String> = big
+        big_anon.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let top: Vec<String> = big_anon
             .iter()
             .take(6)
             .map(|&(pss, s, e)| format!("{s:#x}..{e:#x}({}MiB/{}MiB)", pss >> 10, (e - s) >> 20))
@@ -188,9 +216,17 @@ pub fn attribute(vmas: &[Vma], overlap: impl Fn(u64, u64) -> [u64; CLASSES]) -> 
         tracing::info!(
             other_anon_mib = out["other.anon"].1 >> 10,
             ucrt_heap_mib = victory_core::arena::ucrt_live_bytes() >> 20,
-            vma_count = big.len(),
+            vma_count = big_anon.len(),
             top = %top.join(", "),
             "smaps: top other.anon VMAs"
+        );
+    }
+    if !top_files.is_empty() {
+        tracing::info!(
+            file_mib = file_pss >> 10,
+            vma_count = file_vma_count,
+            top = %format_top_files(vmas, &top_files).join(", "),
+            "smaps: top file VMAs"
         );
     }
     let _ = Class::Other;
@@ -293,5 +329,62 @@ Pss:              102400 kB
         let first = 68192 * (64 << 20) / (0x7c1b4c000000u64 - 0x7c1b47c5b000);
         assert_eq!(got["other.arena"], (first + 16384, first + 16384));
         assert_eq!(got["other.anon"], (68192 - first + 102400, 68192 - first + 102400));
+    }
+
+    #[test]
+    fn top_six_file_vmas_are_kept_in_descending_pss_order() {
+        let _serial = crate::test_serial::lock();
+        let specs = [
+            ("/usr/lib/a.so", 10_240u64, 16u64 << 20),
+            ("/cache/b.bin", 512_000, 512 << 20),
+            ("/memfd:victory-xmem", 999_999, 1024 << 20),
+            ("/usr/lib/c.so", 2_048, 4 << 20),
+            ("/cache/d.bin", 128_000, 256 << 20),
+            ("/usr/lib/e.so", 64_000, 64 << 20),
+            ("/cache/f.bin", 256_000, 256 << 20),
+            ("/usr/lib/g.so", 32_000, 32 << 20),
+            ("/cache/h.bin", 1_024_000, 1024 << 20),
+            ("/usr/lib/i.so", 1_024, 2 << 20),
+        ];
+        let vmas: Vec<Vma> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, &(path, pss, size))| Vma {
+                start: (i as u64 + 1) << 32,
+                end: ((i as u64 + 1) << 32) + size,
+                path: path.to_owned(),
+                rss: pss,
+                pss,
+                huge: 0,
+                writable: false,
+                inaccessible: false,
+            })
+            .collect();
+        let mut top = Vec::with_capacity(TOP_FILES);
+        let mut file_pss = 0;
+        let mut file_count = 0;
+        for (i, v) in vmas.iter().enumerate() {
+            if backing(&v.path) == "file" && v.pss > 0 {
+                file_pss += v.pss;
+                file_count += 1;
+                insert_top(&mut top, v.pss, i);
+            }
+        }
+        assert_eq!(file_count, 9);
+        assert_eq!(file_pss, 10_240 + 512_000 + 2_048 + 128_000 + 64_000 + 256_000 + 32_000 + 1_024_000 + 1_024);
+        let formatted = format_top_files(&vmas, &top);
+        assert_eq!(
+            formatted,
+            vec![
+                "/cache/h.bin(1000MiB/1024MiB)",
+                "/cache/b.bin(500MiB/512MiB)",
+                "/cache/f.bin(250MiB/256MiB)",
+                "/cache/d.bin(125MiB/256MiB)",
+                "/usr/lib/e.so(62MiB/64MiB)",
+                "/usr/lib/g.so(31MiB/32MiB)",
+            ]
+        );
+        let got = attribute(&vmas, |_, _| [0, 0, 0, 1]);
+        assert_eq!(got["other.file"], (file_pss, file_pss));
     }
 }

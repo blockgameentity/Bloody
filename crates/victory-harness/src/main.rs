@@ -79,6 +79,7 @@ mod perf_mode;
 mod perf_tail;
 mod perf_world;
 mod queue_timeline;
+mod scene;
 mod thread_cpu;
 mod picture;
 mod picture_diff;

@@ -7,6 +7,7 @@
 //! wake latency of a signal, sleeps and timeouts, and waits no waker was seen for. The charges add up to
 //! the frame's length, so the split says what a cut can shorten.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use victory_core::critpath::file::{self, Trace};
@@ -19,6 +20,7 @@ mod render;
 mod rows;
 mod spins;
 mod split;
+mod splits;
 mod stall;
 #[cfg(test)]
 mod tests;
@@ -27,7 +29,8 @@ mod walk;
 pub use mmap::{Holders, Row as HolderRow};
 pub use model::Model;
 pub use spins::SpinWho;
-pub use walk::{Cat, FramePath, Walker};
+pub use splits::{Split, split_of};
+pub use walk::{FramePath, Walker};
 
 /// What to analyze.
 #[derive(Default, Debug, Clone)]
@@ -52,6 +55,8 @@ pub struct Analysis {
 
 /// Family names that are waits on the GPU's progress (a ring slot, a timeline value, a fence).
 const GPU_WAIT_FAMILIES: [&str; 3] = ["slot_wait", "timeline_wait", "fence_block"];
+/// A longer frame is a stall or a pause, unless [`Opts::max_frame_ns`] says otherwise.
+const MAX_FRAME_NS: u64 = 2_000_000_000;
 
 /// Walks every steady frame of `trace`. `None` when it holds fewer than two presents.
 pub fn analyze(trace: &Trace, opts: &Opts) -> Option<Analysis> {
@@ -61,7 +66,7 @@ pub fn analyze(trace: &Trace, opts: &Opts) -> Option<Analysis> {
         return None;
     }
     let (from, to) = opts.window.unwrap_or(((first + last) / 2, last));
-    let max_frame = if opts.max_frame_ns == 0 { 2_000_000_000 } else { opts.max_frame_ns };
+    let max_frame = if opts.max_frame_ns == 0 { MAX_FRAME_NS } else { opts.max_frame_ns };
     let gpu_wait_families: Vec<u16> = model.families.iter().filter(|(_, n)| GPU_WAIT_FAMILIES.contains(&n.as_str())).map(|(i, _)| *i).collect();
     let hle_families: Vec<u16> = model.families.iter().filter(|(_, n)| n.starts_with("hle.")).map(|(i, _)| *i).collect();
     let walker = Walker { model: &model, gpu_busy: &opts.gpu_busy, gpu_wait_families: &gpu_wait_families, hle_families: &hle_families };
@@ -106,14 +111,22 @@ pub fn newest_in(dir: &Path) -> Option<PathBuf> {
 /// The lines for a run: the trace at `bin` over the steady window `[from_s, to_s]` (Unix s), joined with
 /// the run's queue timeline text for the GPU's busy time. Empty when there is no usable trace.
 pub fn perf_lines(bin: &Path, from_s: f64, to_s: f64, timeline: &str) -> Vec<String> {
-    let Some(trace) = std::fs::read(bin).ok().and_then(|b| file::parse(&b)) else { return Vec::new() };
+    lines_and_splits(bin, from_s, to_s, timeline, None).0
+}
+
+/// [`perf_lines`], and from the same reading of the trace (it is over 1 GB) the split of every frame presented after
+/// `splits_from` (Unix s), by frame number.
+pub fn lines_and_splits(bin: &Path, from_s: f64, to_s: f64, timeline: &str, splits_from: Option<f64>) -> (Vec<String>, HashMap<u64, Split>) {
+    let Some(trace) = std::fs::read(bin).ok().and_then(|b| file::parse(&b)) else { return Default::default() };
     let to_ns = |s: f64| ((s * 1e6) as i64 - trace.origin_unix_us as i64).max(0) as u64 * 1000;
     let opts = Opts {
         window: Some((to_ns(from_s), to_ns(to_s))),
         gpu_busy: gpu_busy(timeline, trace.origin_unix_us),
         ..Opts::default()
     };
-    match analyze(&trace, &opts) {
+    let analysis = analyze(&trace, &opts);
+    let splits = analysis.as_ref().zip(splits_from).map(|(a, from)| a.splits(&opts.gpu_busy, to_ns(from))).unwrap_or_default();
+    let lines = match analysis {
         Some(a) if !a.frames.is_empty() => {
             let mut lines = a.lines(10);
             lines.extend(mmap::load(bin).map(|c| a.mmap_lines(&c, 8)).unwrap_or_default());
@@ -121,7 +134,8 @@ pub fn perf_lines(bin: &Path, from_s: f64, to_s: f64, timeline: &str) -> Vec<Str
         }
         Some(_) => vec!["perf crit     no whole frame (present to present) inside the steady window".to_owned()],
         None => vec!["perf crit     the trace holds fewer than two presents".to_owned()],
-    }
+    };
+    (lines, splits)
 }
 
 /// GPU busy intervals in trace ns from a queue timeline (empty when it has no GPU marks to join).

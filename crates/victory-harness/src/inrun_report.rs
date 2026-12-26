@@ -8,14 +8,13 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use victory_core::ab::{file::RunData, stats};
 
-use crate::critpath::Cat;
+use crate::critpath::Split;
 
 /// Timer rows kept when neither side says anything: at least this many ms a frame.
 const TIMER_FLOOR_MS: f64 = 0.3;
 const TIMER_ROWS: usize = 12;
 
-/// One frame of the critical path, ms: `[title, hooks, gpu wait, other]`.
-pub type Split = [f64; 4];
+/// The terms of a [`Split`].
 const SPLIT_NAMES: [&str; 4] = ["crit title", "crit hooks", "crit gpu wait", "crit other"];
 
 #[derive(Clone, Debug)]
@@ -154,19 +153,7 @@ fn crit_splits(dir: &Path) -> HashMap<u64, Split> {
     analysis
         .frames
         .iter()
-        .map(|f| {
-            let mut split = Split::default();
-            for ((_, cat), ns) in &f.by {
-                let k = match cat {
-                    Cat::Title | Cat::Hle(_) => 0,
-                    Cat::Hook(_) => 1,
-                    Cat::GpuWait | Cat::GpuBusy | Cat::GpuIdle => 2,
-                    _ => 3,
-                };
-                split[k] += *ns as f64 / 1e6;
-            }
-            (f.frame, split)
-        })
+        .map(|f| (f.frame, crate::critpath::split_of(f)))
         .collect()
 }
 

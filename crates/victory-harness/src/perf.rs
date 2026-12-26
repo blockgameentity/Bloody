@@ -80,6 +80,8 @@ pub struct Perf {
     pub host: Option<crate::perf_host::Host>,
     /// Swap and memory stalls in the steady window (`perf memory`).
     pub memory: Option<crate::perf_memory::Memory>,
+    /// The run in windows of the scene, each valid or void by itself (`perf scene`).
+    pub scene: Option<crate::scene::Track>,
 }
 
 pub struct Inputs<'a> {
@@ -403,6 +405,7 @@ impl Perf {
             out.push(h.line());
         }
         out.extend(self.memory.iter().flat_map(crate::perf_memory::Memory::lines));
+        out.extend(self.scene.iter().flat_map(crate::scene::Track::lines));
         if let Some(q) = &self.queue {
             out.extend(q.lines());
         }
@@ -459,7 +462,7 @@ impl Perf {
             .map(|t| format!("{{\"name\":{},\"tid\":{},\"core_pct\":{:.2},\"ms_frame\":{}}}", json_quoted(&t.name), t.tid, t.core_pct, n(t.ms_frame)))
             .collect();
         format!(
-            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"gpu_blocks_all\":{},\"world_from_s\":{},\"world_via\":{},\"shown_world\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{},\"pacing\":{},\"mode\":{},\"host\":{},\"memory\":{}}}",
+            "{{\"fps_p50\":{},\"fps_low1\":{},\"frame_p99_ms\":{},\"frames\":{},\"ran_s\":{:.1},\"steady_s\":{:.1},\"steady_frames\":{},\"steady_fps\":{},\"gpu_ms_frame\":{},\"gpu_busy_pct\":{},\"gpu_blocks\":{},\"first_lit_s\":{},\"gpu_blocks_all\":{},\"world_from_s\":{},\"world_via\":{},\"shown_world\":{},\"threads\":[{}],\"pipelines\":[{}],\"frame\":{},\"queue\":{},\"pacing\":{},\"mode\":{},\"host\":{},\"memory\":{},\"scene\":{}}}",
             n(self.fps_p50),
             n(self.fps_low1),
             n(self.frame_p99_ms),
@@ -483,7 +486,8 @@ impl Perf {
             self.pacing.as_ref().map(Pacing::json).unwrap_or_default(),
             crate::perf_mode::classify(self).map_or_else(|| "null".to_owned(), |m| m.json()),
             self.host.as_ref().map_or_else(|| "null".to_owned(), crate::perf_host::Host::json),
-            self.memory.as_ref().map_or_else(|| "null".to_owned(), crate::perf_memory::Memory::json)
+            self.memory.as_ref().map_or_else(|| "null".to_owned(), crate::perf_memory::Memory::json),
+            self.scene.as_ref().map_or_else(|| "null".to_owned(), crate::scene::Track::json)
         )
     }
 }

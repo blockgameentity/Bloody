@@ -567,3 +567,12 @@ fn a_recording_without_parts_still_gives_a_row_per_hook() {
     assert!(lines.iter().any(|l| l.contains("job hook list_record.set_pipeline 5.00")), "{lines:#?}");
     assert!(!lines.iter().any(|l| l.contains(" hook   ")), "{lines:#?}");
 }
+
+#[test]
+fn splits_cover_the_frames_outside_the_steady_window_but_no_stall() {
+    let b = B::new().thread(1, "m").present(1, 0, 1).present(1, 100, 2).present(1, 200, 3).present(1, 5_000, 4);
+    let a = analyze(&b.trace, &Opts { window: Some((150 * MS, 10_000 * MS)), ..Opts::default() }).unwrap();
+    let splits = a.splits(&[], 0);
+    assert_eq!((splits.len(), splits[&2], splits[&3]), (2, [100.0, 0.0, 0.0, 0.0], [100.0, 0.0, 0.0, 0.0]));
+    assert_eq!(a.splits(&[], 100 * MS).len(), 1, "frame 2 was presented at the start, not after it");
+}

@@ -83,6 +83,11 @@ impl Footprint {
             for (n, v) in fields {
                 let Some(rest) = n.strip_prefix(&p).and_then(|r| r.strip_suffix(".pss_kb")) else { continue };
                 let Some((class, backing)) = rest.split_once('.') else { continue };
+                // Detail breakdowns (`other_anon_vma.*`, `anon_sig.*`, `anon_top.*`, etc.)
+                // share the `smaps.t<N>.*.*.pss_kb` suffix; only `<class>.<backing>` totals sum to `pss_kb`.
+                if !matches!(class, "wc" | "uc" | "cached" | "other") || backing.contains('.') {
+                    continue;
+                }
                 let bytes = v << 10;
                 match (class, backing) {
                     (_, "memfd_xmem") => f.title_memfd += bytes,
@@ -293,6 +298,57 @@ mod tests {
         let only_budget = vec![("smaps.t20.pss_kb".to_owned(), 1024), ("smaps.t20.usage_device_bytes".to_owned(), 1 << 30)];
         let f = Footprint::from_fields(&only_budget).unwrap();
         assert!(f.lines().join("\n").contains("driver usage figure"));
+    }
+
+    /// Real `smaps.t90.*` counters from `target/loop/w320-paired/counters-1-1.json`:
+    /// `other_anon_vma.*`, `anon_sig.*`, and `anon_top.*` are detail breakdowns and
+    /// must not be added to `rest` on top of the `<class>.<backing>` totals.
+    #[test]
+    fn detail_counters_are_not_added_to_the_totals() {
+        let fields: Vec<(String, u64)> = [
+            ("smaps.t90.pss_kb", 18_799_096),
+            ("smaps.t90.mappings", 46_518),
+            ("smaps.t90.arena_heaps", 13),
+            ("smaps.t90.cached.anon.pss_kb", 1_194_112),
+            ("smaps.t90.cached.memfd_xmem.pss_kb", 2_121_785),
+            ("smaps.t90.other.anon.pss_kb", 5_120_447),
+            ("smaps.t90.other.arena.pss_kb", 217_937),
+            ("smaps.t90.other.file.pss_kb", 508_536),
+            ("smaps.t90.other.heap.pss_kb", 139_244),
+            ("smaps.t90.other.memfd_xmem.pss_kb", 7_004_989),
+            ("smaps.t90.other.mimalloc.pss_kb", 1_540_504),
+            ("smaps.t90.wc.memfd_xmem.pss_kb", 951_541),
+            ("smaps.t90.other_anon_vma.1m_8m.pss_kb", 1_685_740),
+            ("smaps.t90.other_anon_vma.8m_32m.pss_kb", 2_504_388),
+            ("smaps.t90.other_anon_vma.ge32m.pss_kb", 647_452),
+            ("smaps.t90.other_anon_vma.lt1m.pss_kb", 240_132),
+            ("smaps.t90.anon_sig.other.pss_kb", 4_812_596),
+            ("smaps.t90.anon_sig.unreadable.pss_kb", 10_332),
+            ("smaps.t90.anon_sig.zero.pss_kb", 14_652),
+            ("smaps.t90.anon_top.0.pss_kb", 70_476),
+            ("smaps.t90.anon_top.1.pss_kb", 56_092),
+            ("smaps.t90.anon_top.2.pss_kb", 55_876),
+            ("smaps.t90.anon_top.3.pss_kb", 55_844),
+            ("smaps.t90.anon_top.4.pss_kb", 46_312),
+            ("smaps.t90.anon_top.5.pss_kb", 43_644),
+            ("smaps.t90.anon_top.6.pss_kb", 43_116),
+            ("smaps.t90.anon_top.7.pss_kb", 40_068),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let f = Footprint::from_fields(&fields).unwrap();
+        assert_eq!(f.at_s, 90);
+        assert_eq!(f.rest, 0);
+        assert_eq!(f.heap, 139_244 << 10);
+        assert_eq!(f.other_anon, 5_120_447 << 10);
+        assert_eq!(f.arenas, 217_937 << 10);
+        assert_eq!(f.files, 508_536 << 10);
+        let sum = f.title_memfd + f.title_anon + f.other_anon + f.arenas + f.mimalloc + f.files + f.heap + f.rest;
+        assert_eq!(sum >> 10, 18_799_095);
+        assert!(sum <= f.host_pss && f.host_pss - sum <= 1024);
+        let text = f.lines().join("\n");
+        assert!(text.contains(" 0.13 GiB glibc main heap + other"), "{text}");
     }
 }
 

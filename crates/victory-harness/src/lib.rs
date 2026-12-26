@@ -75,6 +75,7 @@ pub mod perf_mode;
 pub mod perf_tail;
 pub mod perf_world;
 pub mod queue_timeline;
+pub mod scene;
 pub mod thread_cpu;
 pub mod picture;
 pub mod picture_diff;

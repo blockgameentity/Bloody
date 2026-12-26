@@ -223,6 +223,9 @@ fn score_lines(
     {
         out.push(line);
     }
+    if let Some(scene) = report.perf.as_ref().and_then(|p| p.scene.as_ref()) {
+        out.extend(crate::scene::vs_lines(prev_dir, scene));
+    }
     out.extend(crate::report_score::vs_lines(prev_json, prev_dir, report));
     out.extend(crate::score_valid::vs_line(prev_json, report));
     if let Some(now) = &report.milestones {
