@@ -552,6 +552,12 @@ pub(crate) fn test_seed_sampled_slot_with(
     guard.get_or_insert_with(FxHashMap::default).entry(resource).or_default().push((plane, u64::from(view_dxgi), slot, mem_key));
 }
 
+/// Whether resource `key` has a slot of either set. A test has no image; this goes with it (`target::made::retire`).
+#[cfg(test)]
+pub(crate) fn test_has_slots(key: usize) -> bool {
+    SLOTS.read().as_ref().is_some_and(|m| m.contains_key(&key)) || super::storage_textures::test_has_slot(key)
+}
+
 /// Seeds a placed texture's cached slot (what [`make_placed_texture`] leaves), for benches.
 #[cfg(test)]
 pub(crate) fn test_seed_placed_slot(addr: u64, desc: &crate::resource::ResourceDesc, first: u32, view_dxgi: u32, slot: u32) {

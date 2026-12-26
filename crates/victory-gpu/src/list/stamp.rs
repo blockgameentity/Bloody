@@ -204,6 +204,10 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     if is_lean_kind && let Some(stamp) = super::stamp_cbv::stamp_parsed(slot_addr, words, heap, lean_view) {
         return stamp;
     }
+    // A resource's texture this thread stamped in an earlier frame (`VICTORY_STAMP_FRAME_KEEP=1`).
+    if let Some(stamp) = super::stamp_frame_keep::stamp(slot_addr, words) {
+        return stamp;
+    }
     struct InvalidateScan;
     impl Drop for InvalidateScan {
         #[inline]
@@ -214,6 +218,8 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
     let _invalidate_scan = InvalidateScan;
     let _stamp = crate::counters::time(crate::counters::Stage::Stamp);
     let mut memo = super::stamp_memo::Fill::begin(words);
+    let before = super::stamp_frame_keep::before(words);
+    let mut bound = None;
     let decode = crate::counters::time(crate::counters::Stage::ViewDecode);
     let decoded = crate::descriptor::live::pinned_view_of_record(words);
     decode.done();
@@ -309,9 +315,11 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             let shape = resolved_shape(false, srv_desc.as_ref().map(|d| &d[..]), desc.as_ref());
             let first = if plane == crate::target::Plane::Default { srv_desc.map_or(0, |d| committed_mip(crate::resource::first_mip(&d), false)) } else { 0 };
             super::table_shared::note_texture(res, true);
+            let epoch = super::stamp_frame_keep::epoch_before(res);
             let slot = crate::pipeline::vulkan::bind_sampled_texture(res, first, plane, view_dxgi, shape);
             retry_binding = slot == 0 && desc.is_some_and(|d| d.vulkan_image().is_ok());
             memo.resource_texture(res, slot);
+            bound = Some(super::stamp_frame_keep::Bound { res, slot, storage: false, epoch });
             encode_tex_slot_for(slot, desc.as_ref(), plane, view_dxgi, shape, ViewUse::Sampled(Some(res)))
         }
         View::Unordered(res, _, uav_desc) if res != 0 && target_host.is_none() => {
@@ -320,8 +328,10 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             let shape = resolved_shape(true, uav_desc.as_ref().map(|d| &d[..]), desc.as_ref());
             let first = uav_desc.map_or(0, |d| committed_mip(uav_first_mip(&d), true));
             super::table_shared::note_texture(res, true);
+            let epoch = super::stamp_frame_keep::epoch_before(res);
             let slot = crate::pipeline::vulkan::bind_storage_texture(res, first, view_dxgi, shape);
             memo.storage_texture(res, slot);
+            bound = Some(super::stamp_frame_keep::Bound { res, slot, storage: true, epoch });
             let enc = encode_tex_slot_for(slot, desc.as_ref(), crate::target::Plane::Default, view_dxgi, shape, ViewUse::Storage);
             let (enc, width) = super::texbuf::apply(res as u64, enc, desc.as_ref(), view_dxgi, dev_addr, first);
             texbuf_width = width;
@@ -454,6 +464,9 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
         }
         if !retry_binding {
             memo.keep(word6, tex_slot, placed_owner);
+            if let Some(bound) = bound.filter(|_| dev_addr == 0 && tag_ok) {
+                super::stamp_frame_keep::learn(before, words, bound, byte_size, word6);
+            }
         }
     }
     note_stamped(slot_addr, dev_addr, byte_size, target_host, since);

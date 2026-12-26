@@ -269,6 +269,11 @@ fn said_storage_bind() -> bool {
 }
 
 #[cfg(test)]
+pub(super) fn test_has_slot(resource: usize) -> bool {
+    STORAGE_SLOTS.read().as_ref().is_some_and(|m| m.contains_key(&resource))
+}
+
+#[cfg(test)]
 pub(crate) fn test_seed_storage_slot(resource: usize, view_dxgi: u32, slot: u32, desc: Option<ResourceDesc>) {
     let mut guard = STORAGE_SLOTS.write();
     let entries = guard.get_or_insert_with(FxHashMap::default).entry(resource).or_default();
