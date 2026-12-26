@@ -1053,3 +1053,10 @@ The ray-tracing replacement shaders belong to the ray-tracing areas.
 | `larp-gpu/src/copyback.rs` `mapped`, `lock_mode`: a read lock of a texture the card writes is answered with a readback buffer filled behind each writing submission; no wait | **ported** (`list/map_readback.rs`, `map_readback/lock.rs`; `VICTORY_MAP_READBACK`, on, `=0` old). Differences: title memory stays the answer until the card has written the texture, and again after a write lock; row pitch is the console's |
 | `apps/larp/src/copyback.rs`: replaced title functions for the water's CPU views and readback items | **open**: these do not come through `Map` |
 | `larp-gpu/src/resource.rs` `target_format`: 86 -> 28, 115 -> 28, 67 -> 10 where the host refuses render target or typed UAV | **ported, off** (`target/stand_in.rs`, `VICTORY_FORMAT_STAND_IN=1`): textures with the unordered-access flag only. The title asks for a UAV of a full-screen format-86 target in every run |
+
+## Killed pixels run on for their quad (2026-12-26)
+
+| vodka (`6a4f304`) | ours |
+|---|---|
+| `larp-shader/src/structure.rs` `live_quad_sources`, `Atom::QuadLive`; `emit/lower.rs` `quad_live`, `quad_blocks`: past an alpha test a lane leaves only when no real pixel of its quad is live; where the quad's lanes may be apart, none leaves | **ported, off** (`VICTORY_QUAD_KILL=1`; `structure/quad_live.rs`, `emitter/quad_kill.rs`). Differences: a program takes the rule only if every store, atomic and valid-mask export past the kill is proved to run under an EXEC made from the live mask, otherwise it stays per lane; `=all` never leaves early (vodka's form on AMD hosts) |
+| `helper_reads_own`: in a pixel program a helper takes its own value for `v_readfirstlane` | not ported, not checked |

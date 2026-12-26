@@ -49,6 +49,8 @@ pub struct Group {
     pub builtins: Vec<(u32, u32)>,
     /// Simulator steps (SPIR-V instructions executed) per invocation.
     pub steps: Vec<u64>,
+    /// Invocations that ended by `OpKill`.
+    pub killed: Vec<bool>,
     /// Calls executed per invocation, by callee id.
     pub callees: Vec<HashMap<u32, u64>>,
 }
@@ -185,6 +187,7 @@ pub(crate) fn run_prepared(p: &Prep, invocations: &[Vec<(u32, Val)>], subgroup: 
         mesh: invs.iter().map(|i| i.mesh).collect(),
         stores: invs.iter().map(|i| i.stores.clone()).collect(),
         steps: invs.iter().map(|i| i.steps).collect(),
+        killed: invs.iter().map(|i| i.killed).collect(),
         callees: invs.iter().map(|i| i.callees.clone()).collect(),
         vars: invs.into_iter().map(|i| i.vars).collect(),
         shared,

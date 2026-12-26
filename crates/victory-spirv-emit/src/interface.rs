@@ -62,7 +62,7 @@ pub struct Interface {
     /// `gl_FragDepth`.
     pub frag_depth: Option<Row>,
     /// `gl_VertexIndex` and the other system values.
-    builtins: HashMap<BuiltIn, Row>,
+    pub(crate) builtins: HashMap<BuiltIn, Row>,
     /// The vertex attributes by `(row, channel)`, each a `vec4` the pipeline
     /// fills from the vertex buffer the title bound.
     attributes: HashMap<(u8, u8), Row>,

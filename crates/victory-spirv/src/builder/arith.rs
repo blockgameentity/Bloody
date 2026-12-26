@@ -234,6 +234,14 @@ impl Builder {
         id
     }
 
+    /// `OpGroupNonUniformQuadSwap`: the value of the quad's other lane in `direction` (a constant:
+    /// 0 across, 1 down, 2 diagonal). Needs `GroupNonUniformQuad`.
+    pub fn group_quad_swap(&mut self, ty: Id, group: Id, value: Id, direction: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(Op::GroupNonUniformQuadSwap, Some(ty), Some(id), &[group.0, value.0, direction.0]);
+        id
+    }
+
     /// `OpGroupNonUniform<op>` with group operation Reduce (0): `op` over the
     /// active invocations of `group`, every lane. `op` is one of the integer
     /// arithmetic or bitwise group opcodes.

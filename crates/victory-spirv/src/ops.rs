@@ -265,6 +265,8 @@ pub enum Op {
     GroupNonUniformShuffleXor = 346,
     /// `OpGroupNonUniformQuadBroadcast`: the value of one lane of the own quad (365).
     GroupNonUniformQuadBroadcast = 365,
+    /// `OpGroupNonUniformQuadSwap`: the value across the own quad, by direction (366).
+    GroupNonUniformQuadSwap = 366,
     /// `OpGroupNonUniform<op>` arithmetic (349-361): a group operation over
     /// the active invocations (`wave_reduce.rs`).
     GroupNonUniformIAdd = 349,

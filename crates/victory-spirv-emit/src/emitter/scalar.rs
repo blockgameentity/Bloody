@@ -37,7 +37,10 @@ impl<'a> Emitter<'a> {
         if name == "s_wqm_b32" || name == "s_wqm_b64" {
             let dst_operand = dst.unwrap_or(victory_shader::gfx10::Operand::Literal(0));
             let dst = super::operands::register_of(dst_operand);
+            // Of a live mask past a kill dead lanes run on from: every lane here (`quad_kill.rs`).
+            let all = victory_shader::structure::quad_live::widened(inst).is_some_and(|v| self.st.quad.live.contains(&v));
             let a = match src.first() {
+                _ if all => b.constant_i32(1),
                 Some(operand) => self.scalar_operand(b, inst, *operand),
                 None => b.constant_i32(0),
             };
@@ -46,6 +49,7 @@ impl<'a> Emitter<'a> {
                 && let Reg::S(code) = dst
             {
                 let hi = match src.first() {
+                    _ if all => a,
                     Some(operand) => self.high_dword(b, inst, *operand),
                     None => b.constant_i32(0),
                 };

@@ -133,7 +133,8 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
             || x == Op::GroupNonUniformBallot as u32
             || x == Op::GroupNonUniformShuffle as u32
             || x == Op::GroupNonUniformShuffleXor as u32
-            || x == Op::GroupNonUniformQuadBroadcast as u32 =>
+            || x == Op::GroupNonUniformQuadBroadcast as u32
+            || x == Op::GroupNonUniformQuadSwap as u32 =>
         {
             OpInfo::res(false, AllIdsFrom(2))
         }

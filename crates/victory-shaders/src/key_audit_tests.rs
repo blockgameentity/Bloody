@@ -126,6 +126,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_OUTPUT",
         "VICTORY_TAA_WIDTH",
         "VICTORY_PYRAMID_4X3",
+        "VICTORY_QUAD_KILL",
     ] {
         assert!(fast.contains(v) && emit.contains(v), "{v} must key both lists");
     }

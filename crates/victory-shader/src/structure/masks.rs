@@ -140,6 +140,15 @@ impl<'a> Lanes<'a> {
             }
             "wqm" => {
                 let a = arg(0, self)?;
+                // Past a kill only quads with a live pixel run on, or all do ([`quad_live`]).
+                if super::quad_live::widened(inst).is_some_and(|v| self.quad.live.contains(&v)) {
+                    return Some(SopMasks {
+                        dst: dst.map(|d| (d, Bool::TRUE)),
+                        exec: exec_out.map(|e| (e, Bool::TRUE)),
+                        derived: true,
+                        scc: Some(Bool::TRUE),
+                    });
+                }
                 let lo = dst.or(exec_out)?.0;
                 let born = self.born(lo);
                 let q = self.b.atom(Atom::Quad(lo), born);

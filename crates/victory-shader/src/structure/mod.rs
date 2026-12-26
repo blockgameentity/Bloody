@@ -54,6 +54,8 @@ pub enum Atom {
     /// wave-wide test of its `s_cbranch_execz` ([`whole_wave`]), the same in
     /// every lane of the wave.
     WaveNone(u32),
+    /// Some lane of the quad is live at the kill that makes this live mask ([`quad_live`]).
+    QuadLive(Value),
 }
 
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
@@ -144,6 +146,8 @@ pub struct Structured {
     /// (EXEC at an `s_cbranch_execz`): [`Atom::WaveNone`] of the block is "no lane of
     /// the whole console wave is in it".
     pub wave_skips: HashMap<usize, Bool>,
+    /// Kills a dead pixel runs on from, for its quad (`VICTORY_QUAD_KILL`; empty without).
+    pub quad: quad_live::Plan,
 }
 
 impl Structured {
@@ -243,9 +247,20 @@ pub fn structure_keeping(program: &Program, no_skip: Vec<bool>) -> Result<Struct
 /// [`mask_skip`] under `no_skip[b]`) that tests a lane mask taken by the whole console wave or
 /// by none of it, as the console does ([`whole_wave::tests_mask`]).
 pub fn structure_plan(program: &Program, no_skip: Vec<bool>, wave_skip: Vec<bool>) -> Result<Structured, ShaderError> {
+    structure_kills(program, no_skip, wave_skip, quad_live::Plan::default())
+}
+
+/// [`structure_plan`] with the lanes of a quad going on past the kills of `quad` ([`quad_live`]).
+pub fn structure_kills(
+    program: &Program,
+    no_skip: Vec<bool>,
+    wave_skip: Vec<bool>,
+    quad: quad_live::Plan,
+) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     l.skip_free = no_skip;
     l.wave_skip = wave_skip;
+    l.quad = quad;
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
@@ -259,6 +274,7 @@ pub fn structure_plan(program: &Program, no_skip: Vec<bool>, wave_skip: Vec<bool
 }
 mod bools;
 mod conds;
+pub mod quad_live;
 pub mod stale;
 pub mod wave;
 pub mod whole_wave;
@@ -313,6 +329,8 @@ struct Lanes<'a> {
     wave_skip: Vec<bool>,
     /// The mask each such block's branch tests.
     wave_execs: Vec<Option<Bool>>,
+    /// The kills lanes run on from.
+    quad: quad_live::Plan,
 }
 
 /// A mask join taken as `value` in every lane that reaches `block`: each

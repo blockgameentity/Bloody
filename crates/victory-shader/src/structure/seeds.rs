@@ -47,6 +47,7 @@ impl<'a> Lanes<'a> {
             skip_free: Vec::new(),
             wave_skip: Vec::new(),
             wave_execs: vec![None; blocks.len()],
+            quad: super::quad_live::Plan::default(),
         })
     }
 
@@ -114,7 +115,14 @@ impl<'a> Lanes<'a> {
             {
                 let skip = super::mask_skip(p, b);
                 let enter = self.skip_free.get(b).copied().unwrap_or(false);
-                let when = if enter && skip {
+                let when = if let Some(&kill) = self.quad.kills.get(&b) {
+                    // The branch is the quad's, not the lane's own bit: nothing is learnt of that.
+                    let stay = match kill.exit {
+                        super::quad_live::Exit::Ask => self.b.atom(Atom::QuadLive(kill.live), n),
+                        super::quad_live::Exit::GoOn => Bool::TRUE,
+                    };
+                    if last.name() == "s_cbranch_scc1" { stay } else { self.b.not(stay) }
+                } else if enter && skip {
                     Bool::FALSE
                 } else if enter && super::far_skip(p, b) {
                     Bool::TRUE
@@ -239,6 +247,7 @@ impl<'a> Lanes<'a> {
             active: self.active,
             wave_skips: self.wave_execs.iter().enumerate().filter_map(|(b, e)| Some((b, (*e)?))).collect(),
             bools: self.b,
+            quad: self.quad,
             exits,
             guards,
             reach: cond.to_vec(),

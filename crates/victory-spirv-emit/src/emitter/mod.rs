@@ -236,6 +236,9 @@ mod lane_uniform;
 mod wave_reduce;
 mod wave_scan;
 pub mod whole_wave;
+pub mod quad_kill;
+#[cfg(test)]
+mod tests_quad_kill;
 pub mod split_hazard;
 mod split_uniform;
 mod scalar_uniform;
@@ -861,6 +864,8 @@ pub(crate) struct Emitter<'a> {
     pub(crate) wave_scan: wave_scan::WaveScan,
     /// `Atom::WaveNone` of each block, once its branch made it ([`whole_wave`]).
     pub(crate) wave_none: HashMap<usize, Id>,
+    /// `Atom::QuadLive` of each kill ([`quad_kill`]).
+    pub(crate) quad_live: HashMap<Value, Id>,
     /// Constant-shape cross-lane reads as their own subgroup operation ([`lane_native`]).
     pub(crate) lane_native_on: bool,
     /// Lane reads into SGPRs run outside their lane guard ([`scalar_uniform`]).
@@ -1077,6 +1082,7 @@ impl<'a> Emitter<'a> {
             wave_reduce,
             wave_scan,
             wave_none: HashMap::default(),
+            quad_live: HashMap::default(),
             lane_native_on: lane_native::enabled(),
             sgpr_uniform: scalar_uniform::enabled(),
             pure_shadow: HashMap::default(),
@@ -1446,6 +1452,7 @@ impl<'a> Emitter<'a> {
         };
         self.declare_atomics(module);
         self.interface = Interface::build(module, stage, self.io, &self.program.io);
+        quad_kill::declare(module, &mut self.interface, self.st);
         // One block dword per root parameter: the value *is* the address of
         // what the parameter describes, which is what makes a console
         // shader's root signature one host descriptor.

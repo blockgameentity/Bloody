@@ -127,7 +127,8 @@ pub(crate) fn exact_structure(program: &NativeProgram, p: &Program, _io: &Io) ->
     let settle = |st| if super::whole_wave::enabled() { fresh_scalars(program, p, st) } else { st };
     let st = settle(st);
     let st = super::barrier_no_skip::retry(program, p, &st, settle).unwrap_or(st);
-    Ok(super::lds_no_skip::retry(program, p, &st, settle).unwrap_or(st))
+    let st = super::lds_no_skip::retry(program, p, &st, settle).unwrap_or(st);
+    Ok(super::quad_kill::structured(program, p, st))
 }
 
 /// `st` with the regions entered by every lane whose scalar writes a lane that skipped them goes on

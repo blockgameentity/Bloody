@@ -105,7 +105,7 @@ impl Guards {
             .iter()
             .filter_map(|atom| match *atom {
                 Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Opaque(v) => Some(v),
-                Atom::Quad(_) | Atom::Constant(_) | Atom::WaveNone(_) => None,
+                Atom::Quad(_) | Atom::QuadLive(_) | Atom::Constant(_) | Atom::WaveNone(_) => None,
             })
             .collect();
         Guards {

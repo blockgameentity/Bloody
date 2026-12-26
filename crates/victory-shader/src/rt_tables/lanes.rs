@@ -28,7 +28,7 @@ use crate::structure::{Atom, Bool, Bools};
 /// The value an atom is the lane's bit of.
 fn value_of(atom: Atom) -> Option<Value> {
     match atom {
-        Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::Opaque(v) => Some(v),
+        Atom::Lane(v) | Atom::Uniform(v) | Atom::Phi(v) | Atom::Quad(v) | Atom::QuadLive(v) | Atom::Opaque(v) => Some(v),
         Atom::Constant(_) | Atom::WaveNone(_) => None,
     }
 }

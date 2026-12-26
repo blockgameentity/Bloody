@@ -34,6 +34,8 @@ pub(crate) struct Inv {
     pub undefined: std::collections::HashSet<u32>,
     /// The host subgroup this invocation is in (poisoned values differ by it).
     pub sg: usize,
+    /// It ended by `OpKill`.
+    pub killed: bool,
     /// Ray queries initialized, by their variable.
     pub queries: HashMap<u32, super::rayq::Query>,
 }
@@ -136,6 +138,7 @@ impl Inv {
             index: 0,
             undefined: p.vars.keys().filter(|v| !p.shared(**v) && !p.defined.contains(*v) && !builtins.iter().any(|b| p.builtins.iter().any(|(id, n)| id == *v && *n == b.0))).copied().collect(),
             sg: 0,
+            killed: false,
             queries: HashMap::new(),
         }
     }
@@ -245,6 +248,10 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             (inv.pc, inv.prev, inv.current) = (back, pr, cu);
         }
         56 | 253 => return Event::End,
+        252 => {
+            inv.killed = true;
+            return Event::End;
+        }
         120 => {
             let address = match inv.get(o[2]) {
                 Val::Long(a) => a,

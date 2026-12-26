@@ -98,6 +98,8 @@ mod undef_census;
 mod scalar_census_archive;
 mod whole_wave_census;
 mod whole_wave_ab;
+mod pixel_digest;
+mod quad_kill_census;
 mod tests_carry_mask;
 mod mask_write_census;
 mod lane_bits_census;

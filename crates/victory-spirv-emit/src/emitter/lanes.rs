@@ -97,6 +97,11 @@ impl<'a> Emitter<'a> {
                 let var = self.wave_none_var(b, block as usize);
                 Some(self.load_bool_var(b, var))
             }
+            // Some lane of the quad live at a kill, asked at its branch (`quad_kill.rs`).
+            Atom::QuadLive(live) => {
+                let var = self.quad_live_var(b, live);
+                Some(self.load_bool_var(b, var))
+            }
             // A constant lane set (`s_mov_b32 exec_lo, 0xffff0000`): the
             // console lane's own bit of it.
             Atom::Constant(mask) => {
