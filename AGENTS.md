@@ -558,10 +558,15 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Compaction interrupts every core 1-4 million times a second (2026-12-26, measured beside w366).** The kernel tries to move the title's pages, which the driver has pinned: ~14
   interrupts a try, about a fifth of each recording thread's time. `VICTORY_NO_THP=1` (off, runtime, no warm, never loaded; `--ab-switches` knows it): no huge pages for the process, so its faults no longer ask for compaction.
   Read `pages/s could not be moved | M TLB interrupts/s` at the end of `perf memory`. `docs/status/tlb-shootdowns-2026-12-26.md`.
-- **`VICTORY_HOST_SLIM=1` (2026-12-26, off, runtime, no warm, CPU-proved only, never loaded): four cuts of our own host memory, no answer changes.** Each has its own variable that wins (`=0`/`=1`):
+- **`VICTORY_HOST_SLIM=1` (2026-12-26, off, runtime, no warm, CPU-proved only, never loaded): five cuts of our own host memory, no answer changes.** Each has its own variable that wins (`=0`/`=1`):
   `VICTORY_VIEW_NUMBERS` (views table keeps each shape once; read `views.{shapes,index_bytes}`: the map is ~970 MiB at the 4,194,304 shapes a half hour of play reaches, the slim index ~72),
   `VICTORY_SHADER_BORROW` (stream pipelines' containers read from the kept file; `shader_bytes.{owned_bytes,borrowed_bytes}`, counted with it off too), `VICTORY_CRIT_RING_LAZY` (`critpath.ring_bytes`, ~53 MiB
   of the standard load) and `VICTORY_TABLE_STORE_SMALL` (24 MiB for the 96 MiB array while `VICTORY_TABLE_RECENT` is on; `table_store.used`, `table_store.evicted` must stay near 0).
+  Fifth: `VICTORY_SCRATCH_POOL` (tile upload buffers in one pool of `VICTORY_SCRATCH_POOL_MIB`, 32, instead of four of up to 16 MiB a thread: 112-118 MiB in w361;
+  `phys.scratch.{held_bytes,held_peak_bytes,made_bytes}`, counted with it off too).
+- **mimalloc's "rss" is not memory (2026-12-26).** On Linux it is its commit counter, which a purge never lowers (w361: 4,351 MiB against 1,445 in smaps). Read `smaps.t<N>.other.mimalloc.{pss_kb,swap_kb}`; every
+  smaps class has `swap_kb` now, and PSS alone shrinks when the machine swaps. `VICTORY_MI_STATS=1` or `VICTORY_HEAP_SAMPLE=256` logs `heap-walk split` every 10 s: live, never touched, free inside held
+  pages, outside pages, abandoned; `heap-sample` lines carry `res_mib` (what the kernel holds of a site's blocks).
 - **Filled root tables have a small array of their own (2026-12-26, `VICTORY_TABLE_RECENT`, default on, runtime, no warm, CPU-proved only; `=0` = the 96 MiB array).** w335: 16M look-ups of
   tables the title had just filled read four cold lines each to find nothing. Read `list_record.other.root_argument.stamp`, `table_store.recent_evicted` and `table_shared.{hit,fill_hit}` (hits must not
   fall: a lost entry is a stamp made again). `_LOG2` = 15 (32,768 entries). `VICTORY_TABLE_SLOT_SKIP=1` and `VICTORY_TABLE_REFILL_SAME=1` turn it off.

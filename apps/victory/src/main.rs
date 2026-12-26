@@ -19,6 +19,8 @@ mod descriptions;
 mod frames;
 #[cfg(target_os = "linux")]
 mod heap_arena;
+#[cfg(all(test, target_os = "linux", not(feature = "alloc-probe")))]
+mod heap_walk_live;
 mod hud;
 mod inspect;
 mod keybinds_ui;
