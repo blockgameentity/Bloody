@@ -177,6 +177,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       no more dark squares on car doors; about 0 ms a frame in sum). `VICTORY_BARRIER_CLOSED=1` (off) also sends nine programs with an `s_barrier` to the per-lane state machine: +1.0 ms. `VICTORY_MASK_LANE_BITS` (default on) handles EXEC halves written from
       registers and 64-bit constants whose dwords differ.
     - `VICTORY_LANE_FF1_REUSE`, `VICTORY_LANE_UNIFORM`, `VICTORY_INLOOP_RESOLVE_LCA` = `auto` (2026-12-26, off; nothing left to save in 3971f541 and 8301c3da since `VICTORY_LDS_NO_SKIP` is on): on only in programs where one
+    - `VICTORY_WRITELANE_NO_EXEC` (default on 2026-12-26, CPU-proved only, needs a warm; `=0` = old): `v_writelane_b32` writes its lane whatever EXEC holds (RDNA2 ISA). `e0679769` and
+      `2cb99cc6` (ptfx `CS_FarScatter_*`) spilled a mask with it under a narrow EXEC, read 0 back and lost every store of such a group.
       exchanged wave mask answers three or more later ones: 8 of 1,021 compute programs, 39 barriers fewer. `docs/status/lane-auto-2026-12-26.md`.
     - `VICTORY_LANE_EXACT_WAVES`: the exact plan for k x 64-thread groups (tiled shadow writers).
     - `VICTORY_LDS_BARRIER_UNIFORM`.

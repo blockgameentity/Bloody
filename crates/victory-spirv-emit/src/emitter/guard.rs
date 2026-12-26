@@ -83,6 +83,14 @@ pub(crate) fn mask_compare(inst: &Inst) -> bool {
         && std::env::var("VICTORY_CMP_MASK_ZERO").map_or(true, |v| v != "0")
 }
 
+/// `v_writelane_b32`: "Write value into one lane [...] Ignores exec mask." (RDNA2 ISA, VOP3 opcode 865). Under an
+/// `if (guard)` a lane outside EXEC did not store the SGPR it spills, which each lane keeps for itself: `ptfx_CS_FarScatter*`
+/// spill the EXEC to come back to where every lane is off, came back to 0 and lost the group's stores.
+/// `VICTORY_WRITELANE_NO_EXEC=0` keeps the guarded form.
+pub(crate) fn ignores_exec(inst: &Inst) -> bool {
+    inst.name() == "v_writelane_b32" && super::switch::default_on("VICTORY_WRITELANE_NO_EXEC")
+}
+
 /// The lane-mask register of a VOP3b carry-out (`v_add_co_u32`, `v_sub_co_u32`,
 /// `v_subrev_co_u32`, the `_co_ci_u32` forms, `v_mad_u64_u32` / `v_mad_i64_i32`), the one
 /// register its per-lane bit goes to (`valu_more.rs::store_carry`). The console writes that mask
@@ -182,6 +190,7 @@ impl<'a> Emitter<'a> {
             .and_then(|g| g.get(at))
             .copied()
             .flatten();
+        let guard = guard.filter(|_| !ignores_exec(inst));
         // A collective instruction (a lane read, the first active lane, a
         // mask's prefix count) needs *every* invocation of its console wave,
         // masked off or not: the owner of a lane the program reads publishes

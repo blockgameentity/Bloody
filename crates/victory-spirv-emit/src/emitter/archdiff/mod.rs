@@ -160,6 +160,7 @@ mod tests_mask_words;
 mod tests_lightatlas_pre;
 mod tests_readfirst_mov;
 mod tests_movrel;
+mod tests_writelane;
 mod tests_switch_census;
 mod tests_sampler_heap;
 mod tests_untagged_probe;
