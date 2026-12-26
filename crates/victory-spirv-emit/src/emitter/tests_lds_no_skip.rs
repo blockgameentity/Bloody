@@ -28,7 +28,7 @@ const DS_ADD_V1_V4: [u32; 2] = [0xD800_0000, 0x0000_0401];
 const DS_READ_V3_V1: [u32; 2] = [0xD800_0000 | 0x36 << 18, 0x0300_0001];
 const V_READFIRSTLANE_S2_V0: u32 = 0x7E04_0500;
 
-fn program(words: &[u32], threads: [u32; 3]) -> NativeProgram {
+pub(super) fn program(words: &[u32], threads: [u32; 3]) -> NativeProgram {
     NativeProgram {
         float_mode: None,
         stage: HwStage::Cs,
@@ -73,7 +73,7 @@ fn set(on: bool) {
     unsafe { std::env::set_var("VICTORY_LDS_NO_SKIP", if on { "1" } else { "0" }) };
 }
 
-fn module(p: &NativeProgram, on: bool) -> Vec<u8> {
+pub(super) fn module(p: &NativeProgram, on: bool) -> Vec<u8> {
     set(on);
     let spirv = crate::driver::translate_program(p).expect("translates").spirv;
     if let Some(e) = validate(&spirv) {
@@ -83,7 +83,7 @@ fn module(p: &NativeProgram, on: bool) -> Vec<u8> {
 }
 
 /// `v3` of each of the 64 invocations, one host subgroup after the other, and the simulator's notes.
-fn sums(p: &NativeProgram, on: bool, host: u32) -> (Vec<u32>, Vec<String>) {
+pub(super) fn sums(p: &NativeProgram, on: bool, host: u32) -> (Vec<u32>, Vec<String>) {
     sums_in(p, on, host, 0)
 }
 
@@ -284,7 +284,7 @@ fn planned(p: &NativeProgram) -> (ir::Program, Structured) {
 }
 
 /// Notes of barriers some invocations miss, or at which they wait apart (races are not asked about here).
-fn missed(notes: &[String]) -> Vec<&String> {
+pub(super) fn missed(notes: &[String]) -> Vec<&String> {
     notes.iter().filter(|n| n.starts_with("barrier")).collect()
 }
 

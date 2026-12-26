@@ -397,26 +397,38 @@ impl<'a> Emitter<'a> {
     /// (immediately after `close_guard`, before any new guard opens or before
     /// an unguarded instruction executes).
     pub(crate) fn lds_barrier_before_inst(&mut self, b: &mut Builder, block: usize, inst: &Inst) {
+        if self.lds_barrier_due(block, inst) {
+            self.emit_workgroup_lds_barrier(b);
+            self.lds_plan.phase = LdsPhase::Clean;
+            self.lds_plan.guard_closed_since_write = false;
+        }
+    }
+
+    /// Whether the open lane guard has to be closed before `inst`, which runs under the same guard: a
+    /// barrier is due between them (`VICTORY_LDS_NO_SKIP`; without it the phases of one guard race).
+    /// `CS_TemporalResolve1_Alpha` (d2c255927b75aa6f): lane 0's `ds_write`, then a `ds_or` that finds
+    /// its guard open.
+    pub(crate) fn lds_barrier_splits_guard(&self, block: usize, inst: &Inst) -> bool {
+        self.lds_barrier_due(block, inst) && super::lds_no_skip::enabled()
+    }
+
+    /// Whether `inst` starts a new LDS phase in a block where a barrier may stand.
+    fn lds_barrier_due(&self, block: usize, inst: &Inst) -> bool {
         if !self.lds_plan.active
             || !self.lds_plan.uniform_blocks[block]
             || (self.machine.is_some() && block > 0)
         {
-            return;
+            return false;
         }
         let Some(acc) = lds_access(inst) else {
-            return;
+            return false;
         };
-        let need = match (self.lds_plan.phase, acc) {
+        match (self.lds_plan.phase, acc) {
             (LdsPhase::Clean, _) => false,
             (LdsPhase::DirtyWrite, LdsAccess::Read | LdsAccess::Atomic) => true,
             (LdsPhase::DirtyWrite, LdsAccess::PlainWrite) => self.lds_plan.guard_closed_since_write,
             (LdsPhase::DirtyAtomic, LdsAccess::Read | LdsAccess::PlainWrite) => true,
             (LdsPhase::DirtyAtomic, LdsAccess::Atomic) => false,
-        };
-        if need {
-            self.emit_workgroup_lds_barrier(b);
-            self.lds_plan.phase = LdsPhase::Clean;
-            self.lds_plan.guard_closed_since_write = false;
         }
     }
 

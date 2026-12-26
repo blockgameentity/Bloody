@@ -242,7 +242,11 @@ impl<'a> Emitter<'a> {
             Fields::Valu(_) if inst.lane_free => Shape::Select,
             _ => Shape::Branch,
         };
-        if matches!(shape, Shape::Branch) && self.guards.open.is_some_and(|(g, _)| g == guard) {
+        // Not when an LDS barrier is due here: it goes between two selections, never inside one.
+        if matches!(shape, Shape::Branch)
+            && self.guards.open.is_some_and(|(g, _)| g == guard)
+            && !self.lds_barrier_splits_guard(i, inst)
+        {
             self.instruction(b, inst);
             self.lds_barrier_after_inst(i, inst);
             return;
