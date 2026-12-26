@@ -224,13 +224,13 @@ fn enhanced_read_smallvec_matches_vec_drop_split_begins() {
         let ref_mem = victory_vulkan::command::enhanced_memory_barrier(&ref_raw);
         match (read.memory, ref_mem) {
             (list::EnhancedMemory::None, None) => {}
-            (list::EnhancedMemory::One(a), Some(b)) => {
+            (list::EnhancedMemory::One { barrier: a, .. }, Some(b)) => {
                 assert_eq!(format!("{a:?}"), format!("{b:?}"));
             }
             (other, expected) => {
                 let got = match other {
                     list::EnhancedMemory::None => "None",
-                    list::EnhancedMemory::One(_) => "One(..)",
+                    list::EnhancedMemory::One { .. } => "One(..)",
                     list::EnhancedMemory::Full => "Full",
                 };
                 panic!("enhanced_read mismatch: got {got}, expected {expected:?}");
