@@ -195,6 +195,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       invocation runs together: water foam `b8f16acb`), `VICTORY_SDWA_SOURCES` (`v_mul_u32_u24`, `v_cmp_class_f32` ignored their SDWA selection: hair strands),
       `VICTORY_WAVE_REDUCE_SMALL` (a wave64 reduction in a group of at most 32 threads: `5f7acb70`), `VICTORY_UNSET_SGPR` (a phi with an SGPR nothing ever set lost the
       root table and with it the stores behind it: `CS_Alpha_Schedule` `667cc1a5`, light probes).
+    - No switch (2026-12-26, CPU-proved only, needs a warm): in a wave64 compute program on a 32-lane host an SGPR (or SCC) the hardware does not load, read before it is written, starts as 0
+      (`emitter/unset_words.rs`). Each half had its own leftover word, and a loop bounded by one hung in its barrier. `sim::with_poison` shows such a hang on the CPU.
     - `VICTORY_LANE_FF1_REUSE`, `VICTORY_LANE_UNIFORM`, `VICTORY_INLOOP_RESOLVE_LCA` = `auto` (2026-12-26, off; nothing left to save in 3971f541 and 8301c3da since `VICTORY_LDS_NO_SKIP` is on): on only in programs where one
       exchanged wave mask answers three or more later ones: 8 of 1,021 compute programs, 39 barriers fewer. `docs/status/lane-auto-2026-12-26.md`.
     - `VICTORY_LANE_EXACT_WAVES`: the exact plan for k x 64-thread groups (tiled shadow writers).

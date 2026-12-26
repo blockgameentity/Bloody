@@ -144,7 +144,7 @@ impl<'a> Emitter<'a> {
             Reg::Scc => self.types.bool_,
             _ => self.types.i32_,
         };
-        let zero = (self.lane_free_dsts.contains(&reg)).then(|| b.constant_i32(0));
+        let zero = self.start_word(b, reg);
         let id = self.new_variable_init(b, ty, zero);
         self.vars.insert(reg, id);
         id

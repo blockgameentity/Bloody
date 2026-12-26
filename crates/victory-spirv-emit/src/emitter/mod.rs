@@ -245,6 +245,7 @@ pub(crate) mod lane_ff1_reuse;
 mod lane_uniform;
 mod wave_reduce;
 mod wave_scan;
+mod unset_words;
 mod wave_small;
 pub mod whole_wave;
 pub mod quad_kill;
@@ -439,6 +440,8 @@ mod tests_barrier_closed;
 mod tests_barrier_no_skip;
 #[cfg(test)]
 mod tests_lds_barrier;
+#[cfg(test)]
+mod tests_lds_loops;
 #[cfg(test)]
 mod tests_lds_first;
 #[cfg(test)]
@@ -891,9 +894,9 @@ pub(crate) struct Emitter<'a> {
     pub(crate) pure_shadow: HashMap<Value, Id>,
     /// The instruction being emitted is part of a lane-free chain: operands read the shadows.
     pub(crate) raw_mode: bool,
-    /// Vector registers some lane-free chain instruction writes: they start as 0, so the old word a
-    /// chain instruction selects away in a masked lane is never an undefined read.
-    pub(crate) lane_free_dsts: std::collections::HashSet<Reg>,
+    /// Registers that start as 0 (`unset_words`): the vector ones a lane-free chain writes, so the old word a
+    /// chain instruction selects away in a masked lane is never an undefined read, and unset scalars.
+    pub(crate) starts_zero: std::collections::HashSet<Reg>,
     /// Whether `GroupNonUniformQuad` was declared.
     pub(crate) quad_cap: bool,
     /// Quad broadcasts of `ds_swizzle_b32` in pixel programs ([`quad_swizzle`], opt-in).
@@ -1105,7 +1108,7 @@ impl<'a> Emitter<'a> {
             sgpr_uniform: scalar_uniform::enabled(),
             pure_shadow: HashMap::default(),
             raw_mode: false,
-            lane_free_dsts: lane_free::dsts(ir),
+            starts_zero: unset_words::starts_zero(program, ir, host_lanes),
             quad_cap: false,
             quad_swizzle: quad_swizzle::QuadSwizzle::plan(program.stage, st),
         }
@@ -1775,7 +1778,7 @@ impl<'a> Emitter<'a> {
                 Reg::Scc => self.types.bool_,
                 _ => self.types.i32_,
             };
-            let zero = self.lane_free_dsts.contains(&reg).then(|| b.constant_i32(0));
+            let zero = self.start_word(b, reg);
             let var = self.new_variable_init(b, ty, zero);
             self.vars.insert(reg, var);
         }

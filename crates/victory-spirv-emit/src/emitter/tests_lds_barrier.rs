@@ -20,7 +20,7 @@ use super::tests::{count, validate};
 /// Mutex serializing tests that mutate global `host_max_wave`.
 static WAVE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-fn with_host_wave<T>(wave: u32, f: impl FnOnce() -> T) -> T {
+pub(super) fn with_host_wave<T>(wave: u32, f: impl FnOnce() -> T) -> T {
     let _guard = WAVE_LOCK.lock();
     let prev = victory_shader::emit::host_max_wave();
     victory_shader::emit::set_host_max_wave(wave);
@@ -44,7 +44,7 @@ const DS_READ_B32: u32 = 0x36;
 /// `COMPUTE_PGM_RSRC2`: thread id x in `v0`.
 const RSRC2: u32 = 1 << 11;
 
-fn make_cs(words: &[u32], threads: [u32; 3], wave64: bool) -> NativeProgram {
+pub(super) fn make_cs(words: &[u32], threads: [u32; 3], wave64: bool) -> NativeProgram {
     NativeProgram {
         float_mode: None,
         stage: HwStage::Cs,
@@ -394,7 +394,7 @@ fn tile_rule_only() {
 
 /// One block writes a shared tile. A self-loop reads it twice, then the
 /// outer latch either starts a fresh tile or returns.
-fn tiled_loop() -> Vec<u32> {
+pub(super) fn tiled_loop() -> Vec<u32> {
     let mut w = vec![
         0x3402_0282, // 0: v_lshlrev_b32 v1, 2, v0
         0xBE84_0380, // 1: s_mov_b32 s4, 0
@@ -414,7 +414,7 @@ fn tiled_loop() -> Vec<u32> {
     w
 }
 
-fn tile_barriers(code: &[u32], group: [u32; 3], host: u32) -> usize {
+pub(super) fn tile_barriers(code: &[u32], group: [u32; 3], host: u32) -> usize {
     let t = with_host_wave(host, || crate::driver::translate_program(&make_cs(code, group, true)).unwrap());
     assert_eq!(validate(&t.spirv), None);
     count(&t.spirv, Op::ControlBarrier)
@@ -526,25 +526,4 @@ fn disabling_tile_sync_reproduces_the_original_emission() {
     let n = tile_barriers(&tiled_loop(), [8, 8, 1], 32);
     unsafe { std::env::remove_var("VICTORY_LDS_TILE_LOOP") };
     assert_eq!(n, 0);
-}
-
-/// The shapes the tile rule refuses, with `VICTORY_LDS_LOOP_BARRIERS` at its default: a barrier only in a loop the
-/// whole workgroup goes round together, never in one bounded by a word lanes may disagree on (s26).
-#[test]
-fn other_loops_get_barriers_every_lane_meets() {
-    let unknown = |at: usize| {
-        let mut words = tiled_loop();
-        words[at] = (words[at] & !0xff00) | 0x1a00;
-        words
-    };
-    assert_eq!(tile_barriers(&unknown(11), [8, 8, 1], 32), 0, "the outer loop's trips differ");
-    // The inner loop's trips differ: the barriers are the outer loop's, around it.
-    let program = make_cs(&unknown(8), [8, 8, 1], true);
-    let t = with_host_wave(32, || crate::driver::translate_program(&program).unwrap());
-    let insts = parse(&t.spirv).unwrap();
-    let positions = |op: Op| (0..insts.len()).filter(|&i| insts[i].op == op as u32).collect::<Vec<_>>();
-    let (barriers, loops) = (positions(Op::ControlBarrier), positions(Op::LoopMerge));
-    let merge = |at: usize| positions(Op::Label).into_iter().find(|&l| insts[l].operands[0] == insts[at].operands[0]).unwrap();
-    assert_eq!((barriers.len(), loops.len()), (2, 2));
-    assert!(barriers.iter().all(|&b| !(loops[1]..merge(loops[1])).contains(&b)), "{barriers:?} {loops:?}");
 }
