@@ -88,7 +88,7 @@ impl Lane {
         }
     }
 
-    /// Workers per lane (foreground total = 22 == `COMPILE_WORKER_CAP`, the link lane's 2 included).
+    /// Workers per lane (foreground default total = 22 == `COMPILE_WORKER_CAP`, the link lane's 2 included).
     pub(super) fn workers(self) -> usize {
         let key = match self {
             Lane::FastGraphics => "fast",
@@ -103,12 +103,28 @@ impl Lane {
             Lane::Link => "link",
         };
         super::async_workers::configured(key).unwrap_or_else(|| {
-            let base = self.default_workers();
-            match self {
-                Lane::FastGraphics | Lane::Graphics | Lane::Compute => super::async_workers::scaled(base),
-                _ => base,
+            if self.scales_with_cores() {
+                super::async_workers::scaled(self.default_workers())
+            } else {
+                self.default_workers()
             }
         })
+    }
+
+    pub(super) fn scales_with_cores(self) -> bool {
+        // Cached-link bursts (e.g. 64 PS_TiledWeathering links in 2 ms) queue behind 2 workers
+        // and drop frames even with parts ready; scale Link like the small-job lanes.
+        matches!(self, Lane::FastGraphics | Lane::Graphics | Lane::Compute | Lane::Link)
+    }
+
+    #[cfg(test)]
+    pub(super) fn workers_for(self, cores: usize, available_mib: Option<u64>, scale: bool) -> usize {
+        let base = self.default_workers();
+        if scale && self.scales_with_cores() {
+            super::async_workers::scaled_for(base, cores, available_mib)
+        } else {
+            base
+        }
     }
 
     fn default_workers(self) -> usize {

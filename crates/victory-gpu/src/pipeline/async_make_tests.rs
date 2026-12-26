@@ -142,6 +142,14 @@ fn a_link_runs_while_every_fast_worker_is_busy() {
     assert!(is_foreground(Lane::Link), "a waiting bind counts the link lane as busy work");
 }
 
+#[test]
+fn link_lane_scales_with_cores() {
+    assert_eq!(Lane::Link.workers_for(28, Some(20_000), true), 4);
+    assert_eq!(Lane::Link.workers_for(28, Some(20_000), false), 2);
+    assert_eq!(Lane::Link.workers_for(4, Some(20_000), true), 2);
+    assert_eq!(Lane::Link.workers_for(28, Some(8_000), true), 2);
+}
+
 /// Cheap (store-hit) builds queued on a lane whose workers are all busy are taken by the idle
 /// workers of other lanes (`lane_borrow`), woken by the push that made the backlog.
 #[test]
@@ -214,7 +222,7 @@ fn note_frame_ms_tracks_rolling_p99_and_warm_lane_executes() {
 #[test]
 fn graphics_lane_routing_splits_fast_medium_and_giant_spirv() {
     let _serial = crate::test_serial::lock();
-    // The base counts (`workers()` scales three lanes with the cores, `async_workers::scaled`).
+    // The base counts (`workers()` scales four lanes with the cores, `async_workers::scaled`).
     assert_eq!(Lane::FastGraphics.default_workers(), 3);
     assert_eq!(Lane::Lighting.default_workers(), 2);
     assert_eq!(Lane::Graphics.default_workers(), 3);
