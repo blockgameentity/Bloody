@@ -19,6 +19,7 @@ use victory_vulkan::pipeline::Pipeline;
 use victory_vulkan::stream::Command;
 
 use super::Shader;
+use super::compute_fold::Siblings;
 #[path = "compute_inline.rs"]
 mod compute_inline;
 
@@ -123,7 +124,7 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
         }
         return if bound { slot.command() } else { None };
     }
-    slot.get_or_init_command(|| match make(shaders, shader, None) {
+    slot.get_or_init_command(|| match make(shaders, shader, None, Siblings::AsSet) {
         Built::Done(made, store_backed) => (made, store_backed),
         Built::Requeue(..) => (None, false),
     })
@@ -153,7 +154,7 @@ pub(super) fn warm(shaders: Vec<Arc<Shader>>) -> bool {
     let Some(shader) = shaders.iter().find(|s| s.stage == "compute") else {
         return false;
     };
-    matches!(make(&shaders, shader, None), Built::Done(Some(_), _))
+    matches!(make(&shaders, shader, None, Siblings::Eager), Built::Done(Some(_), _))
 }
 
 /// `stage:hash(name)` for logs (`VICTORY_SHADER_STATS`).
@@ -233,7 +234,7 @@ fn build(slot: Made, shaders: Vec<Arc<Shader>>, lane: Option<super::async_make::
         set_refused: { let s = Arc::clone(&slot); move || s.set_refused_if_empty() },
     };
     let began = std::time::Instant::now();
-    let built = make(&shaders, shader, lane);
+    let built = make(&shaders, shader, lane, Siblings::AsSet);
     super::waits::worked(super::waits::id_of(&slot), began.elapsed());
     match built {
         Built::Done(made, store_backed) => {
@@ -407,6 +408,7 @@ fn make(
     shaders: &[Arc<Shader>],
     shader: &Shader,
     lane: Option<super::async_make::Lane>,
+    siblings: Siblings,
 ) -> Built {
     let Some(queue) = crate::record::shared() else {
         return Built::Done(None, false);
@@ -472,7 +474,7 @@ fn make(
         let hit = super::giant_probe::try_cached(ask, &hash.to_string(), spirv_bytes);
         if let Some(pipeline) = hit {
             let store_backed = compute_store_backed(false, true, victory_vulkan::pipeline_binary::active(device), true);
-            super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline);
+            super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline, siblings);
             victory_core::arena::trim_soon();
             return made(device, shader, &spirv, pipeline, began, true, store_backed);
         }
@@ -528,7 +530,7 @@ fn make(
     match result {
         Ok(pipeline) => {
             if !heap_form {
-                super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline);
+                super::compute_fold::attach(device, layout, cache, &hash.to_string(), &spirv, &pipeline, siblings);
             }
             made(device, shader, &spirv, pipeline, began, false, store_backed)
         }

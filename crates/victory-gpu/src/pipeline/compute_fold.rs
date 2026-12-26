@@ -8,10 +8,28 @@
 //!
 //! With `VICTORY_WG_FOLD_LAZY=1` (default off), the sibling is registered as pending and queued
 //! onto the compute workers on the first direct dispatch that could use it (`x >= k`).
+//! An offline warm builds it with the base all the same ([`Siblings::Eager`]).
 
 use ash::vk;
 use victory_vulkan::device::Device;
 use victory_vulkan::pipeline::{Layout, Pipeline};
+
+/// When a compute pipeline's sibling is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Siblings {
+    /// As `VICTORY_WG_FOLD_LAZY` says: a pipeline the title dispatches.
+    AsSet,
+    /// With its base, whatever the switch says. An offline warm never dispatches, so a deferred sibling would never
+    /// be built, yet the warm index records the entry as built with it (`wg-fold-v1` in `warm_index::key`).
+    Eager,
+}
+
+impl Siblings {
+    /// Whether the sibling waits for the first direct dispatch that can use it; `lazy` = the switch.
+    fn deferred(self, lazy: bool) -> bool {
+        lazy && self == Self::AsSet
+    }
+}
 
 fn build_sibling(
     device: &Device,
@@ -67,7 +85,7 @@ fn sibling_lane(spirv_bytes: usize) -> super::async_make::Lane {
 }
 
 /// Makes and registers `base`'s sibling when `VICTORY_WG_FOLD` asks and `spirv` folds.
-/// Under `VICTORY_WG_FOLD_LAZY=1`, defers compilation until the first direct dispatch with `x >= k`.
+/// Under `VICTORY_WG_FOLD_LAZY=1`, defers compilation until the first direct dispatch with `x >= k` ([`Siblings`]).
 pub(super) fn attach(
     device: &Device,
     layout: &'static Layout,
@@ -75,6 +93,7 @@ pub(super) fn attach(
     hash: &str,
     spirv: &[u8],
     base: &Pipeline,
+    siblings: Siblings,
 ) {
     let Some(threads) = victory_vulkan::wg_fold::target() else { return };
     if !layout.supports_wg_fold_push() {
@@ -96,7 +115,7 @@ pub(super) fn attach(
             return;
         }
     };
-    if !victory_vulkan::wg_fold::lazy_enabled() {
+    if !siblings.deferred(victory_vulkan::wg_fold::lazy_enabled()) {
         if let Some(sibling) = build_sibling(device, layout, cache, hash, &folded, indirect) {
             victory_vulkan::wg_fold::register(base.handle(), sibling, folded.k, indirect);
         }
@@ -125,3 +144,7 @@ pub(super) fn attach(
         );
     });
 }
+
+#[cfg(test)]
+#[path = "compute_fold_tests.rs"]
+mod tests;

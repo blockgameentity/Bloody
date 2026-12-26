@@ -218,7 +218,7 @@ pub(crate) fn variant_pipeline(shaders: &[Arc<Shader>], hash: &str, spirv: &[u8]
     let cache = super::super::vk_cache::compute_cache(device).map_or(Default::default(), |c| c.handle());
     let _big = (spirv.len() > super::SERIALIZED_SPIRV).then(|| super::super::giant_permit::acquire_for(spirv.len()));
     let pipeline = Pipeline::compute(device, layout, &module, cache)?;
-    super::super::compute_fold::attach(device, layout, cache, hash, &spirv, &pipeline);
+    super::super::compute_fold::attach(device, layout, cache, hash, &spirv, &pipeline, super::Siblings::AsSet);
     super::super::vk_cache::save_compute_soon();
     Ok(pipeline)
 }
