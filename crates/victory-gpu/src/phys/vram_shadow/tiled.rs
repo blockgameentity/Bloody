@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use victory_devmem::vram_tiles::TileMap;
 
+use super::life::{By, plan_for};
 use super::plan::Plan;
 
 static LEFT: AtomicU64 = AtomicU64::new(0);
@@ -41,6 +42,11 @@ pub(in crate::phys) fn holds(map: &TileMap, start: u64, len: u64) -> bool {
 /// Whether the switch leaves the range of `plan` where it is. No counter.
 pub(super) fn stays(plan: &Plan) -> bool {
     on() && plan.is_small() && crate::phys::vram_tiles::holds_small(plan.start, plan.len())
+}
+
+/// [`stays`] for a range that is only being watched (`cands::watch_starts`). Free with the switch off.
+pub(super) fn on_tiles(start: u64, len: u64, wide: bool) -> bool {
+    on() && plan_for(start, len, if wide { By::Wide } else { By::Lists }).is_ok_and(|p| stays(&p))
 }
 
 /// [`stays`] for a creation under way, counted.

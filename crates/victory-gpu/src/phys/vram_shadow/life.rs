@@ -151,7 +151,7 @@ pub(super) enum By {
 }
 
 /// The shadow `by` would make of the range.
-fn plan_for(start: u64, len: u64, by: By) -> Result<Plan, super::plan::Refuse> {
+pub(super) fn plan_for(start: u64, len: u64, by: By) -> Result<Plan, super::plan::Refuse> {
     if by == By::Steady {
         super::steady::plan(start, len).ok_or(super::plan::Refuse::NoWholePage)
     } else if by == By::Wide {
@@ -170,11 +170,6 @@ fn plan_for(start: u64, len: u64, by: By) -> Result<Plan, super::plan::Refuse> {
 
 fn over_budget(reg: &super::Reg, len: u64, small: bool) -> bool {
     reg.bytes + len > budget() || (small && reg.by_id.values().filter(|s| s.plan.is_small()).count() >= super::small_cap())
-}
-
-/// Whether the range stays on the VRAM tiles that serve it (`tiled.rs`).
-pub(super) fn on_tiles(start: u64, len: u64, wide: bool) -> bool {
-    plan_for(start, len, if wide { By::Wide } else { By::Lists }).is_ok_and(|p| super::tiled::stays(&p))
 }
 
 /// Whether [`create`] would refuse the range at once, for what is known without touching it (no counter, no log).
