@@ -342,3 +342,71 @@ fn bench_hook_all() {
     assert_eq!(release(alloc), 0);
     drop(mem);
 }
+
+/// ns a call of the enhanced barrier hook in the title's shape (w400: about four entries a call, half textures, half
+/// buffers, no full drain) on five threads, with other memory walked between two calls. The system allocator stands in for mimalloc.
+#[test]
+#[ignore = "timing: the enhanced barrier hook, warm and with cold caches"]
+fn bench_hook_barriers_live() {
+    use std::arch::x86_64::_rdtsc;
+    let _serial = crate::test_serial::lock();
+    // SAFETY: reads the time stamp counter.
+    let tsc = || unsafe { _rdtsc() };
+    let (t, at) = (std::time::Instant::now(), tsc());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let per_ns = (tsc() - at) as f64 / t.elapsed().as_nanos() as f64;
+    const MIX: [[u32; 4]; 6] = [
+        [0x80, 0x80, 0x10, 0x10],
+        [0x80, 0x1000, 0x10, 0x80],
+        [0x80, 0x800, 0x10, 0x200],
+        [0x1000, 0x80, 0x80, 0x10],
+        [0x40, 0x1000, 0x8, 0x80],
+        [0, 0x80, 0x8000_0000, 0x80],
+    ];
+    for cold_kib in [0usize, 256, 3072] {
+        let gate = std::sync::Barrier::new(THREADS);
+        let took: Vec<f64> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..THREADS)
+                .map(|ti| {
+                    let gate = &gate;
+                    s.spawn(move || {
+                        let this = Box::into_raw(list::boxed(0, std::ptr::null(), false)) as This;
+                        let cold = vec![1u64; (cold_kib * 128).max(1)];
+                        // 64 bytes a texture barrier (no resource named), 40 a buffer barrier.
+                        let textures: Vec<[u32; 16]> = (0..3).map(|i| std::array::from_fn(|w| if w < 4 { MIX[(i + ti) % 6][w] } else { 0 })).collect();
+                        let buffers: Vec<[u32; 10]> = (0..3).map(|i| std::array::from_fn(|w| if w < 4 { MIX[(i * 2 + ti) % 6][w] } else { 0 })).collect();
+                        let calls = if cold_kib == 0 { 40_000 } else { 3_000 };
+                        let mut took = Vec::with_capacity(calls);
+                        gate.wait();
+                        for i in 0..calls {
+                            if cold_kib != 0 {
+                                std::hint::black_box(cold.iter().step_by(8).sum::<u64>());
+                            }
+                            let groups = [
+                                list::Group { kind: 1, count: 1 + (i % 3) as u32, barriers: textures.as_ptr().cast() },
+                                list::Group { kind: 2, count: 1 + (i / 3 % 3) as u32, barriers: buffers.as_ptr().cast() },
+                            ];
+                            let begin = tsc();
+                            list::barrier_groups(this, 2, groups.as_ptr().cast());
+                            took.push(tsc() - begin);
+                            // A draw between two barriers, so they do not merge.
+                            if let Some(mut l) = list::vulkan(this) {
+                                l.stream_mut().push(victory_vulkan::stream::Command::EndRendering);
+                                if i % 256 == 255 {
+                                    l.reset();
+                                }
+                            }
+                        }
+                        // SAFETY: made above, and no other thread knows it.
+                        drop(unsafe { Box::from_raw(this.cast_mut().cast::<List>()) });
+                        took.sort_unstable();
+                        let kept = &took[..calls * 98 / 100];
+                        kept.iter().sum::<u64>() as f64 / kept.len() as f64 / per_ns
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        println!("barrier hook cold {cold_kib:>4} KiB: {:.0} ns a call (threads {took:.0?})", took.iter().sum::<f64>() / THREADS as f64);
+    }
+}
