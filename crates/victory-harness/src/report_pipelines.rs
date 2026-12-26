@@ -51,7 +51,7 @@ impl PipelineStats {
     pub fn lines(&self) -> Vec<String> {
         let g = |n| self.get(n);
         let mut out = vec![format!(
-            "pipelines     {} keys ({} made, {} refused, {} waited for a pass) from {} lookups; {} null binds (queued: G={} GiantG={} C={} BigC={} GiantC={})",
+            "pipelines     {} keys ({} made, {} refused, {} binds held until their pass opened) from {} lookups; {} null binds, reasons in `work` below (queued: G={} GiantG={} C={} BigC={} GiantC={})",
             g("keys"),
             g("made"),
             g("refused"),

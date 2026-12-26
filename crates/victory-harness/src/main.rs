@@ -101,6 +101,7 @@ mod report_header;
 mod report_counters;
 mod report_hazards;
 mod report_dxr;
+mod report_work;
 mod report_diff;
 mod report_extra;
 mod report_gpu;

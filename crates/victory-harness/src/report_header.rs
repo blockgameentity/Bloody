@@ -171,7 +171,9 @@ impl Report {
                 if c.get("store_prefetch.stopped") != 0 { " (memory limit)" } else { "" },
             ));
         }
-        if let Some(c) = &self.counters
+        if let Some(w) = self.counters.as_ref().and_then(|c| crate::report_work::Work::from(c, self.gpu_stats.as_ref())) {
+            lines.extend(w.lines());
+        } else if let Some(c) = &self.counters
             && c.get("taint.dropped_dispatches") != 0
         {
             lines.push(format!(

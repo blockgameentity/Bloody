@@ -61,6 +61,8 @@ pub struct Sample {
     /// Highest frame number logged so far.
     pub frame: u64,
     pub null_binds: u64,
+    /// Those of the graphics bind point.
+    pub null_graphics: u64,
     pub queue: Option<u64>,
     pub draws: u64,
     pub drawn: u64,
@@ -116,6 +118,7 @@ impl Milestones {
 struct Bucket {
     frame: u64,
     null_binds: u64,
+    null_graphics: u64,
     queue: Option<u64>,
     draws: u64,
     drawn: u64,
@@ -161,9 +164,12 @@ impl Detector {
         if let Some(f) = kv(line, " frame=") {
             self.frame = self.frame.max(f);
         }
-        if let Some((_, binds)) = self.nulls.add(line) {
+        if let Some((point, binds)) = self.nulls.add(line) {
             let b = self.buckets.entry(idx).or_default();
             b.null_binds += binds;
+            if point == "GRAPHICS" {
+                b.null_graphics += binds;
+            }
             b.frame = b.frame.max(self.frame);
             return;
         }
@@ -257,6 +263,7 @@ impl Detector {
                     t: *idx as f64 * WINDOW_SECS,
                     frame,
                     null_binds: b.null_binds,
+                    null_graphics: b.null_graphics,
                     queue: b.queue,
                     draws: b.draws,
                     drawn: b.drawn,

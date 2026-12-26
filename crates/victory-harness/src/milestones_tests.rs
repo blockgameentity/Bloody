@@ -148,3 +148,12 @@ fn print_milestones() {
         }
     }
 }
+
+#[test]
+fn null_binds_are_split_by_bind_point() {
+    let line = |p: &str, n: u64| format!("WARN a null host pipeline was bound: the bind is dropped bind_point={p} n={n}");
+    let (g, c1, c2) = (line("GRAPHICS", 1), line("COMPUTE", 1), line("COMPUTE", 900));
+    let m = feed(&[(0, "start"), (1, &g), (2, &c1), (3, &c2)]);
+    assert_eq!((m.series[0].null_binds, m.series[0].null_graphics), (901, 1));
+    assert!(m.lines().iter().any(|l| l.contains(" 1/900 ")), "{:?}", m.lines());
+}

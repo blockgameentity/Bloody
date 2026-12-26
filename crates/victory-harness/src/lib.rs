@@ -97,6 +97,7 @@ pub mod report_header;
 pub mod report_counters;
 pub mod report_hazards;
 pub mod report_dxr;
+pub mod report_work;
 pub mod report_diff;
 pub mod report_extra;
 pub mod report_gpu;

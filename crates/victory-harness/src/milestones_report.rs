@@ -17,14 +17,15 @@ impl Milestones {
             });
         }
         if !self.series.is_empty() {
-            out.push("  series (10 s windows, start): t  frame  null_binds  queue  drawn/draws".to_owned());
+            out.push("  series (10 s windows, start): t  frame  null binds graphics/compute (reasons: `work`)  queue  drawn/draws".to_owned());
             let step = self.series.len().div_ceil(MAX_ROWS).max(1);
             for s in self.series.iter().step_by(step) {
                 out.push(format!(
-                    "    {:>5.0}s {:>7} {:>8} {:>5} {}",
+                    "    {:>5.0}s {:>7} {:>6}/{:<8} {:>5} {}",
                     s.t,
                     s.frame,
-                    s.null_binds,
+                    s.null_graphics,
+                    s.null_binds - s.null_graphics,
                     s.queue.map_or("-".to_owned(), |q| q.to_string()),
                     s.ratio().map_or("-".to_owned(), |r| format!("{r:.2}")),
                 ));
@@ -87,10 +88,11 @@ impl Milestones {
 impl Sample {
     pub fn json(&self) -> String {
         format!(
-            "{{\"t\":{:.0},\"frame\":{},\"null_binds\":{},\"queue\":{},\"draws\":{},\"drawn\":{}}}",
+            "{{\"t\":{:.0},\"frame\":{},\"null_binds\":{},\"null_graphics\":{},\"queue\":{},\"draws\":{},\"drawn\":{}}}",
             self.t,
             self.frame,
             self.null_binds,
+            self.null_graphics,
             self.queue.map_or("null".to_owned(), |q| q.to_string()),
             self.draws,
             self.drawn
