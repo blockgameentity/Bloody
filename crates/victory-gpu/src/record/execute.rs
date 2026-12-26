@@ -64,6 +64,18 @@ impl Recorder {
         self.timing.called = at;
     }
 
+    /// Whether the caller hands the next submissions' streams over after they are issued ([`Self::issued`]).
+    pub(crate) fn streams_later(&mut self, later: bool) {
+        self.streams_later = later;
+    }
+
+    /// Where the streams of submission `value` go, and what held those of the one before: for the caller to fill and to
+    /// drop once it has let the locks go.
+    pub(crate) fn issued(&mut self, value: u64) -> (Option<std::sync::Arc<Stuck>>, Option<std::sync::Arc<Stuck>>) {
+        let at = self.last_submit.as_ref().filter(|(v, _)| *v == value).map(|(_, stuck)| std::sync::Arc::clone(stuck));
+        (at, self.past_submit.take())
+    }
+
     /// Puts the lists of `ready` into the ring's `range`. `false`: they are not what would be recorded now.
     pub(super) fn install_ahead(&mut self, ready: victory_vulkan::command::ahead::Ready, range: std::ops::Range<usize>) -> bool {
         let Some(lists) = crate::ahead::commit(ready, range.len()) else { return false };
@@ -324,11 +336,11 @@ impl Recorder {
         self.mark_submitted(range, value);
         let lane = if is_compute { "compute" } else { "graphics" };
         let table = crumbs::set(marks.as_ref(), lane, &active_streams, base);
-        let stuck = std::sync::Arc::new(snapshot(base_streams, table));
+        let stuck = std::sync::Arc::new(if self.streams_later { awaiting(table) } else { snapshot(base_streams, table) });
         if is_compute {
             crumbs::note_compute(value, &stuck, &self.timeline);
         }
-        self.last_submit = Some((value, stuck));
+        self.past_submit = self.last_submit.replace((value, stuck)).map(|(_, past)| past);
         crate::devmem::note_issued(is_compute, value);
         self.next = value;
         if !is_compute {

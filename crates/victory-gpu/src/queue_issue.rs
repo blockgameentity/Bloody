@@ -207,8 +207,13 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     crate::phys::vram_tiles_wait::carry(tile_writes);
     recorder.recorded_ahead(recorded);
     recorder.called(Some(called));
+    let hand_over = crate::record::stuck_later();
+    recorder.streams_later(hand_over);
     let executed = recorder.execute_streams_with_waits(&streams, &sems);
+    recorder.streams_later(false);
     recorder.called(None);
+    // Freed at the end of this call, as the streams of this submission were.
+    let (stuck, _past) = executed.as_ref().map_or((None, None), |&value| recorder.issued(value));
     crate::phys::vram_tiles_wait::carry(None);
     executing.done();
     let exec_us = exec_at.map_or(0, |t| t.elapsed().as_micros() as u64);
@@ -280,6 +285,9 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
         crate::dxr_record::submit::retire(done);
     }
     drop(_submitting);
+    if hand_over && let Some(stuck) = stuck {
+        stuck.attach(streams);
+    }
     drop(release);
     let _writes = crate::critspan::ISSUE_WRITES.span();
     // Its lists' values, now that what precedes them on the lane is issued: a queue held for

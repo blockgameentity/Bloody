@@ -41,7 +41,8 @@ mod hang;
 mod hang_list;
 pub mod inflight;
 mod shared;
-use hang_list::{Stuck, snapshot};
+use hang_list::{Stuck, awaiting, snapshot};
+pub(crate) use hang_list::later as stuck_later;
 pub mod submit2;
 pub mod xqueue;
 pub use shared::{
@@ -178,6 +179,10 @@ pub struct Recorder {
     /// Each submission keeps its counts only; the names and the text are made
     /// on the warning path, once (`hang_list`).
     last_submit: Option<(u64, std::sync::Arc<Stuck>)>,
+    /// The next submission's streams come once it is issued ([`Recorder::issued`]).
+    streams_later: bool,
+    /// What `last_submit` was before that submission, to be freed with the locks let go.
+    past_submit: Option<std::sync::Arc<Stuck>>,
     /// `VICTORY_BREADCRUMBS`: this queue's marker buffer, one slot per ring slot (`crumbs`).
     crumbs: Option<std::sync::Arc<victory_vulkan::breadcrumbs::Crumbs>>,
     /// Whether the device was lost: set by the first submission that answers
@@ -337,6 +342,8 @@ impl Recorder {
             bank: 0,
             timing,
             last_submit: None,
+            streams_later: false,
+            past_submit: None,
             crumbs,
             lost: false,
             ahead: None,

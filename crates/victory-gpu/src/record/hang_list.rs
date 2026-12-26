@@ -1,7 +1,8 @@
 //! A submission kept for the timeline-wait warning, and every pipeline of it once it is stuck.
 //!
-//! Each submission keeps only its counts ([`super::hang::collect`]: one walk of the commands it
-//! already holds, no names, no text); naming and formatting happen on the warning path, once
+//! A title submission leaves its streams here once it is issued ([`Stuck::attach`]) in place of freeing them, and they are
+//! counted ([`super::hang::collect`]) if it is ever reported; other callers, and every one with `VICTORY_STUCK_LATER=0`
+//! (runtime, no warm), have them counted at each submission, one walk under the submit lock. Naming and formatting happen on the warning path, once
 //! per submission, when the GPU has stayed inside it past `SAMPLE`. The one-line description
 //! (`hang::format`, the 24 busiest pipelines) goes into the warning as before; the whole list,
 //! every distinct pipeline with its label (hash and title name), goes to
@@ -9,6 +10,7 @@
 //! [`MAX_LINES`] lines, or, with no log file, into warning lines of [`CHUNK`] pipelines.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use victory_vulkan::stream::Stream;
@@ -25,7 +27,9 @@ pub(super) const MAX_LINES: usize = 8192;
 /// One submission's composition, kept until the next one replaces it.
 #[derive(Default)]
 pub(crate) struct Stuck {
-    summary: Summary,
+    summary: OnceLock<Summary>,
+    /// What `summary` is made of when it is asked for.
+    streams: OnceLock<Vec<Stream>>,
     /// The submission's breadcrumb table (`VICTORY_BREADCRUMBS`, `crumbs`), when it has markers.
     pub(super) crumbs: Option<CrumbSet>,
     /// Whether the full list was written (once per submission, whichever wait saw it).
@@ -34,7 +38,18 @@ pub(crate) struct Stuck {
 
 /// The composition of `streams`, counts only, and its breadcrumb table.
 pub(super) fn snapshot(streams: &[Stream], crumbs: Option<CrumbSet>) -> Stuck {
-    Stuck { summary: collect(streams), crumbs, reported: AtomicBool::new(false) }
+    Stuck { summary: OnceLock::from(collect(streams)), crumbs, ..Stuck::default() }
+}
+
+/// The same for a submission whose streams come later ([`Stuck::attach`]).
+pub(super) fn awaiting(crumbs: Option<CrumbSet>) -> Stuck {
+    Stuck { crumbs, ..Stuck::default() }
+}
+
+/// Whether title submissions are counted only when reported.
+pub(crate) fn later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STUCK_LATER").is_none_or(|v| v != "0")) && !crate::isolator::active()
 }
 
 /// One pipeline as the list words it.
@@ -97,6 +112,22 @@ fn folder() -> Option<PathBuf> {
 }
 
 impl Stuck {
+    /// The streams of the submission. One that is counted already, or has them, keeps what it has.
+    pub(crate) fn attach(&self, streams: Vec<Stream>) {
+        if self.summary.get().is_none() {
+            let _ = self.streams.set(streams);
+        }
+    }
+
+    /// `None`: its streams are not here yet (they come within the call that issued it).
+    fn summary(&self) -> Option<&Summary> {
+        if self.summary.get().is_none() {
+            let streams = self.streams.get()?;
+            return Some(self.summary.get_or_init(|| collect(streams)));
+        }
+        self.summary.get()
+    }
+
     /// The breadcrumb lines of this submission and, for a graphics submission, of the async
     /// compute lane's last one when that has not finished either (each also logged once).
     fn crumb_lines(&self, value: u64, label: &dyn Fn(u64) -> String) -> Vec<String> {
@@ -119,15 +150,16 @@ impl Stuck {
         traits: &dyn Fn(&str) -> Traits,
         dir: Option<&Path>,
     ) -> String {
-        let one = format(&self.summary, label, traits);
+        let Some(summary) = self.summary() else { return String::new() };
+        let one = format(summary, label, traits);
         if self.reported.swap(true, Ordering::Relaxed) {
             return one;
         }
-        let all = lines(&self.summary, label, traits);
+        let all = lines(summary, label, traits);
         let crumbs = self.crumb_lines(value, label);
         if let Some(dir) = dir {
             let path = dir.join(format!("hung-submission-{value}.txt"));
-            let mut text = file_text(value, &self.summary, &all);
+            let mut text = file_text(value, summary, &all);
             for l in &crumbs {
                 text.push_str(l);
                 text.push('\n');
@@ -216,6 +248,28 @@ mod tests {
     }
 
     #[test]
+    fn streams_that_come_later_are_described_the_same() {
+        let _serial = crate::test_serial::lock();
+        let streams = || {
+            let mut a = Stream::new();
+            a.push(Command::Dispatch { x: 9, y: 1, z: 1 });
+            a.push(bind(4));
+            a.push(Command::Dispatch { x: 2, y: 3, z: 1 });
+            a.push(Command::DispatchIndirect { buffer: handles::buffer(3), offset: 64 });
+            vec![a, Stream::new()]
+        };
+        let text = |s: &Stuck| s.report_with(6, &label, &|_| Traits::default(), None);
+        let later = awaiting(None);
+        assert_eq!(text(&later), "", "nothing to say yet, and nothing is settled by asking");
+        later.attach(streams());
+        later.attach(Vec::new());
+        let now = snapshot(&streams(), None);
+        now.attach(Vec::new());
+        assert_eq!(text(&later), text(&now));
+        assert!(text(&now).contains("dispatches=2"));
+    }
+
+    #[test]
     fn the_file_is_bounded() {
         let _serial = crate::test_serial::lock();
         let all: Vec<String> = (0..MAX_LINES + 5).map(|k| format!("p{k}")).collect();
@@ -228,11 +282,19 @@ mod tests {
     fn without_a_folder_the_list_goes_to_chunked_lines() {
         let _serial = crate::test_serial::lock();
         let stuck = many(3);
-        let all = lines(&stuck.summary, &label, &|_| Traits { loops: 2, machine: false });
+        let all = lines(stuck.summary().unwrap(), &label, &|_| Traits { loops: 2, machine: false });
         assert_eq!(all.len(), 3);
         assert!(all[0].ends_with("(CS_3) draws=0 dispatches=3 loops=2 max_work=1"), "{}", all[0]);
         assert_eq!(130usize.div_ceil(CHUNK), 3);
         let one = stuck.report_with(5, &label, &|_| Traits::default(), None);
         assert!(one.starts_with("bind_pipeline=3,dispatch=6 lists=1"), "{one}");
+    }
+
+    #[test]
+    #[ignore = "a bench"]
+    fn stuck_walk_cost() {
+        use crate::submit_walk_cost::{frame, time};
+        let frame = frame();
+        time("what is in flight, counted", || frame.iter().for_each(|s| drop(std::hint::black_box(snapshot(s, None)))));
     }
 }
