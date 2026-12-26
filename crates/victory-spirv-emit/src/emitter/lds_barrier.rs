@@ -203,12 +203,6 @@ impl SplitWaveLdsPlan {
             tile_boundaries = tile_loop::boundaries(
                 ir, &wg_uniform, &guarded_early_exit, &in_cycle, (local_size, host_lanes),
             );
-            if tile_boundaries.is_none() && super::lds_no_skip::strict() {
-                let no_reload = super::barrier_flow::workgroup_uniform_closed_no_reloads(program, ir, st);
-                tile_boundaries = tile_loop::boundaries_no_pre_store(
-                    ir, &no_reload, &guarded_early_exit, &in_cycle, (local_size, host_lanes),
-                );
-            }
             for b in 0..n {
                 if reachable[b] && !in_cycle[b] && !guarded_early_exit[b] && wg_uniform[b] && !after_exit[b] {
                     uniform_blocks[b] = true;

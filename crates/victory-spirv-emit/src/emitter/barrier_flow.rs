@@ -57,7 +57,7 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
     let ipdom = immediate_post_dominators(n, &succ);
     // No skip counts as the wave's test: that would take programs off the machine, which closing is not about.
     let closed = closed_for_s_barrier().then(Exchanged::default);
-    let (ctrl, _) = divergent_control(program, p, st, &succ, &ipdom, closed, true);
+    let (ctrl, _) = divergent_control(program, p, st, &succ, &ipdom, closed);
     if barriers.iter().any(|&b| ctrl[b]) {
         return BarrierFlow::Divergent;
     }
@@ -91,7 +91,7 @@ fn closed_for_s_barrier() -> bool {
 /// can send lanes of one workgroup different ways (the analysis `classify` uses). All false when this
 /// pass cannot read the program's exits (the safe side).
 pub(super) fn workgroup_uniform_blocks(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
-    uniform_with(program, p, st, None, true)
+    uniform_with(program, p, st, None)
 }
 
 /// What the exact plan exchanges between the halves of a wave that is the whole workgroup, by block:
@@ -115,42 +115,28 @@ pub(super) struct Exchanged<'a> {
 pub(super) fn workgroup_uniform_closed(
     program: &NativeProgram, p: &Program, st: &Structured, known: Exchanged<'_>,
 ) -> Vec<bool> {
-    uniform_with(program, p, st, Some(known), true)
-}
-
-/// [`workgroup_uniform_closed`] with closed control dependence and no assumed
-/// wave/read exchanges, skipping `scalar_alias::Reloads` (used only by
-/// `lds_barrier/tile_loop.rs` after proving no store can alias any load that
-/// reaches the tile loop).
-pub(super) fn workgroup_uniform_closed_no_reloads(
-    program: &NativeProgram, p: &Program, st: &Structured,
-) -> Vec<bool> {
-    uniform_with(program, p, st, Some(Exchanged::default()), false)
+    uniform_with(program, p, st, Some(known))
 }
 
 /// [`workgroup_uniform_closed`], and per value whether it may differ between lanes of one workgroup.
 pub(super) fn workgroup_uniform_values(
     program: &NativeProgram, p: &Program, st: &Structured, known: Exchanged<'_>,
 ) -> (Vec<bool>, Vec<bool>) {
-    values_with(program, p, st, Some(known), true)
+    values_with(program, p, st, Some(known))
 }
 
-fn uniform_with(
-    program: &NativeProgram, p: &Program, st: &Structured, closed: Option<Exchanged<'_>>, force_reloads: bool,
-) -> Vec<bool> {
-    values_with(program, p, st, closed, force_reloads).0
+fn uniform_with(program: &NativeProgram, p: &Program, st: &Structured, closed: Option<Exchanged<'_>>) -> Vec<bool> {
+    values_with(program, p, st, closed).0
 }
 
-fn values_with(
-    program: &NativeProgram, p: &Program, st: &Structured, closed: Option<Exchanged<'_>>, force_reloads: bool,
-) -> (Vec<bool>, Vec<bool>) {
+fn values_with(program: &NativeProgram, p: &Program, st: &Structured, closed: Option<Exchanged<'_>>) -> (Vec<bool>, Vec<bool>) {
     let n = p.blocks.len();
     if st.exits.len() != n || st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
         return (vec![false; n], vec![true; super::lane_reload::values(p)]);
     }
     let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
     let ipdom = immediate_post_dominators(n, &succ);
-    let (ctrl, tainted) = divergent_control(program, p, st, &succ, &ipdom, closed, force_reloads);
+    let (ctrl, tainted) = divergent_control(program, p, st, &succ, &ipdom, closed);
     (ctrl.into_iter().map(|c| !c).collect(), tainted)
 }
 
@@ -260,7 +246,6 @@ fn divergent_control(
     succ: &[Vec<usize>],
     ipdom: &[usize],
     closed: Option<Exchanged<'_>>,
-    force_reloads: bool,
 ) -> (Vec<bool>, Vec<bool>) {
     let n = p.blocks.len();
     let max = p
@@ -306,9 +291,7 @@ fn divergent_control(
         Default::default()
     };
     // Each half loads a scalar word itself: a store of the program may fall between the two.
-    let reloads = closed
-        .is_some_and(|k| k.reloads || (force_reloads && super::lds_no_skip::strict()))
-        .then(|| super::scalar_alias::Reloads::of(p, succ));
+    let reloads = closed.is_some_and(|k| k.reloads || super::lds_no_skip::strict()).then(|| super::scalar_alias::Reloads::of(p, succ));
     let mut divergent = vec![false; n];
     let mut ctrl = vec![false; n];
     loop {
