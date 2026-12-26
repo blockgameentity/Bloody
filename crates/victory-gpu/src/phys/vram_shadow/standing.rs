@@ -117,6 +117,11 @@ pub(super) fn blocks(plan: &Plan) -> bool {
     blocked
 }
 
+/// Side-effect-free check for diagnostics: does not increment `REFUSED`.
+pub(super) fn would_block(plan: &Plan) -> bool {
+    enabled() && BOOK.lock().blocks(plan, super::bans::now_ms())
+}
+
 /// Whether the small range `[start, start + len)` lies in an arena view: no use watching it.
 pub(super) fn in_arena(start: u64, len: u64) -> bool {
     enabled() && BOOK.lock().views.iter().any(|v| v.arena && start >= v.start && start + len <= v.start + v.len)

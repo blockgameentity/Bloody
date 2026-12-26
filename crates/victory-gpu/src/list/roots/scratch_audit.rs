@@ -33,6 +33,38 @@ fn named_due(frame: u64, every: u64) -> bool {
     crate::placement::due(frame, every)
 }
 
+/// Returns the deep slots (`slot >= 64` and `slot < max`) to scan for a named kernel when `VICTORY_SHADOW_AUDIT_ALL=1`.
+fn deep_slots_to_scan(all: bool, max: u64, named_deep: &[u64]) -> Vec<u64> {
+    if !all {
+        return Vec::new();
+    }
+    let mut out: Vec<u64> = named_deep.iter().copied().filter(|&s| s >= 64 && s < max).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether the kernel may write through `view`.
+fn is_written(view: Option<&crate::descriptor::View>) -> bool {
+    use crate::descriptor::View;
+    matches!(view, Some(View::Unordered(..) | View::Placed(true, ..)))
+}
+
+/// Reads slot `slot` of root table `base` and passes its view to `vram_shadow::audit::view`.
+fn audit_named_slot(label: &str, id: usize, base: u64, root: usize, slot: u64) {
+    let at = base + slot * 32;
+    // SAFETY: callers limit `slot < max` from `max_slots_at(base)`.
+    let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
+    let view = crate::descriptor::view_of_record([words[0], words[1], words[2]]);
+    let written = is_written(view.as_ref());
+    let (Some(host), Some(len)) = crate::frame_dump::host_and_full(view) else { return };
+    if host < 0x10000 {
+        return;
+    }
+    let stamped = u64::from(words[4]) | (u64::from(words[5]) << 32);
+    crate::phys::vram_shadow::audit::view(label, id, root, slot, host, len, stamped, written);
+}
+
 /// Also feeds `vram_shadow.audit.*` for every kernel `VICTORY_PLACEMENT_KERNELS` names (each view, not only marked ranges),
 /// on the frames [`named_due`] picks.
 pub(super) fn after_flush(id: usize) {
@@ -46,6 +78,8 @@ pub(super) fn after_flush(id: usize) {
     if !scratch_on && named.is_none() {
         return;
     }
+    let audit_all = named.is_some() && crate::phys::vram_shadow::audit::all_enabled();
+    let named_hash = named.as_deref().map(|l| l.split('(').next().unwrap_or(l));
     let w = which(true);
     let Some((roots, mask)) = with_list(id, |lists| lists.get(&id).map(|e| (e.roots[w], e.table_mask[w]))) else { return };
     for (root, value) in roots.iter().enumerate() {
@@ -60,13 +94,14 @@ pub(super) fn after_flush(id: usize) {
             // SAFETY: max_slots_at limits the scan to complete readable slots.
             let words = unsafe { (at as *const [u32; 8]).read_unaligned() };
             let view = crate::descriptor::view_of_record([words[0], words[1], words[2]]);
+            let written = is_written(view.as_ref());
             let (Some(host), Some(len)) = crate::frame_dump::host_and_full(view) else { continue };
             if host < 0x10000 {
                 continue;
             }
             let stamped = u64::from(words[4]) | (u64::from(words[5]) << 32);
             if let Some(label) = &named {
-                crate::phys::vram_shadow::audit::view(label, id, root, slot, host, len, stamped);
+                crate::phys::vram_shadow::audit::view(label, id, root, slot, host, len, stamped, written);
             }
             if !scratch_on || !scratch::is_marked(host, len) {
                 continue;
@@ -80,6 +115,14 @@ pub(super) fn after_flush(id: usize) {
                     "scratch-audit|frame={}|list={id:#x}|root={root}|slot={slot}|host={host:#x}+{len}|stamped={stamped:#x}|shadow={live:x?}|table={table:#x}|class={class:?}|window={state:?}",
                     crate::frame::current(),
                 );
+            }
+        }
+        if audit_all
+            && let (Some(label), Some(hash)) = (&named, named_hash)
+        {
+            let named_deep = crate::phys::vram_shadow::audit::deep_slots_for_root(hash, root);
+            for slot in deep_slots_to_scan(true, max, &named_deep) {
+                audit_named_slot(label, id, base, root, slot);
             }
         }
     }
@@ -119,5 +162,38 @@ mod tests {
     fn default_is_full_and_sampling_is_explicit() {
         assert_eq!(every_from(None), 1);
         assert_eq!((0..17 * 100).filter(|&f| named_due(f, 17)).count(), 100);
+    }
+
+    #[test]
+    fn deep_slots_are_scanned_only_with_audit_all_and_only_as_named() {
+        let named = [1, 63, 185, 185, 250];
+        // Default: never scans past 64.
+        assert!(deep_slots_to_scan(false, 256, &named).is_empty());
+        // With VICTORY_SHADOW_AUDIT_ALL=1: scans only named slots >= 64 and < max, deduplicated.
+        assert_eq!(deep_slots_to_scan(true, 256, &named), vec![185, 250]);
+        assert_eq!(deep_slots_to_scan(true, 200, &named), vec![185]);
+        assert!(deep_slots_to_scan(true, 185, &named).is_empty());
+    }
+
+    #[test]
+    fn deep_slots_for_root_lookup_matches_registered_program_slots() {
+        let _serial = crate::test_serial::lock();
+        let hash = "5c2aea34de44d827";
+        crate::phys::vram_shadow::audit::test_set_deep_slots(hash, vec![(0, 185), (2, 70)]);
+        assert_eq!(crate::phys::vram_shadow::audit::deep_slots_for_root(hash, 0), vec![185]);
+        assert!(crate::phys::vram_shadow::audit::deep_slots_for_root(hash, 1).is_empty());
+        assert_eq!(crate::phys::vram_shadow::audit::deep_slots_for_root(hash, 2), vec![70]);
+        crate::phys::vram_shadow::audit::test_clear_deep_slots(hash);
+    }
+
+    #[test]
+    fn only_unordered_access_views_are_written() {
+        use crate::descriptor::View;
+        assert!(is_written(Some(&View::Unordered(1, 0, None))));
+        assert!(is_written(Some(&View::Placed(true, [0; 14], [0; 16]))));
+        assert!(!is_written(Some(&View::Placed(false, [0; 14], [0; 16]))));
+        assert!(!is_written(Some(&View::Shader(1, None))));
+        assert!(!is_written(Some(&View::Constant(0x10000, 64))));
+        assert!(!is_written(None));
     }
 }

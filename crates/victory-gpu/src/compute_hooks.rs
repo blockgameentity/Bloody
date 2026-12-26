@@ -80,6 +80,9 @@ pub(crate) fn run(list: usize, direct: bool) {
     if placement_active() {
         crate::placement::on_dispatch(list);
     }
+    if crate::phys::vram_shadow::audit::consumers_active() {
+        crate::phys::vram_shadow::audit::on_dispatch(list);
+    }
     phase::mark(Phase::Placement);
     if skin_active() {
         crate::skin_alloc::on_dispatch(list);

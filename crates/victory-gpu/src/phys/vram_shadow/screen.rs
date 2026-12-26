@@ -47,6 +47,12 @@ pub(super) fn banned(start: u64, len: u64, small: bool) -> bool {
     }
 }
 
+/// Side-effect-free check for diagnostics: does not increment counters or log.
+pub(super) fn would_ban(start: u64, len: u64, small: bool) -> bool {
+    use crate::phys::vram_tiles::{Exclusion, range_exclusion};
+    matches!(range_exclusion(start, len, !small && edge_ban_ok()), Exclusion::Banned(_))
+}
+
 /// Whether a range of `granules` 64 KiB pages with `excluded` (root tables, texture sources) and `hostile`
 /// (host-banned or cooling) pages among them is written by the CPU.
 pub(super) fn cpu_written(granules: u64, excluded: u64, hostile: u64) -> bool {

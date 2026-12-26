@@ -56,6 +56,11 @@ pub(super) fn reads_back(hash: &str) -> bool {
     hash.get(..8).is_some_and(|h| READ_BACK.binary_search(&h).is_ok())
 }
 
+/// Read-only peek of `BOOK` for diagnostics: returns `Some((steady, read_back))` if tracked.
+pub(super) fn status(start: u64, len: u64) -> Option<(bool, bool)> {
+    BOOK.lock().get(&(start, len)).map(|s| (s.steady, s.read_back))
+}
+
 /// The plan of `[start, start + len)`: small, or with trapped pages where enough of them fit.
 pub(super) fn plan(start: u64, len: u64) -> Option<Plan> {
     if len >= TRAP_MIN

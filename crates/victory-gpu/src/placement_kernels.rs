@@ -177,6 +177,19 @@ pub(crate) fn named_label(list: usize) -> Option<String> {
     filter.iter().any(|p| filter_matches(p, &hash, &label)).then_some(label)
 }
 
+/// Whether `hash` matches `VICTORY_PLACEMENT_KERNELS` (hash prefix or `name:<text>`).
+pub(crate) fn matches_compute(hash: &str) -> bool {
+    if !has_kernels() {
+        return false;
+    }
+    let filter = kernels();
+    if HAS_NAME_FILTERS.load(Ordering::Relaxed) == 1 {
+        return filter.iter().any(|p| hash.starts_with(p));
+    }
+    let label = victory_shaders::names::label(hash);
+    filter.iter().any(|p| filter_matches(p, hash, &label))
+}
+
 /// Zero-alloc cached counterpart to [`named_label`] for the per-flush audit path (`scratch_audit.rs`).
 pub(crate) fn named_label_arc(list: usize) -> Option<std::sync::Arc<str>> {
     use std::cell::RefCell;

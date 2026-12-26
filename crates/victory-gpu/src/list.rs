@@ -910,6 +910,9 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
         if !crate::pipeline::compute::is_compute(&shaders) {
             crate::taint::set_graphics(this as usize, shaders.iter().map(|s| (s.stage, s.hash().to_string())));
             crate::bvh_audit::note_graphics_bind(this as usize, shaders.iter().map(|s| (s.stage, s.hash())));
+            if crate::phys::vram_shadow::audit::all_enabled() {
+                crate::phys::vram_shadow::audit::note_graphics_bind(this as usize, shaders.iter().map(|s| (s.stage, s.hash())));
+            }
             if victory_vulkan::mesh_probe::enabled()
                 && let Some(ms) = shaders.iter().find(|s| s.stage == "mesh")
             {
@@ -942,6 +945,9 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
                     cs.hash(),
                     command.is_some(),
                 );
+                if crate::phys::vram_shadow::audit::all_enabled() {
+                    crate::phys::vram_shadow::audit::note_compute_shader(cs.hash(), cs.container());
+                }
             }
             victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_BOOKS);
             let sets = command
@@ -997,6 +1003,9 @@ fn graphics_bind(this: This, pipeline: This, gfx: &crate::pipeline::bind_facts::
     crate::settled_movie::note_bind_for_movie(shaders.iter().map(|s| (s.stage, s.hash())));
     crate::taint::set_graphics(this as usize, shaders.iter().map(|s| (s.stage, s.hash().to_string())));
     crate::bvh_audit::note_graphics_bind(this as usize, shaders.iter().map(|s| (s.stage, s.hash())));
+    if crate::phys::vram_shadow::audit::all_enabled() {
+        crate::phys::vram_shadow::audit::note_graphics_bind(this as usize, shaders.iter().map(|s| (s.stage, s.hash())));
+    }
     if victory_vulkan::mesh_probe::enabled()
         && let Some(hash) = gfx.mesh_hash.as_deref()
     {
@@ -1278,6 +1287,9 @@ mod record_call {
         super::state::flush_roots(this, false);
         crate::devmem::on_draw(this as usize);
         crate::placement::on_draw(this as usize);
+        if crate::phys::vram_shadow::audit::consumers_active() {
+            crate::phys::vram_shadow::audit::on_draw(this as usize, "draw");
+        }
         record(
             this,
             Command::Draw {
@@ -1308,6 +1320,9 @@ mod record_call {
         super::state::flush_roots(this, false);
         crate::devmem::on_draw(this as usize);
         crate::placement::on_draw(this as usize);
+        if crate::phys::vram_shadow::audit::consumers_active() {
+            crate::phys::vram_shadow::audit::on_draw(this as usize, "draw_indexed");
+        }
         record(
             this,
             Command::DrawIndexed {
@@ -1354,6 +1369,9 @@ mod record_call {
             return;
         }
         super::state::flush_roots(this, false);
+        if crate::phys::vram_shadow::audit::consumers_active() {
+            crate::phys::vram_shadow::audit::on_draw(this as usize, "draw_mesh");
+        }
         if crate::mesh_fallback::enabled() && crate::mesh_fallback::record(this, crate::mesh_fallback::Work::Direct { x, y, z }) {
             return;
         }
@@ -1430,6 +1448,9 @@ mod record_call {
         };
         // Must run even when `!vram_tiles::owns`: `keep_whole` calls `vram_shadow::check_view` first.
         crate::phys::vram_tiles::keep_whole(address, needed);
+        if crate::phys::vram_shadow::audit::consumers_active() {
+            crate::phys::vram_shadow::audit::on_indirect(this as usize, kind, address, needed, counter);
+        }
         super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
         let Some(args) = crate::resource::device_span_for(address, needed) else {
             return false;

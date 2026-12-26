@@ -50,6 +50,9 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
     }
     crate::skin_alloc::set_pipeline(list, &f.hash, command.is_some());
     crate::indirect_audit::note_compute_pipeline_arc(list, &f.hash, command.is_some());
+    if crate::phys::vram_shadow::audit::all_enabled() {
+        crate::phys::vram_shadow::audit::note_compute_shader(&f.hash, f.shader.container());
+    }
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_BOOKS);
     let sets = command
         .as_ref()
