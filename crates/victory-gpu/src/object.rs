@@ -130,6 +130,12 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
     refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
 }
 
+/// Whether a reference to `this` is left. Only for an object of ours that cannot be freed meanwhile.
+pub(crate) fn referenced(this: This) -> bool {
+    // SAFETY: the caller keeps the object whole.
+    unsafe { &*this }.refs.load(Ordering::Acquire) > 0
+}
+
 pub(crate) extern "win64" fn release(this: This) -> u32 {
     if !ours(this) {
         foreign("Release", this);

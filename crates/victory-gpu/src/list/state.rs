@@ -410,7 +410,7 @@ pub(super) struct ClearOp {
     pub(super) rects: smallvec::SmallVec<[[i32; 4]; 4]>,
 }
 
-// SAFETY: `record.resource` is kept alive until the list finishes (D3D12 lifetime rule).
+// SAFETY: a queued call pins `record.resource` (`defer::Held`).
 unsafe impl Send for ClearOp {}
 
 /// Captured arguments for `OMSetRenderTargets`.
@@ -419,7 +419,7 @@ pub(super) struct TargetsOp {
     pub(super) depth: Option<crate::descriptor::RtvRecord>,
 }
 
-// SAFETY: every `RtvRecord.resource` is kept alive until the list finishes (D3D12 lifetime rule).
+// SAFETY: a queued call pins every `RtvRecord.resource` (`defer::Held`).
 unsafe impl Send for TargetsOp {}
 
 /// `ClearRenderTargetView` / `ClearDepthStencilView` on the Vulkan path:
@@ -439,7 +439,7 @@ pub(super) fn clear_target(
     };
     let op = ClearOp { record, value, rects };
     if super::defer::enabled() && !super::defer::replaying() && !this.is_null() {
-        super::defer::take(this, || super::defer::Op::Clear(Box::new(op)));
+        super::defer::take(this, || super::defer::Op::Clear(Box::new(super::defer::Held::clear(op))));
         return;
     }
     clear_target_captured(this, op);
@@ -532,7 +532,7 @@ pub(super) extern "win64" fn targets(
     }
     let op = TargetsOp { color, depth: depth_rec };
     if super::defer::enabled() && !super::defer::replaying() && !this.is_null() {
-        super::defer::take(this, || super::defer::Op::Targets(Box::new(op)));
+        super::defer::take(this, || super::defer::Op::Targets(Box::new(super::defer::Held::targets(op))));
         return;
     }
     targets_captured(this, op);

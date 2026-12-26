@@ -5,8 +5,9 @@
 //! while one is held. Nothing ever waits for a pin.
 //!
 //! * [`Pins`] starts at 1, the resource's own share. A pin is one more, taken only under the shared lock of the views
-//!   with the view's entry live. The last release ([`let_go`]) first calls `descriptor::forget`, which takes that lock
-//!   alone: from there no new pin. Then it gives up the own share. Whoever takes the count to 0 has the `Box`.
+//!   with the view's entry live, or while the caller has the resource whole anyway ([`Pin::named`]). The last release
+//!   ([`let_go`]) first calls `descriptor::forget`, which takes that lock alone: from there no new pin from a view.
+//!   Then it gives up the own share. Whoever takes the count to 0 has the `Box`.
 //! * That is nearly always the release, which frees at once. A last [`Pin`] only queues the resource ([`DEFERRED`]),
 //!   and the next release of any resource frees it ([`free_deferred`]): the memory goes back through the title's own
 //!   allocator, which must run neither on a worker of ours nor under the locks a stamp's caller holds.
@@ -45,8 +46,12 @@ impl Pins {
     }
 }
 
-/// A texture that is not freed while this lives, released or not. (A raw pointer: it stays on its thread.)
+/// A resource that is not freed while this lives, released or not.
 pub(crate) struct Pin(This);
+
+// SAFETY: a pin reads the resource, whose fields never change and whose counts are atomic, and its drop is an atomic
+// subtract and a push behind a lock: any thread may do either.
+unsafe impl Send for Pin {}
 
 impl Pin {
     /// Pins `this`; `None` for null and for a buffer. Only under the lock of the views, with an entry that names
@@ -62,6 +67,27 @@ impl Pin {
         // Relaxed: `forget` takes the lock this is called under before the own share goes.
         r.pins.0.fetch_add(1, Ordering::Relaxed);
         Some(Pin(this))
+    }
+
+    /// Pins `this`, a buffer too; `None` for null. Only while the caller has it whole: during the title's call that
+    /// names it, or under another pin.
+    pub(crate) fn named(this: This) -> Option<Pin> {
+        if this.is_null() {
+            return None;
+        }
+        // Relaxed: a later release is ordered after the call by the title, as its own references are.
+        resource(this).pins.0.fetch_add(1, Ordering::Relaxed);
+        Some(Pin(this))
+    }
+
+    /// The title let go of its last reference.
+    pub(crate) fn released(&self) -> bool {
+        !object::referenced(self.0)
+    }
+
+    /// [`super::texture_memory`]. The pin does not keep memory the title mapped itself (above).
+    pub(crate) fn texture_memory(&self) -> Option<(*const u8, ResourceDesc)> {
+        super::texture_memory(self.0)
     }
 
     pub(crate) fn desc(&self) -> ResourceDesc {

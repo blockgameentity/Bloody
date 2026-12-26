@@ -17,11 +17,14 @@ use std::sync::atomic::{AtomicU8, Ordering::*};
 
 use super::{Barrier, This, copy_vulkan, state, views};
 
+#[path = "defer_held.rs"]
+mod held;
 #[path = "defer_pool.rs"]
 mod pool;
 #[path = "defer_queue.rs"]
 mod queue;
 
+pub(super) use held::Held;
 pub(super) use queue::{DrainReason, Queue, finish_lists};
 
 /// One deferred call: its arguments by value (kept `<= 64` bytes).
@@ -51,10 +54,10 @@ pub(super) enum Op {
     Enhanced(Box<super::Enhanced>),
     /// `super::record_memory_barrier` (`SyncX`).
     MemoryBarrier,
-    /// `OMSetRenderTargets` with `RtvRecord`s captured at the call.
-    Targets(Box<state::TargetsOp>),
-    /// `ClearRenderTargetView` / `ClearDepthStencilView` with `RtvRecord`, value, and rects captured.
-    Clear(Box<state::ClearOp>),
+    /// `OMSetRenderTargets` with `RtvRecord`s captured at the call, their resources pinned.
+    Targets(Box<Held<state::TargetsOp>>),
+    /// `ClearRenderTargetView` / `ClearDepthStencilView` with `RtvRecord`, value, and rects captured, its resource pinned.
+    Clear(Box<Held<state::ClearOp>>),
     /// `CopyBufferRegion`.
     CopyBuffer { dst: This, dst_offset: u64, src: This, src_offset: u64, len: u64 },
     /// `CopyMemoryToMemoryX`.
@@ -116,8 +119,8 @@ impl Op {
             }
             Op::Enhanced(e) => super::enhanced_apply(this, *e),
             Op::MemoryBarrier => super::record_memory_barrier(this),
-            Op::Targets(op) => state::targets_captured(this, *op),
-            Op::Clear(op) => state::clear_target_captured(this, *op),
+            Op::Targets(op) => (*op).run(this, state::targets_captured),
+            Op::Clear(op) => (*op).run(this, state::clear_target_captured),
             Op::CopyBuffer { dst, dst_offset, src, src_offset, len } => {
                 super::copy_buffer_region_now(this, dst, dst_offset, src, src_offset, len)
             }

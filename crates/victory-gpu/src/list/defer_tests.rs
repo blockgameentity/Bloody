@@ -468,6 +468,79 @@ fn a_reset_list_drops_nothing_it_was_told_and_a_freed_one_runs_nothing() {
     free(l);
 }
 
+fn release(resource: This) -> u32 {
+    crate::object::slot::<extern "win64" fn(This) -> u32>(resource, 0x10)(resource)
+}
+
+fn release_another() {
+    assert_eq!(release(crate::resource::test_buffer(0x100)), 0);
+}
+
+fn freed(textures: [This; 3]) -> [usize; 3] {
+    textures.map(|t| crate::resource::pin::test_freed(t as usize))
+}
+
+/// Queues `OMSetRenderTargets` (one colour, one depth) and a clear on `l`; the three textures they name.
+fn queue_targets(l: This) -> [This; 3] {
+    let textures = [(); 3].map(|()| crate::resource::test_texture_2d(64, 64, 28));
+    let mut slots = Box::new([[0u64; 16]; 3]);
+    let [color, depth, cleared] = slots.each_mut().map(|s| s.as_mut_ptr() as u64);
+    crate::descriptor::create_rtv(std::ptr::null(), textures[0], std::ptr::null(), color);
+    crate::descriptor::create_dsv(std::ptr::null(), textures[1], std::ptr::null(), depth);
+    crate::descriptor::create_rtv(std::ptr::null(), textures[2], std::ptr::null(), cleared);
+    state::targets(l, 1, &color, 0, &depth);
+    list::clear_rtv(l, cleared, &[0.0; 4], 0, std::ptr::null());
+    assert!(is_busy(l), "queued");
+    textures
+}
+
+/// A list the title gives up may lose its targets before our replay: `Reset` (which replays) and a dropped list
+/// (which does not) find them whole, and both let go of them.
+#[test]
+fn targets_released_before_the_replay_are_whole_until_it_ran() {
+    let _serial = crate::test_serial::lock();
+    let _mode = Mode::set(true, true);
+    for replayed in [true, false] {
+        let l = new_list();
+        let textures = queue_targets(l);
+        list::close(l);
+        let before = freed(textures);
+        for t in textures {
+            assert_eq!(release(t), 0, "the title sees its last reference go");
+        }
+        release_another();
+        assert_eq!(freed(textures), before, "freed while a queued call names them");
+        if replayed {
+            list::reset(l, 1usize as This, std::ptr::null());
+            assert!(!is_busy(l));
+        } else {
+            free(l);
+        }
+        release_another();
+        assert_eq!(freed(textures), before.map(|n| n + 1), "replayed: {replayed}");
+        if replayed {
+            free(l);
+        }
+    }
+}
+
+/// A submission finishes its lists first, so from there a release frees at once.
+#[test]
+fn a_submitted_list_holds_no_target() {
+    let _serial = crate::test_serial::lock();
+    let _mode = Mode::set(true, true);
+    let l = new_list();
+    let textures = queue_targets(l);
+    list::close(l);
+    list::finish_deferred(&[l]);
+    let before = freed(textures);
+    for t in textures {
+        assert_eq!(release(t), 0);
+    }
+    assert_eq!(freed(textures), before.map(|n| n + 1));
+    free(l);
+}
+
 /// `cargo nextest run -p victory-gpu --release --run-ignored only bench_defer --no-capture`
 #[test]
 #[ignore]
