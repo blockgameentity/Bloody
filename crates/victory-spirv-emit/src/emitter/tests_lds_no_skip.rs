@@ -446,7 +446,7 @@ fn held(p: &NativeProgram) -> (ir::Program, Structured, Vec<bool>, Vec<bool>) {
     let (held, emits) = {
         let mut e = super::Emitter::new(p, &ir, &st, &io, &res);
         e.plan_mask_words();
-        (super::lds_no_skip::held_blocks(&e), e.lds_plan.emits.clone())
+        (super::lds_no_skip::held_blocks(&e, 0), e.lds_plan.emits.clone())
     };
     (ir, st, held, emits)
 }

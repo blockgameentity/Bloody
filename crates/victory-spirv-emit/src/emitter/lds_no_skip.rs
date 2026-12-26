@@ -111,10 +111,17 @@ pub(super) fn uniform_blocks(program: &NativeProgram, p: &Program, st: &Structur
 /// Blocks the structured form must emit once: those that may get a barrier of the LDS plan, and those where
 /// the emitter exchanges the halves' words with barriers of its own ([`exchanges`]). `cfg_norm` copies a
 /// block shared by several arms, one copy an arm, and lanes that came by different arms would wait at
-/// different barriers, or read a word nobody published. Without the switch: only what `barrier_no_skip` holds.
-pub(super) fn held_blocks(e: &Emitter<'_>) -> Vec<bool> {
-    if !enabled() {
+/// different barriers, or read a word nobody published. Without the switch: only what `barrier_no_skip` holds;
+/// `level`: the nesting's.
+pub(super) fn held_blocks(e: &Emitter<'_>, level: u8) -> Vec<bool> {
+    if !strict() {
         return super::barrier_no_skip::held_blocks(e);
+    }
+    if !enabled() {
+        let mut held = parted_blocks(e, level);
+        // Empty where that rule holds nothing.
+        held.iter_mut().zip(super::barrier_no_skip::held_blocks(e)).for_each(|(h, b)| *h |= b);
+        return held;
     }
     let held: Vec<bool> = (0..e.ir.blocks.len())
         .map(|b| e.lds_plan.emits.get(b).copied().unwrap_or(false) || exchanges(e, b))
@@ -124,6 +131,32 @@ pub(super) fn held_blocks(e: &Emitter<'_>) -> Vec<bool> {
         PLAN.set(Plan::Held);
     }
     held
+}
+
+/// The old plan's share of [`held_blocks`]: the blocks nesting `level` would copy into arms that lanes of one
+/// workgroup may take apart. A copy per arm of a branch the workgroup takes together stays allowed; it is what
+/// lets such a program nest at all. If none nests with these held, the per-lane state machine takes it, which
+/// exchanges in the entry block only.
+fn parted_blocks(e: &Emitter<'_>, level: u8) -> Vec<bool> {
+    let n = e.ir.blocks.len();
+    let sites: Vec<bool> =
+        (0..n).map(|b| e.lds_plan.emits.get(b).copied().unwrap_or(false) || exchanges(e, b)).collect();
+    let mut held = vec![false; n];
+    if !sites.contains(&true) {
+        return held;
+    }
+    let flow = super::lane_flow::Flow::of(e.ir, e.st);
+    let mut splits = flow.divergent.clone();
+    splits.iter_mut().zip(&e.lane_xchg.split).for_each(|(s, x)| *s |= x);
+    loop {
+        let cfg = super::cfg_norm::NormCfg::build_with(&e.ir.blocks, &e.st.exits, level, &held);
+        let parted = super::lane_reload::parted_copies(&cfg, &flow, &splits, &sites);
+        // A held block is in the graph once: each round holds one more.
+        if parted.is_empty() {
+            return held;
+        }
+        parted.into_iter().for_each(|b| held[b] = true);
+    }
 }
 
 /// Whether the emitter may exchange words between the halves in block `b`: at a uniform point, for a

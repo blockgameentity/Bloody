@@ -53,6 +53,8 @@ pub(crate) struct LaneXchg {
     pub(crate) size: Option<u32>,
     /// Blocks every invocation of the workgroup runs exactly once.
     pub(crate) uniform: Vec<bool>,
+    /// Blocks whose branch may send lanes of the workgroup apart (the exact plan).
+    pub(crate) split: Vec<bool>,
     /// The workgroup array of dwords, once declared.
     pub(crate) var: Option<Id>,
     /// The word the next `v_readlane_b32` arm returns, made at its uniform point.
@@ -161,6 +163,7 @@ impl LaneXchg {
         Self {
             size: Some(size),
             uniform,
+            split: Vec::new(),
             var: None,
             pending: None,
             first_words: Vec::new(),

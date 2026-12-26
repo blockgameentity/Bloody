@@ -179,7 +179,7 @@ impl LaneXchg {
             return Self::default();
         }
         let n = ir.blocks.len();
-        let Flow { succ, divergent, leaves: early, reach } = Flow::of(ir, st);
+        let Flow { succ, mut divergent, leaves: early, reach } = Flow::of(ir, st);
         let cyc = blocks_in_cycles(n, &succ);
         // `to` is reached from `from` along some path (not counting `from` itself unless on a cycle).
         let reaches = |from: usize, to: usize| -> bool {
@@ -210,9 +210,10 @@ impl LaneXchg {
             }
             false
         };
-        let mut uniform: Vec<bool> = if loops_wanted() {
-            control_uniform(&succ, &divergent, &early, &reach)
-        } else {
+        let sites = |divergent: &[bool]| -> Vec<bool> {
+            if loops_wanted() {
+                return control_uniform(&succ, divergent, &early, &reach);
+            }
             (0..n)
                 .map(|blk| {
                     reach[blk]
@@ -222,12 +223,19 @@ impl LaneXchg {
                 })
                 .collect()
         };
-        // `Flow` takes a word one wave shares for one the workgroup shares. With several waves in the group a
-        // wave can go into an exchange alone, and its barrier waits for all of them.
-        if super::lds_no_skip::strict() && several_waves(program) {
+        let uniform = if !super::lds_no_skip::strict() {
+            sites(&divergent)
+        } else if several_waves(program) {
+            // `Flow` takes a word one wave shares for one the workgroup shares. With several waves in the group a
+            // wave can go into an exchange alone, and its barrier waits for all of them.
             let group = super::barrier_flow::workgroup_uniform_closed(program, ir, st, Default::default());
-            uniform.iter_mut().zip(group).for_each(|(at, all)| *at &= all);
-        }
+            for x in (0..n).filter(|&x| group[x]) {
+                divergent[x] |= succ[x].iter().any(|&t| !group[t]);
+            }
+            sites(&divergent).into_iter().zip(group).map(|(at, all)| at && all).collect()
+        } else {
+            super::lane_reload::split_by_reloads(ir, st, &succ, &mut divergent, sites)
+        };
         // `VICTORY_LANE_EXACT_TRACE=1`: why each block is or is not a uniform point (census aid).
         if std::env::var_os("VICTORY_LANE_EXACT_TRACE").is_some() {
             for blk in 0..n {
@@ -249,7 +257,7 @@ impl LaneXchg {
             StageIo::Cs(cs) => cs.threads.iter().map(|t| (*t).max(1)).product::<u32>(),
             _ => wave::CONSOLE_WAVE,
         };
-        Self { size: Some(size), uniform, exact: true, banks: banks_enabled(), ..Self::default() }
+        Self { size: Some(size), uniform, split: divergent, exact: true, banks: banks_enabled(), ..Self::default() }
     }
 }
 
