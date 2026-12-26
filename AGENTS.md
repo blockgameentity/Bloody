@@ -173,7 +173,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       ClassifiedFull,_Low,_High}`) and all leave the per-lane state machine: `8e2d5008` 23.6k -> 18.0k lines, hot loop
       21.4k -> 2.5k lines and 285 -> 15 global loads per trip (static, `scripts/kernel-static`).
     - No switch (2026-12-26, CPU-proved only, needs a warm): an LDS barrier due under an open lane guard of the entry block is emitted (d2c25592: `ds_write`, then
-      `ds_or` raced between the halves); in other blocks still only with `VICTORY_LDS_NO_SKIP=1`. And `VICTORY_MASK_LANE_BITS` (default on) handles EXEC halves written from
+      `ds_or` raced between the halves); in other blocks with `VICTORY_LDS_NO_SKIP` (keyed, default on since w362, `=0` = old:
+      no more dark squares on car doors; about 0 ms a frame in sum). `VICTORY_BARRIER_CLOSED=1` (off) also sends nine programs with an `s_barrier` to the per-lane state machine: +1.0 ms. `VICTORY_MASK_LANE_BITS` (default on) handles EXEC halves written from
       registers and 64-bit constants whose dwords differ.
     - `VICTORY_LANE_FF1_REUSE`, `VICTORY_LANE_UNIFORM`, `VICTORY_INLOOP_RESOLVE_LCA` = `auto` (2026-12-26, off, no A/B yet): on only in programs where one
       exchanged wave mask answers three or more later ones: 8 of 1,021 compute programs, 39 barriers fewer. `docs/status/lane-auto-2026-12-26.md`.

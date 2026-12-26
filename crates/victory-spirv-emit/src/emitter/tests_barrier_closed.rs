@@ -106,14 +106,14 @@ fn a_barrier_in_nested_uniform_arms_keeps_its_module() {
     assert!(open == closed, "byte-identical");
 }
 
-/// Unset it follows `VICTORY_LDS_NO_SKIP`; `0` takes the two apart.
+/// Unset it is open, whatever `VICTORY_LDS_NO_SKIP` says.
 #[test]
-fn unset_follows_the_lds_switch() {
+fn unset_is_open_with_either_lds_switch() {
     let p = in_a_divergent_arm();
     set("VICTORY_BARRIER_CLOSED", None);
-    for (lds, want) in [(None, BarrierFlow::Uniform), (Some("1"), BarrierFlow::Divergent)] {
+    for lds in [None, Some("0"), Some("1")] {
         set("VICTORY_LDS_NO_SKIP", lds);
-        assert_eq!(flow(&p), want, "{lds:?}");
+        assert_eq!(flow(&p), BarrierFlow::Uniform, "{lds:?}");
     }
     set("VICTORY_BARRIER_CLOSED", Some("0"));
     assert_eq!(flow(&p), BarrierFlow::Uniform);

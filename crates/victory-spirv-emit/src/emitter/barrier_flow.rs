@@ -70,7 +70,7 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
 }
 
 /// `VICTORY_BARRIER_CLOSED` (keyed): whether [`classify`] closes control dependence over nested branches.
-/// Unset: as `VICTORY_LDS_NO_SKIP`, so off by default; `0` keeps it open with that switch on.
+/// Off by default, also with `VICTORY_LDS_NO_SKIP` (whose own barriers always use the closed analysis).
 ///
 /// `if (lane) { if (uniform) { s_barrier } }`: the barrier's own branch is uniform, the one around it is
 /// not, and only the outer arm's lanes arrive. Open, that is `Uniform` and the structured module holds an
@@ -80,14 +80,11 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
 /// Off, because of the 53 programs with `s_barrier` that a world run binds only three differ
 /// (`CS_BatchCullPreSkinnedMeshlets*`: 7b819595016e6412, d7afc2a74c23ebe0, 68fd7d3094257203). Their outer
 /// tests compare an LDS word and a texel every lane reads at one address, uniform in fact but not to this
-/// analysis, so the structured module is right and the machine would only be slower.
+/// analysis, so the structured module is right and the machine would only be slower. Priced live (w362): nine
+/// programs, +1.0 ms a frame, `CS_FormulaOperation` 2b1c348041e3c771 alone 0.04 -> 1.01 ms.
 /// Census: `ARCHDIFF_BARRIER_CENSUS=VICTORY_BARRIER_CLOSED`.
 fn closed_for_s_barrier() -> bool {
-    match std::env::var_os("VICTORY_BARRIER_CLOSED") {
-        Some(v) if v == "1" => true,
-        Some(v) if v == "0" => false,
-        _ => super::lds_no_skip::strict(),
-    }
+    std::env::var_os("VICTORY_BARRIER_CLOSED").is_some_and(|v| v == "1")
 }
 
 /// Blocks every invocation of a workgroup reaches or none does: not control dependent on a branch that

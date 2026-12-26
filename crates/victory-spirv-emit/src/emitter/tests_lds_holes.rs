@@ -237,10 +237,10 @@ fn a_wave_that_goes_alone_makes_no_exchange() {
     assert!(on.is_empty(), "{on:?}");
 }
 
-/// Unset is `0`, for every program of the barrier tests on both host widths. `LDS_DIGESTS=1` prints a digest of
+/// Unset is `1`, for every program of the barrier tests on both host widths. `LDS_DIGESTS=1` prints a digest of
 /// each such module, to compare two builds.
 #[test]
-fn the_switch_unset_is_the_module_of_the_switch_off() {
+fn the_switch_unset_is_the_module_of_the_switch_on() {
     let mut all = vec![
         ("lds after a loop", lds_after_a_loop()),
         ("s_barrier in a loop", s_barrier_in_a_loop()),
@@ -258,11 +258,11 @@ fn the_switch_unset_is_the_module_of_the_switch_off() {
     for host in [32, 64] {
         victory_shader::emit::set_host_max_wave(host);
         for (name, p) in &all {
-            let zero = module(p, false);
+            let on = module(p, true);
             // SAFETY: nextest runs each test in its own process.
             unsafe { std::env::remove_var("VICTORY_LDS_NO_SKIP") };
             let unset = crate::driver::translate_program(p).expect("translates").spirv;
-            assert!(unset == zero, "{name}, host {host}");
+            assert!(unset == on, "{name}, host {host}");
             if std::env::var_os("LDS_DIGESTS").is_some() {
                 // FNV-1a.
                 let sum = unset.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));

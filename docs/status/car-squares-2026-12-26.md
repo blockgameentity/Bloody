@@ -2,7 +2,7 @@
 
 `w328-uw` at 92 s: about ten ~16 px squares on a car trunk. Cause: most likely lost rays, because
 `CS_RayBudgeting_Cull_RayBinning` counts a tile's rays without a workgroup barrier at host wave 32.
-Switch: `VICTORY_LDS_NO_SKIP=1 VICTORY_BARRIER_CLOSED=0` (both exist, keyed, need a warm). Not the default: result-212.
+Switch: `VICTORY_LDS_NO_SKIP=1 VICTORY_BARRIER_CLOSED=0` (both exist, keyed, need a warm). The first is the default since w362 (2026-12-26), the second is off unless `=1`.
 
 ## Proved
 

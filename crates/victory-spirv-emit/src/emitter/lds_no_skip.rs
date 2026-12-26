@@ -1,4 +1,4 @@
-//! `VICTORY_LDS_NO_SKIP=1` (keyed; off by default until measured): LDS phases behind a mask skip.
+//! `VICTORY_LDS_NO_SKIP` (keyed; on by default, `=0` = old): LDS phases behind a mask skip.
 //!
 //! `if (any lane) { lds = 0; lds += x; y = lds }` in an 8x8x1 wave64 group has no `s_barrier`: the group
 //! is one console wave and its instructions are the order. On a 32-lane host the halves race, and
@@ -39,7 +39,7 @@ use super::{Emitter, wave};
 
 /// The switch, whichever plan the program ends up with.
 pub(super) fn strict() -> bool {
-    std::env::var_os("VICTORY_LDS_NO_SKIP").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_LDS_NO_SKIP").is_none_or(|v| v != "0")
 }
 
 /// The switch, and the program keeps the plan that needs its blocks held.
