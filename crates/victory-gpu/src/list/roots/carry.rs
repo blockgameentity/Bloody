@@ -4,8 +4,8 @@
 //! run on the async compute lane or held behind a title `Wait` is then waited
 //! for on the timeline that actually runs it before the ring reuses a slice.
 
-use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Release, Relaxed}};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Release, Relaxed}};
 use victory_vulkan::pipeline::PARAMETERS_SLICE_BYTES;
 
 use super::store::{ListMeta, with_list};
@@ -13,63 +13,102 @@ use super::store::{ListMeta, with_list};
 // The recording thread appends. Submission reads only after Close, using a clone
 // of the metadata so even a concurrent Reset cannot invalidate the storage.
 // Keep short lists entirely in the existing metadata allocation. Longer lists
-// overflow to their own vector, never a shard shared by other recording jobs.
+// overflow to chunks of their own, never a shard shared by other recording jobs.
 const INLINE: usize = 32;
+/// Entries of the first overflow chunk; each later one holds twice the one before.
+const FIRST: usize = 128;
+const CHUNKS: usize = 32;
 
+/// One `(slice index, lap)`.
+struct Slot {
+    idx: AtomicU32,
+    lap: AtomicU64,
+}
+
+impl Slot {
+    const fn new() -> Self {
+        Self { idx: AtomicU32::new(0), lap: AtomicU64::new(0) }
+    }
+
+    #[inline]
+    fn get(&self) -> (u32, u64) {
+        (self.idx.load(Relaxed), self.lap.load(Relaxed))
+    }
+
+    #[inline]
+    fn set(&self, (idx, lap): (u32, u64)) {
+        self.idx.store(idx, Relaxed);
+        self.lap.store(lap, Relaxed);
+    }
+}
+
+type Chunk = OnceLock<Box<[Slot]>>;
+
+/// An append-only log with one writer.
+///
+/// A push takes no lock on purpose. It runs right after a 1 KiB slice went into the write-combined
+/// ring, and a locked instruction there waits until all those stores have left the core. The
+/// overflow was a mutexed `Vec`, so every publish past the 32nd of a list paid that wait here.
+/// Chunks never move, so an entry below `len` stays readable while the writer appends.
 pub(super) struct History {
     len: AtomicUsize,
-    prefix: [AtomicU64; INLINE],
-    overflow: Mutex<Vec<(u32, u64)>>,
+    prefix: [Slot; INLINE],
+    overflow: OnceLock<Box<[Chunk; CHUNKS]>>,
+}
+
+/// `(chunk, place in it)` of overflow entry `at`.
+#[inline]
+fn locate(at: usize) -> (usize, usize) {
+    let chunk = (at / FIRST + 1).ilog2() as usize;
+    (chunk, at - FIRST * ((1 << chunk) - 1))
 }
 
 impl History {
     pub(super) fn new() -> Self {
         Self {
             len: AtomicUsize::new(0),
-            prefix: [const { AtomicU64::new(0) }; INLINE],
-            overflow: Mutex::new(Vec::new()),
+            prefix: [const { Slot::new() }; INLINE],
+            overflow: OnceLock::new(),
         }
     }
 
+    /// The slot of entry `at`, its chunk allocated on first use.
+    #[inline]
+    fn slot(&self, at: usize) -> &Slot {
+        if let Some(slot) = self.prefix.get(at) {
+            return slot;
+        }
+        let (chunk, place) = locate(at - INLINE);
+        let chunks = self.overflow.get_or_init(|| Box::new([const { Chunk::new() }; CHUNKS]));
+        &chunks[chunk].get_or_init(|| (0..FIRST << chunk).map(|_| Slot::new()).collect())[place]
+    }
+
+    #[inline]
     fn push(&self, at: (u32, u64)) {
         let n = self.len.load(Relaxed);
-        if n <= INLINE && let Some(p) = pack(at) {
-            if n != 0 && self.prefix[n - 1].load(Relaxed) == p {
-                return;
-            }
-            if n < INLINE {
-                self.prefix[n].store(p, Relaxed);
-                self.len.store(n + 1, Release);
-                return;
-            }
+        if n != 0 && self.slot(n - 1).get() == at {
+            return;
         }
-        // Stay on the overflow path even for a non-packable lap before the prefix fills.
-        let mut tail = self.overflow.lock();
-        if tail.last() != Some(&at) {
-            tail.push(at);
-        }
-        if n <= INLINE {
-            self.len.store(INLINE + 1 + n, Release);
-        }
+        self.slot(n).set(at);
+        self.len.store(n + 1, Release);
     }
 
     fn extend(&self, out: &mut Vec<(u32, u64)>) {
         let n = self.len.load(Acquire);
-        let prefix = if n > INLINE { n - INLINE - 1 } else { n };
-        out.extend(self.prefix[..prefix].iter().map(|slot| {
-            let p = slot.load(Relaxed);
-            ((p & 0xff_ffff) as u32, p >> 24)
-        }));
-        if n > INLINE {
-            out.extend_from_slice(&self.overflow.lock());
+        out.reserve(n);
+        out.extend(self.prefix.iter().take(n).map(Slot::get));
+        let mut left = n.saturating_sub(INLINE);
+        for chunk in self.overflow.get().into_iter().flat_map(|c| c.iter()) {
+            let Some(chunk) = chunk.get().filter(|_| left != 0) else { break };
+            let take = left.min(chunk.len());
+            out.extend(chunk[..take].iter().map(Slot::get));
+            left -= take;
         }
     }
 
+    /// Forgets the entries and keeps the chunks.
     pub(super) fn clear(&self) {
-        let n = self.len.swap(0, Release);
-        if n > INLINE {
-            self.overflow.lock().clear();
-        }
+        self.len.store(0, Release);
     }
 }
 
@@ -77,17 +116,6 @@ impl History {
 pub(crate) fn slice_at(offset: u32) -> (u32, u64) {
     let idx = (u64::from(offset) / PARAMETERS_SLICE_BYTES) as u32;
     (idx, victory_vulkan::slice_carry::lap_of(idx as usize))
-}
-
-#[inline]
-fn pack(at: (u32, u64)) -> Option<u64> {
-    let (idx, lap) = at;
-    if idx < (1 << 24) && lap < (1 << 40) {
-        let p = (lap << 24) | u64::from(idx);
-        (p != u64::MAX).then_some(p)
-    } else {
-        None
-    }
 }
 
 /// Mesh fallback or a publish without a pre-existing list entry.
@@ -149,5 +177,64 @@ mod tests {
             history.extend(&mut got);
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn overflow_places_are_dense_and_inside_their_chunk() {
+        let mut expected = (0, 0);
+        for at in 0..FIRST * 40 {
+            assert_eq!(locate(at), expected, "entry {at}");
+            expected.1 += 1;
+            if expected.1 == FIRST << expected.0 {
+                expected = (expected.0 + 1, 0);
+            }
+        }
+        assert!(locate(u32::MAX as usize).0 < CHUNKS);
+    }
+
+    /// Against the rule itself: every entry in order, a repeat of the last one once.
+    #[test]
+    fn matches_a_plain_vec_at_every_length_and_after_clear() {
+        let history = History::new();
+        for lap in [3u64, 1 << 40, u64::MAX] {
+            let mut expected: Vec<(u32, u64)> = Vec::new();
+            for i in 0..(INLINE + FIRST * 7 + 3) as u32 {
+                // Every third entry repeats the one before; indices come back after a while.
+                let at = ((i - u32::from(i % 3 == 2)) % 97, lap);
+                history.push(at);
+                if expected.last() != Some(&at) {
+                    expected.push(at);
+                }
+                let n = expected.len();
+                if n <= INLINE + 2 || n.is_multiple_of(FIRST) || n % FIRST == INLINE {
+                    let mut got = vec![(7, 7)];
+                    history.extend(&mut got);
+                    assert_eq!(got[0], (7, 7));
+                    assert_eq!(got[1..], expected);
+                }
+            }
+            history.clear();
+            let mut got = Vec::new();
+            history.extend(&mut got);
+            assert!(got.is_empty());
+        }
+    }
+
+    /// Submission reads through its own clone; what it sees is always a whole prefix.
+    #[test]
+    fn a_reader_beside_the_writer_sees_a_prefix() {
+        const N: u32 = 20_000;
+        let history = History::new();
+        std::thread::scope(|s| {
+            s.spawn(|| (0..N).for_each(|i| history.push((i, u64::from(i) << 8))));
+            loop {
+                let mut got = Vec::new();
+                history.extend(&mut got);
+                assert!(got.iter().enumerate().all(|(i, &e)| e == (i as u32, (i as u64) << 8)));
+                if got.len() == N as usize {
+                    break;
+                }
+            }
+        });
     }
 }
