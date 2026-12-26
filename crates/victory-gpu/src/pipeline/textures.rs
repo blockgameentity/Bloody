@@ -17,6 +17,9 @@ use victory_vulkan::view_shape::ViewShape;
 
 #[path = "texture_slots.rs"]
 pub(super) mod slots;
+#[path = "textures_now.rs"]
+mod now;
+use now::{give_up_image, placed_slot_now, view_of_memory_now};
 
 /// Set 1 is split in two disjoint ranges: ordinary textures take `1..PLACED_BASE`,
 /// `View::Placed` ones `PLACED_BASE..SAMPLED_COUNT`. They used to overlap on
@@ -309,9 +312,13 @@ fn placed_texture_lookup(
         if desc_matches && !stale { crate::hazard::placed_owner_written(addr, desc) } else { (addr as usize, false) };
     let pending_remake = desc_matches && !stale && crate::target::is_remake_pending(addr as usize);
     let mut dirty_volatile = false;
+    let mut recorded = false;
     if desc_matches && !stale && !pending_remake && owner == addr as usize && !written {
         dirty_volatile = match super::placed_volatile::status(addr, desc) {
-            Status::Dirty => true,
+            Status::Dirty => {
+                recorded = true;
+                true
+            }
             Status::Due(due) if compared.is_none() => {
                 // Not under the shard lock: it hashes the texture. Then look again.
                 drop(map);
@@ -325,7 +332,9 @@ fn placed_texture_lookup(
         // The image and Set 1 slots stay; `make_placed_texture` writes the
         // image again in place and, when it cannot, retires it then.
         drop(map);
-        if !pending_remake {
+        if recorded {
+            crate::target::mark_remake_rewritten(addr as usize);
+        } else if !pending_remake {
             crate::target::mark_remake_pending(addr as usize);
         }
         return None;
@@ -453,44 +462,38 @@ pub(crate) fn make_placed_texture(
     let Some(recorder) = crate::record::shared() else {
         return 0;
     };
-    let before = super::placed_volatile::before(addr, desc);
+    let mut before = super::placed_volatile::before(addr, desc);
     // A stale or volatile texture whose image is written again (`VICTORY_REMAKE_IN_PLACE=1`):
     // its slots are still the cached ones.
-    if crate::target::take_remake_pending(addr as usize) {
+    if let Some(_running) = crate::target::take_remake_pending(addr as usize) {
         let in_batch = crate::target::gpu_detile::in_batch();
         if in_batch { crate::target::gpu_detile::mark_pending_owner(addr as usize, 0); }
         let remade = crate::target::remake_in_place(recorder.device(), addr as usize, addr, desc, 0, 0, true);
         if remade {
             super::placed_volatile::made(addr, desc, &before, true);
-            let slot_now = placed_slots(addr).read().as_ref().and_then(|m| m.get(&addr)).and_then(|entries| {
-                entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key).map(|e| e.3).filter(|b| b.current(addr as usize)).map(|b| b.slot)
-            });
-            if let Some(slot) = slot_now {
+            if let Some(slot) = placed_slot_now(addr, desc, first, plane, view_key) {
                 crate::target::touch(addr as usize);
                 victory_vulkan::stats::slot_named(slot);
                 return slot;
             }
         } else {
             if in_batch { crate::target::gpu_detile::unmark_pending_owner(addr as usize, 0); }
-            super::placed_volatile::unshare_rewritten(addr);
-            super::placed_volatile::forget(addr, before.seen);
-            if let Some(m) = placed_slots(addr).write().as_mut() {
-                m.remove(&addr);
-            }
-            crate::hazard::retiring(addr as usize, crate::hazard::Reason::Stale);
-            crate::target::retire(addr as usize);
-            crate::target::reopen_dead::reopen(&[addr as usize]);
+            give_up_image(addr, before.seen);
+        }
+    } else if crate::target::is_remake_running(addr as usize)
+        && let Some(slot) = placed_slot_now(addr, desc, first, plane, view_key)
+    {
+        // Another worker writes this image again: its slot stays, and there is nothing to upload.
+        crate::target::gpu_detile::wait_if_pending_owner(addr as usize);
+        if crate::target::touch(addr as usize) {
+            victory_vulkan::stats::slot_named(slot);
+            return slot;
         }
     }
-    let view_timer = crate::counters::time(crate::counters::Stage::PlacedView);
-    let mut uploaded = false;
-    let view_made =
-        crate::target::sampled_placed_view(recorder.device(), addr, desc, first, plane, cache_dxgi, shape, &mut uploaded);
-    view_timer.done();
-    // Before the ways out below: the image stays and a later bind reuses it.
-    if uploaded || view_made.is_some() {
-        super::placed_volatile::made(addr, desc, &before, uploaded);
-    }
+    let view_made = view_of_memory_now(addr, desc, &mut before, |uploaded| {
+        let _t = crate::counters::time(crate::counters::Stage::PlacedView);
+        crate::target::sampled_placed_view(recorder.device(), addr, desc, first, plane, cache_dxgi, shape, uploaded)
+    });
     let Some((view_raw, shader_read_only)) = view_made else { return 0; };
     crate::counters::PLACED_RING.bind();
     let Some(slot) = reserve_placed_slot() else { return 0; };

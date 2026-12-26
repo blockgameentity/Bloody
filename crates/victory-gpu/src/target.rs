@@ -124,8 +124,8 @@ mod keep;
 mod level;
 mod inplace;
 pub(crate) use inplace::{
-    enabled as remake_in_place_enabled, is_pending as is_remake_pending,
-    mark_pending as mark_remake_pending, remake as remake_in_place,
+    enabled as remake_in_place_enabled, is_pending as is_remake_pending, is_running as is_remake_running,
+    mark_pending as mark_remake_pending, mark_rewritten as mark_remake_rewritten, remake as remake_in_place,
     take_pending as take_remake_pending,
 };
 mod content_hash;

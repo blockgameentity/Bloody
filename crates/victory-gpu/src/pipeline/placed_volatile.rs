@@ -27,7 +27,8 @@
 //!   could not be read is asked about again. A rewritten one stays `dirty` until its
 //!   image is made again, so every thread gets the same answer;
 //! * an image reused from another address over the same pages (`phys_cache`) is compared by the
-//!   hash it was filled with (`target::shared_bytes`), not taken to show the memory of now.
+//!   hash it was filled with (`target::shared_bytes`), not taken to show the memory of now. One of
+//!   old bytes is given up and the image made in the same bind (`textures::view_of_memory_now`).
 //!
 //! The upload is hashed once either way, before it instead of after. `placed_volatile.*` counts.
 //!
@@ -296,7 +297,8 @@ pub(crate) fn before(addr: u64, desc: &ResourceDesc) -> Before {
 }
 
 /// Notes that the placed texture at `addr` has an image. `uploaded`: it was filled since `before`.
-pub(crate) fn made(addr: u64, desc: &ResourceDesc, before: &Before, uploaded: bool) {
+/// Whether the image was there already and is known to show other bytes than the memory held at `before`.
+pub(crate) fn made(addr: u64, desc: &ResourceDesc, before: &Before, uploaded: bool) -> bool {
     let ordered = ordered();
     let bytes = if ordered { before.bytes } else { hashed(addr, desc) };
     let Some((hash, frame)) = bytes else {
@@ -304,20 +306,22 @@ pub(crate) fn made(addr: u64, desc: &ResourceDesc, before: &Before, uploaded: bo
         if ordered && uploaded {
             forget(addr, before.seen);
         }
-        return;
+        return false;
     };
     let key = addr as usize;
     let shown = if ordered && !uploaded { shared_bytes::of(key) } else { None };
     if ordered && uploaded {
         shared_bytes::note(key, hash);
     }
-    if shown.is_some_and(|h| h != hash) {
+    let old = shown.is_some_and(|h| h != hash);
+    if old {
         REUSED_OLD.fetch_add(1, Ordering::Relaxed);
     }
     let mut book = SEEN.write();
     if book.commit(ordered, addr, before.seen, hash, frame, uploaded, shown) {
         SEEN_COUNT.fetch_add(1, Ordering::Release);
     }
+    old
 }
 
 /// Call before retiring `addr`'s image: if it is known to show old bytes, another address's image

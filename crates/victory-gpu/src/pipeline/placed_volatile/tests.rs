@@ -179,22 +179,23 @@ fn a_rewrite_between_the_upload_and_the_note_is_found_in_real_memory() {
     let _serial = crate::test_serial::lock();
     let desc = ResourceDesc::sampled(71, 256, 256);
     let size = crate::resource::texture_layout(&desc).expect("BC1 layout").size as usize;
-    for on in [false, true] {
-        with_rules(on, || {
-            let mut memory = vec![0u8; size];
-            let addr = memory.as_mut_ptr() as u64;
-            let before = before(addr, &desc);
-            // SAFETY: `memory` lives to the end of this pass and nothing else borrows it.
-            unsafe { std::ptr::write_volatile((addr as *mut u8).add(100), 1) };
-            made(addr, &desc, &before, true);
-            crate::frame::test_advance();
-            let Status::Due(due) = status(addr, &desc) else { panic!("a new frame asks for a check") };
-            compare(addr, &desc, due);
-            assert_eq!(status(addr, &desc) == Status::Dirty, on);
-            forget(addr, seen(addr));
-            drop(memory);
-        });
+    // `None`: no override, what a run without the switch gets.
+    for rules in [Some(false), None] {
+        TEST_ORDERED.with(|t| t.set(rules));
+        let mut memory = vec![0u8; size];
+        let addr = memory.as_mut_ptr() as u64;
+        let before = before(addr, &desc);
+        // SAFETY: `memory` lives to the end of this pass and nothing else borrows it.
+        unsafe { std::ptr::write_volatile((addr as *mut u8).add(100), 1) };
+        made(addr, &desc, &before, true);
+        crate::frame::test_advance();
+        let Status::Due(due) = status(addr, &desc) else { panic!("a new frame asks for a check") };
+        compare(addr, &desc, due);
+        assert_eq!(status(addr, &desc) == Status::Dirty, rules.is_none());
+        forget(addr, seen(addr));
+        drop(memory);
     }
+    TEST_ORDERED.with(|t| t.set(None));
 }
 
 /// Fault 4: a second address is handed an image filled before the CPU rewrote the shared pages.

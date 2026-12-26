@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Rele
 
 use victory_vulkan::device::Device;
 
-use super::{DESCRIPTIONS, TARGETS, gpu_detile, phys_cache, prep};
+use super::{DESCRIPTIONS, TARGETS, gpu_detile, phys_cache, prep, shared_bytes};
 use crate::resource::ResourceDesc;
 
 fn enabled_with(var: Option<&str>, async_compute: bool) -> bool {
@@ -56,35 +56,82 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Asked {
+    /// A remake is wanted and nobody took it yet.
+    marked: bool,
+    /// Workers between [`take_pending`] and the end of their remake.
+    running: u32,
+}
+
 /// Keys whose cached bind found them stale/rewritten and left the image for a
-/// worker to write again (`take_pending`).
-static PENDING: parking_lot::Mutex<Option<std::collections::HashSet<usize>>> = parking_lot::Mutex::new(None);
+/// worker to write again (`take_pending`), and those being written.
+static PENDING: parking_lot::Mutex<Option<std::collections::HashMap<usize, Asked>>> = parking_lot::Mutex::new(None);
 static ANY_PENDING: AtomicBool = AtomicBool::new(false);
 
+fn asked(key: usize) -> Asked {
+    if !ANY_PENDING.load(Acquire) {
+        return Asked::default();
+    }
+    PENDING.lock().as_ref().and_then(|m| m.get(&key).copied()).unwrap_or_default()
+}
+
 pub(crate) fn mark_pending(key: usize) {
-    PENDING.lock().get_or_insert_with(Default::default).insert(key);
+    PENDING.lock().get_or_insert_with(Default::default).entry(key).or_default().marked = true;
+    ANY_PENDING.store(true, Release);
+}
+
+/// [`mark_pending`] for a texture whose `placed_volatile` record says it is rewritten. Nothing while
+/// a remake runs: that record is the one the remake replaces when it ends, and a rewrite the remake
+/// missed makes the new record differ. (A mark taken from `target::stale` is kept nowhere else: that
+/// one always goes to [`mark_pending`].)
+pub(crate) fn mark_rewritten(key: usize) {
+    let mut guard = PENDING.lock();
+    let asked = guard.get_or_insert_with(Default::default).entry(key).or_default();
+    if asked.running == 0 {
+        asked.marked = true;
+    }
     ANY_PENDING.store(true, Release);
 }
 
 pub(crate) fn is_pending(key: usize) -> bool {
-    ANY_PENDING.load(Acquire)
-        && PENDING.lock().as_ref().is_some_and(|s| s.contains(&key))
+    asked(key).marked
 }
 
-pub(crate) fn take_pending(key: usize) -> bool {
+/// Whether a worker is writing `key`'s image again now.
+pub(crate) fn is_running(key: usize) -> bool {
+    asked(key).running != 0
+}
+
+/// A taken mark. Hold it until the remake's result is noted.
+pub(crate) struct Running(usize);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut guard = PENDING.lock();
+        let Some(map) = guard.as_mut() else { return };
+        if let Some(asked) = map.get_mut(&self.0) {
+            asked.running = asked.running.saturating_sub(1);
+            if asked.running == 0 && !asked.marked {
+                map.remove(&self.0);
+            }
+        }
+        if map.is_empty() {
+            ANY_PENDING.store(false, Release);
+        }
+    }
+}
+
+/// Takes `key`'s mark: the caller makes the texture again.
+pub(crate) fn take_pending(key: usize) -> Option<Running> {
     if !enabled() || !ANY_PENDING.load(Acquire) {
-        return false;
+        return None;
     }
     let mut guard = PENDING.lock();
-    let Some(set) = guard.as_mut() else {
-        ANY_PENDING.store(false, Release);
-        return false;
-    };
-    let took = set.remove(&key);
-    if set.is_empty() {
-        ANY_PENDING.store(false, Release);
-    }
-    took
+    let asked = guard.as_mut()?.get_mut(&key).filter(|a| a.marked)?;
+    asked.marked = false;
+    asked.running += 1;
+    Some(Running(key))
 }
 
 static DONE: AtomicU64 = AtomicU64::new(0);
@@ -125,6 +172,18 @@ pub(super) fn admit(s: Shape, base: u32, mip_shift: u32) -> Result<(), usize> {
         return Err(3);
     }
     Ok(())
+}
+
+/// Runs `detile` (writes `key`'s image from its memory again; `false`: it wrote nothing). What the
+/// image was noted to show is forgotten first: only a small placed texture is noted again after,
+/// and an address handed a committed texture's image must not be told of the bytes before.
+fn rewrite(key: usize, detile: impl FnOnce() -> bool) -> bool {
+    let shown = shared_bytes::take(key);
+    let wrote = detile();
+    if !wrote && let Some(hash) = shown {
+        shared_bytes::note(key, hash);
+    }
+    wrote
 }
 
 /// Writes the texture `key` (title memory at `addr`, described by `desc`) into
@@ -178,7 +237,7 @@ pub(crate) fn remake(
         Ok(pair) => pair,
         Err(why) => return refuse(why),
     };
-    if !gpu_detile::try_detile_gpu_in(device, &image, addr, desc, base, mip_shift, true) {
+    if !rewrite(key, || gpu_detile::try_detile_gpu_in(device, &image, addr, desc, base, mip_shift, true)) {
         return refuse(5);
     }
     let needed = tracked.mip0_bytes;
@@ -254,10 +313,52 @@ mod tests {
         let _serial = crate::test_serial::lock();
         mark_pending(0x1234);
         assert!(is_pending(0x1234));
-        assert_eq!(take_pending(0x1234), enabled());
-        assert!(!take_pending(0x1234));
+        assert_eq!(take_pending(0x1234).is_some(), enabled());
+        assert!(take_pending(0x1234).is_none());
         PENDING.lock().take();
         ANY_PENDING.store(false, Release);
+    }
+
+    /// A bind that sees the old record during the remake asks for nothing more; a stale mark taken
+    /// meanwhile does, and outlives the remake.
+    #[test]
+    fn a_rewrite_seen_during_its_remake_is_not_asked_for_again() {
+        let _serial = crate::test_serial::lock();
+        if !enabled() {
+            return;
+        }
+        let key = 0x1238;
+        mark_rewritten(key);
+        let running = take_pending(key).expect("marked");
+        assert!(is_running(key));
+        mark_rewritten(key);
+        assert!(!is_pending(key));
+        assert!(take_pending(key).is_none());
+        mark_pending(key);
+        drop(running);
+        assert!(!is_running(key) && is_pending(key));
+        drop(take_pending(key).expect("the stale mark is kept"));
+        assert!(!is_running(key) && !is_pending(key));
+        mark_rewritten(key);
+        assert!(is_pending(key), "the next rewrite is asked for");
+        drop(take_pending(key));
+        assert!(PENDING.lock().as_ref().is_none_or(|m| !m.contains_key(&key)));
+    }
+
+    #[test]
+    fn an_image_written_again_no_longer_claims_its_old_bytes() {
+        let key = 0x1240;
+        let image = shared_bytes::fake::Image::default();
+        shared_bytes::fake::hold(key, &image);
+        shared_bytes::note(key, 5);
+        assert!(!rewrite(key, || false));
+        assert_eq!(shared_bytes::of(key), Some(5), "nothing was written");
+        assert!(rewrite(key, || {
+            assert_eq!(shared_bytes::of(key), None, "forgotten before the texels change");
+            true
+        }));
+        assert_eq!(shared_bytes::of(key), None);
+        shared_bytes::fake::release(key);
     }
 
     #[test]
