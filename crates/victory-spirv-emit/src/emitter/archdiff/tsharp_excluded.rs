@@ -54,7 +54,6 @@ fn tsharp_excluded_archive() {
         })
         .collect();
     let mut tally: BTreeMap<String, (usize, BTreeSet<&str>)> = BTreeMap::new();
-    let mut shown = 0;
     for (label, listed, loads) in &rows {
         for l in loads {
             let mut add = |k: String| {
@@ -75,8 +74,7 @@ fn tsharp_excluded_archive() {
             }
             let v = verdict(l);
             add(format!("  rebuilt today: {v}"));
-            if *listed || (v == "index" && shown < 60) {
-                shown += 1;
+            if *listed || v == "index" {
                 let reads: Vec<_> = l.reads.iter().map(|r| format!("w{} {}@{:#x}", r.word, r.name, r.offset)).collect();
                 println!("{label} {:#x} {v} index words {:#b}: {}", l.offset, l.index_words, reads.join(", "));
             }
@@ -179,4 +177,46 @@ fn tsharp_excluded_cost() {
         );
         assert!(valid, "{label}");
     }
+}
+
+/// The site of e93df6716fe499af cut out as a kernel of its own (random inputs do not reach it in the
+/// whole program): the console reference and the translation agree with the switch off and on, one
+/// lane at a time and as a whole workgroup (EXEC fully on).
+#[test]
+fn the_cut_down_site_matches_the_reference_on_and_off() {
+    use super::run::{Verdict, compare};
+    use super::wg::{self, WgVerdict};
+    use crate::emitter::tests_tsharp::{sbuf_program, with_constants_switch};
+    use victory_shader::native::{ComputeIo, StageIo};
+    let mut tail = crate::emitter::tests_tsharp_index::site();
+    // s_mov_b32 s10, 0: `NUM_RECORDS` is a count on our side and all ones on the reference's.
+    tail.push(0xBE8A_0380);
+    let mut program = sbuf_program(&tail);
+    // Two user SGPRs, the table pointer: with none the group id takes `s0` on the console's side.
+    program.io = StageIo::Cs(ComputeIo { rsrc2: 1 << 7 | 2 << 1, threads: [64, 1, 1] });
+    // Values only: `v1` holds nothing before its first write, which a whole-group run notes as undefined.
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("ARCHDIFF_NO_UB", "1") };
+    let mut bad = 0;
+    // Printed: the harness silences panic messages.
+    let mut check = |ok: bool, what: String| {
+        if !ok {
+            println!("{what}");
+            bad += 1;
+        }
+    };
+    for on in [false, true] {
+        for seed in 7..23 {
+            for lane in [0, 37] {
+                let v = with_constants_switch(true, on, || compare(&program, seed, lane));
+                // s2, s3, s6, s7, s12..s23 at least: a match of nothing is none.
+                let ok = matches!(&v, Verdict::Match { registers, .. } if *registers >= 16);
+                check(ok, format!("switch {on}, seed {seed}, lane {lane}: {v:?}"));
+            }
+            let v = with_constants_switch(true, on, || wg::compare(&program, seed, 32, None));
+            let ok = matches!(&v, WgVerdict::Match { registers, .. } if *registers >= 16 * 64);
+            check(ok, format!("switch {on}, seed {seed}, whole group: {v:?}"));
+        }
+    }
+    assert_eq!(bad, 0);
 }

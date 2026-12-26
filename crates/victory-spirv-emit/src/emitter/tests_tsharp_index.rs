@@ -20,7 +20,7 @@ fn with_floats(tail: &[u32]) -> Vec<u32> {
     t
 }
 
-fn site() -> Vec<u32> {
+pub(super) fn site() -> Vec<u32> {
     with_floats(&[MUL3, INDEX[0], INDEX[1], NEXT[0], NEXT[1], NEXT[2]])
 }
 
