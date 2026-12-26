@@ -328,6 +328,15 @@ fn may_overlap(start: u64, len: u64) -> bool {
     end > min_va && start < max_va
 }
 
+/// Adds a shadow over `start..start + len` to the published table, with no memory behind it.
+#[cfg(test)]
+pub(crate) fn publish_for_test(start: u64, len: u64) {
+    let _reg = REG.lock();
+    let snap = PUBLISHED.load().as_ref().clone();
+    let id = snap.len() as u64 + 1;
+    publish(snap.with(plan::Plan::of(start, len, 4096, 1 << 30, 1).expect("a plan"), id).expect("no overlap"));
+}
+
 /// Replaces the published snapshot (the caller holds `REG`).
 fn publish(snap: Snapshot) {
     use std::sync::atomic::Ordering::{AcqRel, Release};

@@ -207,11 +207,11 @@ pub(super) fn capture_buf_to_tex(
     let (region, source) = copy_layout::plan(&plane.layout, index, at, src.footprint.parts(), source_box)?;
     let from = buffer + src.footprint.offset + source.start;
     let span = source.span();
-    if crate::resource::readable_end(from).is_none_or(|end| from + span > end) {
+    if !cpu_may_touch(from, span) {
         return Err("the source rows are not readable");
     }
     let mapped = plane.layout.bytes_from(region.mip);
-    if crate::resource::readable_end(texture as u64).is_none_or(|end| texture as u64 + mapped > end) {
+    if !cpu_may_touch(texture as u64, mapped) {
         return Err(NOT_MAPPED);
     }
     crate::counters::memory::read(crate::counters::memory::Reader::CopyRows, from, span);
@@ -226,6 +226,25 @@ pub(super) fn capture_buf_to_tex(
     Ok(Box::new(BufToTexCopy { dst_resource: dst.resource, texture, desc, layout, region, data: data.into_boxed_slice() }))
 }
 
+/// Whether all of `start..start + len` is mapped for the CPU. `readable_end` is the wrong question here: it stops at a
+/// page a VRAM tile or shadow holds, which the first access brings home. Asked that way, w343 left out every copy
+/// into three tables for the whole run (8,010 of them), the hair's strand widths among them, and both leads were bald.
+fn cpu_may_touch(start: u64, len: u64) -> bool {
+    let within = |end: Option<u64>| end.is_some_and(|end| start + len <= end);
+    if !within(crate::maps::mapped_end(start)) {
+        return false;
+    }
+    if !within(crate::resource::readable_end(start)) {
+        KINDS[TRAPPED].fetch_add(1, Relaxed);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 4 {
+            let shadow = crate::phys::vram_shadow::owns(start, len);
+            tracing::info!(start = %format_args!("{start:#x}"), len, shadow, "a buffer to texture copy touches pages held in video memory: they come home");
+        }
+    }
+    true
+}
+
 /// Replays a snapshotted `buffer_to_texture` copy.
 pub(super) fn apply_buf_to_tex(copy: BufToTexCopy) {
     count(write_buf_to_tex(&copy).map(|()| "buffer to texture"));
@@ -236,7 +255,7 @@ fn write_buf_to_tex(copy: &BufToTexCopy) -> Result<(), &'static str> {
     let layout = &copy.layout.planes[0].layout;
     let (start, mapped) = (copy.texture as u64, layout.bytes_from(copy.region.mip));
     // Asked again: a deferred copy runs later than it was checked.
-    if crate::resource::readable_end(start).is_none_or(|end| start + mapped > end) {
+    if !cpu_may_touch(start, mapped) {
         return Err(NOT_MAPPED);
     }
     crate::counters::memory::wrote(crate::counters::memory::Writer::CopyRows, start, copy.data.len() as u64);
@@ -309,9 +328,11 @@ fn refresh_image(copy: &BufToTexCopy) {
 }
 
 /// `copy_buf_tex.*`: copies done by how the destination lies in memory. All but `packed` were written wrong before.
-static KINDS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-const KIND_NAMES: [&str; 5] = ["packed", "linear", "tiled", "past_mip0", "image_remade"];
+static KINDS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const KIND_NAMES: [&str; 6] = ["packed", "linear", "tiled", "past_mip0", "image_remade", "trapped"];
 const REMADE: usize = 4;
+/// Ranges whose pages were in video memory ([`cpu_may_touch`]).
+const TRAPPED: usize = 5;
 
 /// Counts the copy by layout, and names each of the first few kinds of destination once.
 fn note_kind(copy: &BufToTexCopy) {
@@ -375,3 +396,7 @@ pub(super) fn memory_copies_on() -> bool {
         _ => init_memory_copies_on(&ON),
     }
 }
+
+#[cfg(test)]
+#[path = "copy_vulkan_tests.rs"]
+mod tests;

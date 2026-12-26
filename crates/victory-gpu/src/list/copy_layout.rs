@@ -126,7 +126,7 @@ pub(super) fn write(layout: &Layout, memory: &mut [u8], r: &Region, rows: &[u8])
     let linear = layout.desc.swizzle == Swizzle::LINEAR;
     // Without a pipe XOR an address is a part of the row plus a part of the column: one table serves every row.
     let columns: Option<Vec<isize>> = (!linear && !layout.desc.swizzle.xor())
-        .then(|| (r.x..r.x + r.width).map(|x| Ok(offset(x, r.y, r.z)? as isize - first as isize)).collect())
+        .then(|| (r.x..r.x + r.width).map(|x| offset(x, r.y, r.z).map(|at| at as isize - first as isize)).collect())
         .transpose()?;
     let mut rows = rows.chunks_exact(row);
     for z in r.z..r.z + r.depth {

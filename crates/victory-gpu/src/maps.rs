@@ -340,6 +340,12 @@ pub(crate) fn readable_end(address: u64) -> Option<u64> {
     crate::phys::vram::readable_cap(address, readable_end_raw(address))
 }
 
+/// [`readable_end`] without the cut at pages whose bytes are in video memory: where the CPU may go on reading
+/// and writing. Such a page is protected; the fault of the first access brings it home, as the title's own does.
+pub(crate) fn mapped_end(address: u64) -> Option<u64> {
+    readable_end_raw(address)
+}
+
 /// Generations `(maps_gen, holes_gen)` when `readable_end_raw` is purely governed by them.
 #[inline]
 pub(crate) fn readable_gens() -> Option<(u64, u64)> {
