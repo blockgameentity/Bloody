@@ -415,6 +415,7 @@ pub(crate) fn sampled_placed_view(
             super::gpu_detile::unmark_pending_owner(key, image_raw);
         }
         if !source.prepare_host() || !source.covers(reads) {
+            *uploaded = false;
             super::made::retire(key);
             return None;
         }
@@ -436,6 +437,7 @@ pub(crate) fn sampled_placed_view(
             };
             levels.push(((0, 0), mip0_slice));
         } else if cpu.rest.is_empty() {
+            *uploaded = false;
             super::made::retire(key);
             return None;
         }
@@ -450,6 +452,7 @@ pub(crate) fn sampled_placed_view(
         uploading.done();
         if let Err(why) = sent {
             tracing::warn!(addr = format_args!("{addr:#x}"), %why, "placed texture upload failed");
+            *uploaded = false;
             super::made::retire(key);
             return None;
         }
@@ -467,6 +470,7 @@ pub(crate) fn sampled_placed_view(
         if batching {
             super::gpu_detile::unmark_pending_owner(key, image_raw);
         }
+        *uploaded = false;
         super::made::retire(key);
         super::gpu_detile::wait_if_pending_owner(owner);
         if let Some(Ok(Some(hit))) = read_first_alias_view(
