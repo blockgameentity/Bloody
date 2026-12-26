@@ -55,6 +55,8 @@ mod g28_list_boundary;
 mod g29_constant_home;
 mod g30_kernels;
 mod g30_load_spelling;
+mod g32_memory;
+mod g32_pipeline_routes;
 mod g8_clamp;
 mod g9_cache_probe;
 mod g10_direct;
