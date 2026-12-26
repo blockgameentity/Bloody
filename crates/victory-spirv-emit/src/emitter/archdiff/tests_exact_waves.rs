@@ -170,6 +170,67 @@ fn a_wave_count_behind_a_far_skip_is_the_console_waves() {
     }
 }
 
+/// What a console wave with no lane in EXEC walks through once every wave enters the far region: the scalar code of the two
+/// shadow writers, in small. Their light loop (0x5368..0x5510 of 761c7957: `s_ff1` over a word of bits, `s_andn2` of the
+/// lanes still looking, `s_cbranch_scc0` out) must end there, no barrier may be left short, and the full wave's count
+/// behind the loop must stand.
+#[test]
+fn a_wave_with_no_lane_walks_the_far_region_without_effect() {
+    let words = |lit: u32| {
+        vec![
+            0x7C00_0000 | 0xC4 << 17 | int(64), // v_cmp_gt_u32 vcc, 64, v0: none of console wave 1
+            sop1(0x24, 4, VCC_LO),              // s_and_saveexec_b64 s[4:5], vcc
+            0xBF89_0005,                        // s_cbranch_execnz body
+            sop1(0x1F, 6, 0),                   // s_getpc_b64 s[6:7] -> 16
+            0x8006_FF06,                        // s_add_u32 s6, s6, lit
+            lit,
+            0x8207_8007,                        // s_addc_u32 s7, s7, 0
+            sop1(0x20, 0, 6),                   // s_setpc_b64 s[6:7]
+            sop1(0x04, 16, 126),                // body: s_mov_b64 s[16:17], exec
+            sop1(0x04, 12, 126),                // s_mov_b64 s[12:13], exec
+            sop1(0x03, 14, int(5)),             // s_mov_b32 s14, 5
+            0xBF82_0001,                        // s_branch first
+            0x890E_0E08,                        // next: s_xor_b32 s14, s8, s14
+            sop1(0x13, 15, 14),                 // first: s_ff1_i32_b32 s15, s14
+            sop1(0x04, 10, 126),                // s_mov_b64 s[10:11], exec
+            0x7C00_0000 | 0xD2 << 17 | 15,      // v_cmpx_eq_u32 exec, s15, v0
+            vop1(0x01, 4, int(9)),              // v_mov_b32 v4, 9
+            0x8A8C_7E0C,                        // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF84_0005,                        // s_cbranch_scc0 done
+            0x87FE_0C0A,                        // s_and_b64 exec, s[10:11], s[12:13]
+            0x8708_9F0F,                        // s_and_b32 s8, s15, 31
+            0x8F08_0881,                        // s_lshl_b32 s8, 1, s8
+            0xBF06_080E,                        // s_cmp_eq_u32 s14, s8
+            0xBF84_FFF4,                        // s_cbranch_scc0 next
+            sop1(0x04, 126, 16),                // done: s_mov_b64 exec, s[16:17]
+            0x7C00_0000 | 0xC2 << 17 | int(40), // v_cmp_eq_u32 vcc, 40, v0
+            sop1(0x10, 2, VCC_LO),              // s_bcnt1_i32_b64 s2, vcc
+            0xBF84_0001,                        // s_cbranch_scc0 +1
+            vop1(0x01, 3, int(7)),              // v_mov_b32 v3, 7
+            0xBF81_0000,                        // s_endpgm
+        ]
+    };
+    let end = (words(0).len() as u32 - 1) * 4;
+    let program = make(&words(end - 16), [128, 1, 1]);
+    use victory_shader::ir::Reg;
+    let live = std::collections::BTreeSet::from([Reg::S(2), Reg::V(3), Reg::V(4)]);
+    set_waves(true);
+    let far = |on: &str| {
+        // SAFETY: nextest runs each test in its own process; single-threaded.
+        unsafe { std::env::set_var("VICTORY_LANE_EXACT_FAR", on) }
+    };
+    far("1");
+    validates(&program);
+    for seed in [7u64, 8, 9] {
+        let v = wg::compare(&program, seed, 32, Some(&live));
+        println!("seed {seed}: {v:?}");
+        assert!(matches!(v, WgVerdict::Match { .. }), "seed {seed}: {v:?}");
+    }
+    far("0");
+    let old = wg::compare(&program, 7, 32, Some(&live));
+    assert!(matches!(old, WgVerdict::Mismatch(_)), "the far region is not what is tested: {old:?}");
+}
+
 /// The two archive programs of that form: the switch gives them the exchanges the other tiled shadow
 /// writers have (3 barriers before, all in front of the far jump).
 #[test]
