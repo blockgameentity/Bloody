@@ -327,3 +327,141 @@ fn saveexec_complement_under_wqm_keeps_source_lane_bit() {
         compare(&p, &[8], host);
     }
 }
+
+/// Real wave masks fed to `s_and_saveexec` / `s_or_saveexec` (not 0/1 lane bits):
+/// 1. `s_mov` constants (`0x5555_5555`, `0xAAAA_AAAA_5555_5555`) and direct literal
+/// 2. compare word masked/shifted as bits
+/// 3. `v_writelane` / `v_readlane` spilled mask
+/// 4. ballot / computed mask (`v_cmp` + `s_ff1`/`s_lshl`, `v_readfirstlane` of a mask)
+/// Checked against the console model on both wave 32 and wave 64.
+fn check_saveexec_real_wave_masks(include_dynamic: bool) {
+    let sop1_lit = |op: u32, dst: u32, lit: u32| vec![sop1(op, dst, 255), lit];
+    let smov_lit = |dst: u32, lit: u32| sop1_lit(3, dst, lit);
+    let mov_exec = |wave64: bool, dst: u32, src: u32| sop1(if wave64 { 4 } else { 3 }, dst, src);
+    let save_and = |wave64: bool, dst: u32, src: u32| sop1(if wave64 { 0x24 } else { 0x3c }, dst, src);
+    let save_or = |wave64: bool, dst: u32, src: u32| sop1(if wave64 { 0x25 } else { 0x3d }, dst, src);
+
+    let mut failures = Vec::new();
+    for wave64 in [false, true] {
+        let hosts: &[u32] = if wave64 { &[32, 64] } else { &[32] };
+        let cmp_outer = if wave64 {
+            0x7c00_0000 | (0xc4 << 17) | (128 + 40) // v0 < 40
+        } else {
+            0x7c00_0000 | (0xc4 << 17) | (128 + 20) // v0 < 20
+        };
+        let cmp_inner = if wave64 {
+            0x7c00_0000 | (0xc1 << 17) | (128 + 12) // v0 > 12
+        } else {
+            0x7c00_0000 | (0xc1 << 17) | (128 + 6)  // v0 > 6
+        };
+        let outer = || vec![cmp_outer, mov_exec(wave64, EXEC, VCC)];
+        // Observe both the new EXEC as a guard and as a mask word (v8 via v_cndmask).
+        let observe = |is_or: bool, src: u32| {
+            let save = if is_or { save_or(wave64, 6, src) } else { save_and(wave64, 6, src) };
+            [
+                vec![save],
+                vec![mov_exec(wave64, 2, EXEC)],
+                vec![mov_exec(wave64, EXEC, ONES)],
+                vop3(0x101, 8, [128, ONES, 2]),
+            ]
+            .concat()
+        };
+        let observe_lit = |is_or: bool, lit: u32| {
+            let save = if is_or { save_or(wave64, 6, 255) } else { save_and(wave64, 6, 255) };
+            [
+                vec![save, lit],
+                vec![mov_exec(wave64, 2, EXEC)],
+                vec![mov_exec(wave64, EXEC, ONES)],
+                vop3(0x101, 8, [128, ONES, 2]),
+            ]
+            .concat()
+        };
+
+        let mut cases: Vec<(&'static str, Vec<u32>)> = Vec::new();
+        for is_or in [false, true] {
+            if !include_dynamic {
+                // 1. s_mov constant 0x55555555 (and paired 0xAAAA_AAAA in wave64)
+                let mut mov_c = smov_lit(4, 0x5555_5555);
+                if wave64 {
+                    mov_c.extend(smov_lit(5, 0xAAAA_AAAA));
+                }
+                cases.push((
+                    if is_or { "or:s_mov_const" } else { "and:s_mov_const" },
+                    [outer(), mov_c, observe(is_or, 4)].concat(),
+                ));
+                cases.push((
+                    if is_or { "or:literal_const" } else { "and:literal_const" },
+                    [outer(), observe_lit(is_or, 0x5555_5555)].concat(),
+                ));
+                // 2. Compare word combined with a literal bitmask as bits
+                let and_lit = if wave64 {
+                    vec![sop2(0x0f, 4, VCC, 255), 0x5555_5555]
+                } else {
+                    vec![sop2(0x0e, 4, VCC, 255), 0x5555_5555]
+                };
+                cases.push((
+                    if is_or { "or:cmp_and_const_bits" } else { "and:cmp_and_const_bits" },
+                    [outer(), vec![cmp_inner], and_lit, observe(is_or, 4)].concat(),
+                ));
+            } else {
+                // 3. v_writelane / v_readlane spilled mask (0x5555_5555)
+                let mut spill = smov_lit(4, 0x5555_5555);
+                spill.extend(vop3(0x361, 2, [4, 128, 0])); // v_writelane_b32 v2, s4, 0
+                spill.extend(vop3(0x360, 4, [V0 + 2, 128, 0])); // v_readlane_b32 s4, v2, 0
+                if wave64 {
+                    spill.extend(smov_lit(5, 0xAAAA_AAAA));
+                    spill.extend(vop3(0x361, 3, [5, 128, 0]));
+                    spill.extend(vop3(0x360, 5, [V0 + 3, 128, 0]));
+                }
+                cases.push((
+                    if is_or { "or:spilled_readlane" } else { "and:spilled_readlane" },
+                    [outer(), spill, observe(is_or, 4)].concat(),
+                ));
+                // 4. Ballot/shifted mask: v_cmp -> s_ff1 -> s_lshl (dynamic 1 << first_lane)
+                let ff1 = if wave64 {
+                    vec![sop1(0x14, 10, VCC), sop2(0x1e, 4, 129, 10), sop1(3, 5, 128)] // 1 << ff1(vcc)
+                } else {
+                    vec![sop1(0x13, 10, VCC), sop2(0x1e, 4, 129, 10)]
+                };
+                cases.push((
+                    if is_or { "or:ballot_lshl" } else { "and:ballot_lshl" },
+                    [outer(), vec![cmp_inner], ff1, observe(is_or, 4)].concat(),
+                ));
+            }
+        }
+
+        for (name, words) in cases {
+            let p = program(words, wave64);
+            for &host in hosts {
+                wg::WIDE_HOST.set(true);
+                let v = wg::compare(&p, 7, host, Some(&[Reg::V(8)].into_iter().collect()));
+                wg::WIDE_HOST.set(false);
+                let ok = matches!(v, WgVerdict::Match { registers, .. } if registers > 0);
+                eprintln!(
+                    "w{} host {host} {name:24} {}",
+                    if wave64 { 64 } else { 32 },
+                    if ok { "ok".into() } else { format!("{v:?}") }
+                );
+                if !ok {
+                    failures.push(format!("w{} host {host} {name}: {v:?}", if wave64 { 64 } else { 32 }));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "real wave mask saveexec mismatches:\n{}", failures.join("\n"));
+}
+
+/// Passing real-wave-mask forms (`s_mov` constants, direct literal, compare masked with constant).
+#[test]
+fn saveexec_real_wave_masks_const_and_cmp_against_console() {
+    check_saveexec_real_wave_masks(false);
+}
+
+/// Pre-existing emitter limitation: dynamic wave masks from `v_readlane` or `s_lshl` are not
+/// tracked by `constant_words`/`lane_bits`, so both `VICTORY_SAVEEXEC_EXEC=0` and `=1` treat a
+/// nonzero word as all lanes on.
+#[test]
+#[ignore = "pre-existing: dynamic wave masks from v_readlane / s_lshl (identical with SAVEEXEC_EXEC=0 and =1)"]
+fn saveexec_real_wave_masks_dynamic_words_against_console() {
+    check_saveexec_real_wave_masks(true);
+}
