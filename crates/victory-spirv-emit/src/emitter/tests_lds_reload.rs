@@ -30,6 +30,8 @@ const LOAD_S12: [u32; 6] = [
     0xF420_0304,
     0xFA00_0000, // s_buffer_load_dword s12, s[8:11], 0
 ];
+// v_lshlrev_b32 v5, 2, v0; buffer_store_dword v3, v5, s[8:11], 0 offen offset:0x100
+const STORE_V3: [u32; 3] = [0x340A_0082, 0xE070_1100, 0x8002_0305];
 const STORE_V4: [u32; 2] = [0xE070_0000, 0x8002_0400]; // buffer_store_dword v4, off, s[8:11], 0
 
 fn s_cmp_eq(s: u32, n: u32) -> u32 {
@@ -40,11 +42,13 @@ fn s_cmp_eq(s: u32, n: u32) -> u32 {
 struct Mem(BTreeMap<u64, u8>);
 
 impl Mem {
-    fn new() -> Self {
+    /// The view's first word is `word`.
+    fn new(word: u64) -> Self {
         let mut m = Self(BTreeMap::new());
         m.store(TABLE + 0x20, 4, 0x4549_5676);
         m.store(TABLE + 0x2c, 4, 0x1000);
         m.store(TABLE + 0x30, 8, VIEW);
+        m.store(VIEW, 4, word);
         m
     }
 }
@@ -76,6 +80,11 @@ fn loaded(words: &[u32], store: bool) -> NativeProgram {
         w.extend(STORE_V4);
     }
     w.push(S_ENDPGM);
+    whole(&w)
+}
+
+/// `words` as one console wave with the table at `s[0]`.
+fn whole(words: &[u32]) -> NativeProgram {
     let table = RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -86,7 +95,7 @@ fn loaded(words: &[u32], store: bool) -> NativeProgram {
     };
     NativeProgram {
         layout: vec![table],
-        ..program(&w, WHOLE)
+        ..program(words, WHOLE)
     }
 }
 
@@ -135,7 +144,7 @@ fn hangs(p: &NativeProgram, on: bool, threads: u32, group_x: u32) -> (Vec<String
     let inv: Vec<_> = (0..threads)
         .map(|i| group::builtins(i, [threads, 1, 1], [group_x, 0, 0], 32))
         .collect();
-    let run = group::run_group(&spirv, &inv, 32, 32, &mut Mem::new());
+    let run = group::run_group(&spirv, &inv, 32, 32, &mut Mem::new(0));
     (
         missed(&run.notes).into_iter().cloned().collect(),
         count(&spirv, Op::ControlBarrier),
@@ -209,4 +218,88 @@ fn the_fallback_makes_no_exchange_in_two_places_at_once() {
         parted > 0,
         "control: the copies part the lanes without the switch"
     );
+}
+
+/// What every invocation of the one wave stored of its `v3` ([`STORE_V3`]) with `word` in the view, and the
+/// barriers some miss.
+fn ran(p: &NativeProgram, on: bool, word: u64) -> (Vec<u32>, Vec<String>) {
+    victory_shader::emit::set_host_max_wave(32);
+    let spirv = with_ptr_check(false, || module(p, on));
+    let inv: Vec<_> = (0..64)
+        .map(|i| group::builtins(i, WHOLE, [0; 3], 32))
+        .collect();
+    let mut mem = Mem::new(word);
+    let run = group::run_group(&spirv, &inv, 32, 32, &mut mem);
+    let v3 = (0..64).map(|i| mem.load(VIEW + 0x100 + 4 * i, 4) as u32);
+    (v3.collect(), missed(&run.notes).into_iter().cloned().collect())
+}
+
+/// `CS_Prop_BatchCull` (`5c2aea34de44d827`, 0x27b4..0x2820): a loop that loads the next batch's word, ends on zero and sums
+/// a VGPR over the wave, the title's own words. `v4` goes over the word between the load and the branch.
+fn sum_behind_a_batch_word() -> NativeProgram {
+    let mut w = vec![0x7E08_0280, 0x7E06_0280, 0xBE8E_0380]; // v4 = 0, v3 = 0, s14 = 0
+    w.extend(&LOAD_S12[..4]);
+    let mut body = vec![0xF420_0304, 0x1C00_0000]; // s_buffer_load_dword s12, s[8:11], s14
+    body.extend(STORE_V4);
+    body.push(s_cmp_eq(12, 0));
+    let sum = [
+        0x800E_840E, // s_add_u32 s14, s14, 4
+        0x4A1C_0081, // v_add_nc_u32 v14, 1, v0
+        0xBEAA_25C1, // s_or_saveexec_b64 s[42:43], -1
+        0xD501_0001, 0x00AA_1C80, // v_cndmask_b32 v1, 0, v14, s[42:43]
+        0x4A02_02E9, 0xDE54_C101, // v_add_nc_u32 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+        0x4A02_02E9, 0x9360_1201, // dpp8:[2,2,0,0,6,6,4,4]
+        0x4A02_02E9, 0x0009_2401, // dpp8:[4,4,4,4,0,0,0,0]
+        0x4A02_02FA, 0xFF09_4001, // row_mirror bound_ctrl:1
+        0xD778_0002, 0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+        0x4A02_0302, // v_add_nc_u32 v1, v2, v1
+        0xD760_0031, 0x0001_4101, // v_readlane_b32 s49, v1, 32
+        0x4A02_0231, // v_add_nc_u32 v1, s49, v1
+        0xD760_0031, 0x0001_0101, // v_readlane_b32 s49, v1, 0
+        0xBEFE_042A, // s_mov_b64 exec, s[42:43]
+        0x4A06_0631, // v_add_nc_u32 v3, s49, v3
+    ];
+    body.extend([S_CBRANCH_SCC1 | (sum.len() as u32 + 1)]);
+    body.extend(sum);
+    body.push(S_BRANCH | (0x1_0000 - (body.len() as u32 + 1)));
+    w.extend(body);
+    w.extend(STORE_V3);
+    w.push(S_ENDPGM);
+    whole(&w)
+}
+
+/// `CS_GenerateShadowMasks` (`7e89f4add3601622`): a count of the lanes a compare found and a lane read by an SGPR,
+/// both behind a word it loads. `v3` = lanes past 19 (44) + `v1` of lane 40 (41).
+fn count_behind_a_light_word() -> NativeProgram {
+    let mut w = vec![0x7E08_0280, 0x7E06_0280, 0x4A02_0081, 0xBE92_03A8]; // v4 = 0, v3 = 0, v1 = 1 + v0, s18 = 40
+    w.extend(LOAD_S12);
+    w.extend(STORE_V4);
+    let count = [
+        0x7D82_0093, // v_cmp_lt_u32 vcc, 19, v0
+        0xBE98_106A, // s_bcnt1_i32_b64 s24, vcc
+        0xD760_0012, 0x0000_2501, // v_readlane_b32 s18, v1, s18
+        0x7E06_0218, // v_mov_b32 v3, s24
+        0x4A06_0612, // v_add_nc_u32 v3, s18, v3
+    ];
+    w.extend([s_cmp_eq(12, 0), S_CBRANCH_SCC1 | count.len() as u32]);
+    w.extend(count);
+    w.extend(STORE_V3);
+    w.push(S_ENDPGM);
+    whole(&w)
+}
+
+#[test]
+fn both_halves_go_on_with_one_word_and_the_sums_are_the_wave_s() {
+    let shapes = [("batch", sum_behind_a_batch_word(), 64 * 65 / 2), ("light", count_behind_a_light_word(), 44 + 41)];
+    for (name, p, want) in shapes {
+        let (_, apart) = ran(&p, false, 1);
+        assert!(!apart.is_empty(), "control, {name}: the second half reads the first one's store");
+        let (v3, apart) = ran(&p, true, 1);
+        assert!(apart.is_empty(), "{name}: {apart:?}");
+        assert_eq!(v3, vec![want; 64], "{name}");
+        // The console's other way: the word is zero at once.
+        assert_eq!(ran(&p, true, 0), (vec![0; 64], vec![]), "{name}, nothing to do");
+        let (was, is) = (hangs(&p, false, 64, 0).1, hangs(&p, true, 64, 0).1);
+        assert!(is > was, "{name}: {was} barriers -> {is}: every exchange stays, and the word's own");
+    }
 }

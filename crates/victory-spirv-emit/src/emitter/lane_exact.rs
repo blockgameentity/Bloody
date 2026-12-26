@@ -223,18 +223,18 @@ impl LaneXchg {
                 })
                 .collect()
         };
-        let uniform = if !super::lds_no_skip::strict() {
-            sites(&divergent)
-        } else if several_waves(program) {
-            // `Flow` takes a word one wave shares for one the workgroup shares. With several waves in the group a
-            // wave can go into an exchange alone, and its barrier waits for all of them.
-            let group = super::barrier_flow::workgroup_uniform_closed(program, ir, st, Default::default());
-            for x in (0..n).filter(|&x| group[x]) {
-                divergent[x] |= succ[x].iter().any(|&t| !group[t]);
-            }
-            sites(&divergent).into_iter().zip(group).map(|(at, all)| at && all).collect()
+        let (uniform, agreed) = if super::lds_no_skip::strict() {
+            let flow = Flow::of(ir, st);
+            // `Flow` takes a word one wave shares for one the workgroup shares, and each half's own load of a word for
+            // one load. A half or a wave that goes into an exchange alone waits there for the others.
+            let made = if several_waves(program) {
+                super::lane_agree::agree_waves(program, ir, st, &flow, &mut divergent, sites)
+            } else {
+                super::lane_agree::agree(ir, st, &flow, &mut divergent, sites)
+            };
+            (made.uniform, made.at)
         } else {
-            super::lane_reload::split_by_reloads(ir, st, &succ, &mut divergent, sites)
+            (sites(&divergent), Default::default())
         };
         // `VICTORY_LANE_EXACT_TRACE=1`: why each block is or is not a uniform point (census aid).
         if std::env::var_os("VICTORY_LANE_EXACT_TRACE").is_some() {
@@ -257,7 +257,7 @@ impl LaneXchg {
             StageIo::Cs(cs) => cs.threads.iter().map(|t| (*t).max(1)).product::<u32>(),
             _ => wave::CONSOLE_WAVE,
         };
-        Self { size: Some(size), uniform, split: divergent, exact: true, banks: banks_enabled(), ..Self::default() }
+        Self { size: Some(size), uniform, agreed, split: divergent, exact: true, banks: banks_enabled(), ..Self::default() }
     }
 }
 

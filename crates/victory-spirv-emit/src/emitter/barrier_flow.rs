@@ -57,7 +57,7 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
     let ipdom = immediate_post_dominators(n, &succ);
     // No skip counts as the wave's test: that would take programs off the machine, which closing is not about.
     let closed = closed_for_s_barrier().then(Exchanged::default);
-    let ctrl = divergent_control(program, p, st, &succ, &ipdom, closed);
+    let (ctrl, _) = divergent_control(program, p, st, &succ, &ipdom, closed);
     if barriers.iter().any(|&b| ctrl[b]) {
         return BarrierFlow::Divergent;
     }
@@ -108,6 +108,8 @@ pub(super) struct Exchanged<'a> {
     /// Each half loads a scalar word itself: one a store of the program can fall between is not uniform
     /// (`scalar_alias`). Always so with `VICTORY_LDS_NO_SKIP`.
     pub(super) reloads: bool,
+    /// Loads whose words every invocation takes from one of them (`lane_agree`).
+    pub(super) agreed: Option<&'a super::lane_agree::Agreed>,
 }
 
 /// [`workgroup_uniform_blocks`] with control dependence closed over nested branches: a block behind a
@@ -119,14 +121,26 @@ pub(super) fn workgroup_uniform_closed(
     uniform_with(program, p, st, Some(known))
 }
 
+/// [`workgroup_uniform_closed`], and per value whether it may differ between lanes of one workgroup.
+pub(super) fn workgroup_uniform_values(
+    program: &NativeProgram, p: &Program, st: &Structured, known: Exchanged<'_>,
+) -> (Vec<bool>, Vec<bool>) {
+    values_with(program, p, st, Some(known))
+}
+
 fn uniform_with(program: &NativeProgram, p: &Program, st: &Structured, closed: Option<Exchanged<'_>>) -> Vec<bool> {
+    values_with(program, p, st, closed).0
+}
+
+fn values_with(program: &NativeProgram, p: &Program, st: &Structured, closed: Option<Exchanged<'_>>) -> (Vec<bool>, Vec<bool>) {
     let n = p.blocks.len();
     if st.exits.len() != n || st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
-        return vec![false; n];
+        return (vec![false; n], vec![true; super::lane_reload::values(p)]);
     }
     let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
     let ipdom = immediate_post_dominators(n, &succ);
-    divergent_control(program, p, st, &succ, &ipdom, closed).into_iter().map(|c| !c).collect()
+    let (ctrl, tainted) = divergent_control(program, p, st, &succ, &ipdom, closed);
+    (ctrl.into_iter().map(|c| !c).collect(), tainted)
 }
 
 /// `VICTORY_LDS_BARRIER_UNIFORM` (on unless `0`, keyed): `lds_barrier.rs` also puts its barriers at
@@ -235,7 +249,7 @@ fn divergent_control(
     succ: &[Vec<usize>],
     ipdom: &[usize],
     closed: Option<Exchanged<'_>>,
-) -> Vec<bool> {
+) -> (Vec<bool>, Vec<bool>) {
     let n = p.blocks.len();
     let max = p
         .blocks
@@ -303,7 +317,9 @@ fn divergent_control(
                     let name = inst.name();
                     let scalar = name.starts_with("s_")
                         && !matches!(name, "s_memtime" | "s_memrealtime" | "s_getreg_b32");
+                    let agreed = !ctrl[b] && closed.and_then(|c| c.agreed).is_some_and(|a| a.contains_key(&(b, k)));
                     let hot = match &uniform {
+                        _ if agreed => false,
                         _ if point && super::lds_no_skip::exchanged_first(&blk.insts, k, &tainted) => false,
                         Some(u) if !name.starts_with("s_") => u.vector_hot(inst, &tainted),
                         _ => {
@@ -342,7 +358,7 @@ fn divergent_control(
             .collect();
         let next_ctrl = control_dependent(n, succ, ipdom, &next);
         if next == divergent && next_ctrl == ctrl {
-            return ctrl;
+            return (ctrl, tainted);
         }
         divergent = next;
         ctrl = next_ctrl;

@@ -4,13 +4,17 @@
 //! switch off and not with it on (or the other way round), one line each: `site <hash> <name> threads <n> off <n>
 //! on <n> lost <n> cross <n>`, `cross` the lost reads of a constant lane at or past 32, which then answer 0.
 //! `ARCHDIFF_XCHG_CENSUS=module`: each program translated as a run does, off and on: `module <hash> <name>` with the
-//! barriers, whether it is the state machine, or the refusal. Host wave 32. `ARCHDIFF_HASH=<prefix>,..` splits a run.
+//! barriers, whether it is the state machine, or the refusal, and `zeroed`, the reads of the other half answered 0.
+//! `ARCHDIFF_XCHG_CENSUS=today`: with the switch off, the programs with such a read, or with an exchange nested as
+//! copies that lanes of one workgroup may take apart (`copied`; the second word of the totals line counts the
+//! structured ones). Host wave 32. `ARCHDIFF_HASH=<prefix>,..` splits a run.
 
 use victory_shader::gfx10::Fields;
 use victory_shader::native::{NativeProgram, StageIo};
 use victory_spirv::ops::Op;
 
 use super::archive;
+use crate::emitter::lane_agree::{COPIED, ZEROED};
 use crate::emitter::lane_rendezvous::is_collective_kind;
 use crate::emitter::{lane_xchg::LaneXchg, wave};
 
@@ -42,8 +46,11 @@ fn sites(p: &NativeProgram) -> Option<Vec<(usize, bool)>> {
     Some(out)
 }
 
-fn shape(e: &archive::Entry) -> String {
-    match victory_shader::emit::with_program(&e.hash, || {
+/// The module's shape, and how many reads of the other half's lanes it answers with 0.
+fn shape(e: &archive::Entry) -> (String, usize) {
+    // A program is translated again for a second plan: count each time from here.
+    ZEROED.set(0);
+    let shape = match victory_shader::emit::with_program(&e.hash, || {
         crate::driver::translate_program(&e.program)
     }) {
         Ok(t) => {
@@ -54,7 +61,8 @@ fn shape(e: &archive::Entry) -> String {
             )
         }
         Err(err) => format!("refused: {err}"),
-    }
+    };
+    (shape, ZEROED.get())
 }
 
 #[test]
@@ -70,6 +78,18 @@ fn exchange_census() {
             continue;
         };
         let threads = cs.threads.iter().product::<u32>();
+        if mode == "today" {
+            set(false);
+            COPIED.set(Some(0));
+            let (shape, zeroed) = shape(&e);
+            let copied = COPIED.get().unwrap_or(0);
+            with += usize::from(shape.starts_with("structured") && copied > 0);
+            if zeroed > 0 || copied > 0 {
+                moved += 1;
+                println!("today {} {} threads {threads} | {shape} zeroed {zeroed} copied {copied}", e.hash, e.name);
+            }
+            continue;
+        }
         if mode == "module" {
             let [off, on] = [false, true].map(|on| {
                 set(on);
@@ -79,8 +99,8 @@ fn exchange_census() {
             if off != on {
                 moved += 1;
                 println!(
-                    "module {} {} threads {threads} | {off} | {on}",
-                    e.hash, e.name
+                    "module {} {} threads {threads} | {} zeroed {} | {} zeroed {}",
+                    e.hash, e.name, off.0, off.1, on.0, on.1
                 );
             }
             continue;

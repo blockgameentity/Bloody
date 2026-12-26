@@ -133,7 +133,7 @@ impl Emitter<'_> {
         self.emit_workgroup_lds_barrier(b);
     }
 
-    fn index_var(&self) -> Option<Id> {
+    pub(super) fn index_var(&self) -> Option<Id> {
         self.interface
             .builtin(BuiltIn::LocalInvocationIndex)
             .copied()

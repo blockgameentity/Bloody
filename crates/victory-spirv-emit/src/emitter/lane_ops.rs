@@ -209,6 +209,8 @@ impl<'a> Emitter<'a> {
                 Some(l) if l == self.host_lanes || l == self.host_lanes + 4
             )
         {
+            #[cfg(test)]
+            super::lane_agree::ZEROED.with(|n| n.set(n.get() + 1));
             return Ok(b.constant_i32(0));
         }
         let raw = self.bits_of(b, inst, v.src[1]);

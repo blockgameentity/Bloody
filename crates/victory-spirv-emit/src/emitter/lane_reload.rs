@@ -1,78 +1,21 @@
 //! `VICTORY_LDS_NO_SKIP` for the exact plan of one console wave: where its two host halves can part although
 //! `lane_flow` calls a branch uniform.
 //!
-//! [`split_by_reloads`]: each half makes a scalar load itself, and a store of the program may fall between the two
-//! (`scalar_alias`). A branch on such a word can send the halves apart, so no block it decides may exchange.
-//! Only what depends on such a load is refused: the closed analysis of `barrier_flow` knows no exchange but a
-//! first-lane read, and would drop every site that is uniform through another one.
+//! [`spread`]: each half makes a scalar load itself, and a store of the program may fall between the two
+//! (`scalar_alias`): what is made of such a word is a half's own. `lane_agree` makes them agree on it.
 //!
 //! [`parted_copies`]: the nesting copies a block that several arms share, and halves that come by different arms
 //! would exchange in different copies.
 
 use victory_shader::gfx10::Fields;
 use victory_shader::ir::{Inst, Program, Reg};
-use victory_shader::structure::{Atom, LaneExit, Structured};
 
 use super::cfg_norm::{NormCfg, NormKind};
 use super::lane_flow::{Flow, control_uniform};
 use super::lane_rendezvous::is_collective_kind;
 use super::lds_barrier::reachable_from_entry;
-use super::scalar_alias::Reloads;
 
-/// The uniform points of `sites(divergent)` that stay uniform with the branches a reloaded word decides marked in
-/// `divergent`.
-pub(super) fn split_by_reloads(
-    p: &Program,
-    st: &Structured,
-    succ: &[Vec<usize>],
-    divergent: &mut [bool],
-    sites: impl Fn(&[bool]) -> Vec<bool>,
-) -> Vec<bool> {
-    let was = sites(divergent);
-    let reloads = Reloads::of(p, succ);
-    let mut tainted = vec![false; values(p)];
-    let mut any = false;
-    for (b, blk) in p.blocks.iter().enumerate() {
-        for (k, inst) in blk.insts.iter().enumerate() {
-            if reloads.may_differ(p, succ, b, k) {
-                any = true;
-                inst.writes
-                    .iter()
-                    .for_each(|w| tainted[w.1.0 as usize] = true);
-            }
-        }
-    }
-    let mut uniform = was.clone();
-    let mut split = vec![false; p.blocks.len()];
-    while any {
-        // Blocks the halves may no longer run together: what a lane instruction answers there is a half's.
-        let lost: Vec<bool> = was.iter().zip(&uniform).map(|(w, u)| *w && !*u).collect();
-        spread(p, &lost, &split, &mut tainted);
-        let mut parted = false;
-        for (b, exit) in st.exits.iter().enumerate() {
-            let LaneExit::Branch { when, .. } = *exit else {
-                continue;
-            };
-            let apart = lost[b] && st.wave_skips.contains_key(&b)
-                || st
-                    .bools
-                    .support(when)
-                    .iter()
-                    .any(|a| matches!(a, Atom::Uniform(v) if tainted[v.0 as usize]));
-            if apart && !divergent[b] {
-                (divergent[b], split[b]) = (true, true);
-                parted = true;
-            }
-        }
-        if !parted {
-            break;
-        }
-        uniform = sites(divergent);
-    }
-    uniform
-}
-
-fn values(p: &Program) -> usize {
+pub(super) fn values(p: &Program) -> usize {
     let made = p.blocks.iter().flat_map(|b| {
         b.phis
             .iter()
@@ -84,8 +27,15 @@ fn values(p: &Program) -> usize {
         .map_or(0, |m| m as usize + 1)
 }
 
-/// Taints, to a fixpoint, what is made of a tainted value.
-fn spread(p: &Program, lost: &[bool], split: &[bool], tainted: &mut [bool]) {
+/// Taints, to a fixpoint, what is made of a tainted value. `lost`: blocks the halves do not run together, where a
+/// scalar is a half's own. `agreed`: the instructions whose words the plan publishes ([`super::lane_agree`]).
+pub(super) fn spread(
+    p: &Program,
+    lost: &[bool],
+    split: &[bool],
+    tainted: &mut [bool],
+    agreed: impl Fn(usize, usize) -> bool,
+) {
     let mut moved = true;
     while moved {
         moved = false;
@@ -102,6 +52,9 @@ fn spread(p: &Program, lost: &[bool], split: &[bool], tainted: &mut [bool]) {
                 }
             }
             for (k, inst) in blk.insts.iter().enumerate() {
+                if agreed(b, k) {
+                    continue;
+                }
                 // Nothing is exchanged in a lost block: a scalar made there is a half's own.
                 let hot = lost[b] && inst.writes.iter().any(|w| !matches!(w.0, Reg::V(_)))
                     || match shared_answer(&blk.insts, k, tainted) {

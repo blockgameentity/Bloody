@@ -55,6 +55,10 @@ pub(crate) struct LaneXchg {
     pub(crate) uniform: Vec<bool>,
     /// Blocks whose branch may send lanes of the workgroup apart (the exact plan).
     pub(crate) split: Vec<bool>,
+    /// Instructions whose scalar words one half publishes for the whole workgroup ([`super::lane_agree`]).
+    pub(crate) agreed: super::lane_agree::Agreed,
+    /// Of them: registers written and not published yet.
+    pub(crate) owed: Vec<(victory_shader::ir::Reg, victory_shader::ir::Value)>,
     /// The workgroup array of dwords, once declared.
     pub(crate) var: Option<Id>,
     /// The word the next `v_readlane_b32` arm returns, made at its uniform point.
@@ -164,6 +168,8 @@ impl LaneXchg {
             size: Some(size),
             uniform,
             split: Vec::new(),
+            agreed: Default::default(),
+            owed: Vec::new(),
             var: None,
             pending: None,
             first_words: Vec::new(),

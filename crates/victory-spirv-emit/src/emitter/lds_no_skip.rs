@@ -59,12 +59,17 @@ fn one_split_wave(program: &NativeProgram, p: &Program) -> bool {
 /// Per block: the emitter exchanges the halves' words there (`Emitter::guarded`: `site_ok`, in structured
 /// flow), and the wave is the workgroup, so every invocation has one answer.
 fn exact_points(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
+    exact_plan(program, p, st).0
+}
+
+/// [`exact_points`], and the words agreed on there.
+fn exact_plan(program: &NativeProgram, p: &Program, st: &Structured) -> (Vec<bool>, super::lane_agree::Agreed) {
     let n = p.blocks.len();
     if !one_split_wave(program, p) {
-        return vec![false; n];
+        return (vec![false; n], Default::default());
     }
     let plan = LaneXchg::analyze(program, p, st, wave::host_lanes());
-    (0..n).map(|b| plan.exact && plan.uniform.get(b).copied().unwrap_or(false)).collect()
+    ((0..n).map(|b| plan.exact && plan.uniform.get(b).copied().unwrap_or(false)).collect(), plan.agreed)
 }
 
 /// Per block: its skip is the wave's test and the emitter exchanges the halves' ballots there
@@ -103,9 +108,9 @@ pub(super) fn uniform_blocks(program: &NativeProgram, p: &Program, st: &Structur
     if !enabled() {
         return workgroup_uniform_closed(program, p, st, Exchanged::default());
     }
-    let reads = exact_points(program, p, st);
+    let (reads, agreed) = exact_plan(program, p, st);
     let waves = tests_at(st, &reads);
-    workgroup_uniform_closed(program, p, st, Exchanged { waves: &waves, reads: &reads, reloads: true })
+    workgroup_uniform_closed(program, p, st, Exchanged { waves: &waves, reads: &reads, reloads: true, agreed: Some(&agreed) })
 }
 
 /// Blocks the structured form must emit once: those that may get a barrier of the LDS plan, and those where
@@ -115,6 +120,11 @@ pub(super) fn uniform_blocks(program: &NativeProgram, p: &Program, st: &Structur
 /// `level`: the nesting's.
 pub(super) fn held_blocks(e: &Emitter<'_>, level: u8) -> Vec<bool> {
     if !strict() {
+        #[cfg(test)]
+        if super::lane_agree::COPIED.get().is_some() {
+            let copied = parted_blocks(e, level).iter().filter(|&&p| p).count();
+            super::lane_agree::COPIED.set(Some(copied));
+        }
         return super::barrier_no_skip::held_blocks(e);
     }
     if !enabled() {
@@ -168,6 +178,7 @@ fn exchanges(e: &Emitter<'_>, b: usize) -> bool {
         return false;
     }
     e.st.wave_skips.contains_key(&b)
+        || xchg.agreed.keys().any(|site| site.0 == b)
         || e.wave_reduce.starts.keys().any(|site| site.0 == b)
         || e.ir.blocks[b]
             .insts

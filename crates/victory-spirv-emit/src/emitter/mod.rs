@@ -276,6 +276,7 @@ mod tests_counted_views;
 mod lds_barrier;
 mod lds_no_skip;
 mod lane_reload;
+mod lane_agree;
 mod loop_budget;
 mod scalar_alias;
 mod lds_rmw;

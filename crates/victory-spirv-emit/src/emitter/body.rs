@@ -66,8 +66,10 @@ impl<'a> Emitter<'a> {
             }
             // A memory access's address is found by the site the tracer
             // recorded, which is this instruction's place in the program.
+            self.settle_agreed(b, Some(inst));
             self.site = (i, at);
             if self.udiv.skips((i, at)) || self.wave_scan_replaces(b, inst) {
+                self.owe_agreed(i, at, inst);
                 continue;
             }
             let census_from = emit_census::enabled().then(|| b.function_len());
@@ -80,11 +82,13 @@ impl<'a> Emitter<'a> {
             self.wave_reduce_start(b, (i, at));
             self.capture_atoms(b, &inst.writes);
             self.capture_addr_terms(b, &inst.writes);
+            self.owe_agreed(i, at, inst);
             terminated = self.returned;
         }
         // The block's exit runs in every lane that reached it.
         if !terminated {
             self.close_guard(b);
+            self.settle_agreed(b, None);
             self.lds_barrier_on_block_exit(b, i);
         }
         // A block that cannot be terminated has no SPIR-V form, and a block
