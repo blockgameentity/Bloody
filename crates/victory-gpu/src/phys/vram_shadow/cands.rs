@@ -11,7 +11,14 @@
 //! nothing has written for `VICTORY_VRAM_SHADOW_UNRIPE_MS` (8 s). It is only a proposal: a range written again is entered again, and
 //! every check of a creation is as before. More ranges will be shadowed than before, the budget and the bans bound them.
 //!
-//! Counters `vram_shadow.cands.{turned_away,expired}` (the first counts with the switch off too).
+//! **What it costs the recording threads, and what stops that (w332).** A sighted range has every table of every dispatch looked at until 2 s
+//! after its move is due (`counters::armed`). A full table hid that nothing ended this for a range that never moves. With room, four counters
+//! of 20 bytes in a page the CPU writes were sighted, refused (`Excluded`) and sighted again every 1.7 s, and so was every range written in one
+//! frame only: armed to the end of the run, `execute_indirect.flush` 1.1 -> 13.2 ms a frame. So with the switch a range is sighted once it
+//! is ripe, and only if a creation would not be refused at once ([`watch_starts`]). One that is not sighted cannot move
+//! (`counters::begin`): it leaves when it is ripe, and is asked about again at its next hits.
+//!
+//! Counters `vram_shadow.cands.{turned_away,expired,obstructed}` (the first counts with the switch off too).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -24,8 +31,34 @@ const MAX: usize = 4096;
 
 static TURNED_AWAY: AtomicU64 = AtomicU64::new(0);
 static EXPIRED: AtomicU64 = AtomicU64::new(0);
+static OBSTRUCTED: AtomicU64 = AtomicU64::new(0);
 
-fn on() -> bool {
+/// Whether this sighting of a candidate is the one to look at tables from: its first, with the switch the first one that finds it ripe.
+pub(super) fn watch_due(first: bool, e: &mut Cand) -> bool {
+    if on() { ripe_unasked(e, super::min_hits()) } else { first }
+}
+
+/// Not "the hit that makes it ripe": that one may be of `named.rs`, which asks for nothing, and the range would never move.
+fn ripe_unasked(e: &mut Cand, hits: u32) -> bool {
+    e.hits >= hits && !std::mem::replace(&mut e.asked, true)
+}
+
+/// Whether to look at tables for `[start, start + len)` from now on; then its delay starts now too. No lock is held.
+pub(super) fn watch_starts(start: u64, len: u64, wide: bool) -> bool {
+    if !on() {
+        return !super::REG.lock().banned.blocks(start, start + len, super::bans::now_ms());
+    }
+    if super::life::obstructed(start, len, wide) {
+        OBSTRUCTED.fetch_add(1, Relaxed);
+        return false;
+    }
+    if let Some(e) = super::CANDS.lock().seen.get_mut(&(start, len)) {
+        e.first = std::time::Instant::now();
+    }
+    true
+}
+
+pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_CANDS_EXPIRE").is_some_and(|v| v == "1"))
 }
@@ -65,6 +98,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         TURNED_AWAY.load(Relaxed),
     ));
     out.push(("vram_shadow.cands.expired".into(), EXPIRED.load(Relaxed)));
+    out.push(("vram_shadow.cands.obstructed".into(), OBSTRUCTED.load(Relaxed)));
 }
 
 #[cfg(test)]
@@ -94,6 +128,19 @@ mod tests {
         assert!(!c.takes_with(R, true), "all of them are fresh");
         c.expire_now(2, Duration::ZERO);
         assert!(c.seen.is_empty() && c.takes_with(R, true));
+    }
+
+    #[test]
+    fn a_ripe_range_is_asked_about_once_whoever_made_it_ripe() {
+        let mut e = Cand::new(false);
+        e.hit(1);
+        assert!(!ripe_unasked(&mut e, 2), "one frame only");
+        // `named.rs` proposed it in the next frame, before the recording hook saw it.
+        e.hit(2);
+        e.hit(2);
+        assert!(ripe_unasked(&mut e, 2));
+        e.hit(3);
+        assert!(!ripe_unasked(&mut e, 2));
     }
 
     #[test]

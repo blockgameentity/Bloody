@@ -119,6 +119,8 @@ mod tests_window;
 mod tests_scratch_window;
 #[cfg(test)]
 mod tests_edge_ban;
+#[cfg(test)]
+mod tests_arming;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -432,12 +434,14 @@ struct Cand {
     said: bool,
     /// Proposed by a program of `wide.rs` as a small one.
     wide: bool,
+    /// Its tables were asked for (`cands::watch_due`).
+    asked: bool,
 }
 
 impl Cand {
     fn new(wide: bool) -> Cand {
         let now = std::time::Instant::now();
-        Cand { hits: 0, first: now, last: now, frame: u64::MAX - 1, said: false, wide }
+        Cand { hits: 0, first: now, last: now, frame: u64::MAX - 1, said: false, wide, asked: false }
     }
 
     /// A sighting in `frame` (`u64::MAX` = by thread: every first sighting of a thread counts). Another thread's
@@ -682,10 +686,11 @@ fn note_ranges_with(list: usize, ranges: &[(u64, u64)], cfg: &RangeCfg, program:
                 });
                 e.hit(frame);
                 e.wide |= wide;
+                let due = cands::watch_due(first, e);
                 drop(c);
                 let small = wide || len <= cfg.small_max;
                 let watched = if small { !standing::in_arena(start, len) } else { counters::watches_medium(len) };
-                if first && watched && !REG.lock().banned.blocks(start, start + len, bans::now_ms()) {
+                if due && watched && cands::watch_starts(start, len, wide) {
                     counters::sighted(start, len, delay_ms());
                 }
             }

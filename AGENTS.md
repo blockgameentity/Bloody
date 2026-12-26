@@ -371,7 +371,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   displaces a live shadow's window until the next 250 ms tick (`993228c8` 0.02 or 0.95 ms a frame by luck; read `vram_shadow.window.hold.*`, `window.lost` should fall to ~0).
   `VICTORY_SHADOW_EDGE_REWRITES=<n>` (try 2): a large shadow adopts n whole-edge rewrites before it goes home with a ban (`edge.rewrites_adopted`, `demoted.edge_write`).
   `VICTORY_SHADOW_CANDS_EXPIRE=1`: the table of candidates was full of ranges seen once in every run since w300, so a range whose ban had ended often never came back
-  (read `vram_shadow.cands.{turned_away,expired}`; `unripe` over 4,096 = full).
+  (read `vram_shadow.cands.{turned_away,expired}`; `unripe` over 4,096 = full). In w332 it kept the trace of the small ranges armed to the end of the run
+  (`execute_indirect.flush` 1.1 -> 13.2 ms a frame); since then a range is looked at only when ripe and possible (`cands.obstructed`, `shared.armed` must end 0; not loaded yet).
+  `VICTORY_TRACE_MEMO` (default on, runtime, no warm, CPU-proved only; `=0` = old): the armed trace remembers what a record names instead of locking the view table twice a slot (bench, five threads: 13 -> 1.2 us a dispatch).
   **Update 2026-12-19 (w135):** depth 8 with honest fences and held writes is the default (`=3` = the previous default; w135 depth 8: 9.55 fps vs plain 7.75/8.50, GPU idle 35 -> 21 ms/frame; the w132 depth-8 collapse was a fault-path backlog stall, cut by `VICTORY_DEVMEM_BACKLOG_STALL_MS`, default 250). Before w135: depth 3 was the default (`overlap.rs`; `VICTORY_QUEUE_OVERLAP=<n>` up to 8,
   `=auto` grows 3 -> 8 while the ring runs the GPU dry); 6 and 8 ran clean live but only title-bound. The most a ring can give on
   w123 is 19 of 109 ms/frame (replay K=8 99, K=inf 90). Read `perf queue    ring:` (`ring.in_flight_*` counters) for the depth a

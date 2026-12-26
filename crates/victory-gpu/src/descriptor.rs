@@ -511,6 +511,25 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// What a record names: its bytes whole, a shape at an address, or an entry of the table of views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordKind {
+    Entry,
+    Constant,
+    Placed,
+}
+
+/// The kind of the record `words` (`None`: no record of ours, or of no view). No table, no lock.
+#[inline]
+pub(crate) fn record_kind(words: [u32; 3]) -> Option<RecordKind> {
+    match (words[0] == VIEW_TAG, words[2] >> KIND_SHIFT) {
+        (true, 0) => Some(RecordKind::Entry),
+        (true, CONSTANT) => Some(RecordKind::Constant),
+        (true, PLACED) => Some(RecordKind::Placed),
+        _ => None,
+    }
+}
+
 /// The address and size of the constant buffer view record `words` names whole (`None`: another kind of
 /// record). Pure arithmetic on the words: no table, no lock (`list::stamp_cbv`).
 pub(crate) fn constant_view(words: [u32; 3]) -> Option<(u64, u32)> {

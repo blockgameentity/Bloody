@@ -148,9 +148,9 @@ pub(super) enum By {
     Steady,
 }
 
-pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
-    register_counters();
-    let plan = if by == By::Steady {
+/// The shadow `by` would make of the range.
+fn plan_for(start: u64, len: u64, by: By) -> Result<Plan, super::plan::Refuse> {
+    if by == By::Steady {
         super::steady::plan(start, len).ok_or(super::plan::Refuse::NoWholePage)
     } else if by == By::Wide {
         Plan::small(start, len, super::small_min(), super::steady::SMALL_MAX)
@@ -164,7 +164,18 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
     } else {
         Plan::of(start, len, min_bytes(), max_bytes(), MIN_PAGES)
     }
-    .map_err(Why::Plan)?;
+}
+
+/// Whether [`create`] would refuse the range at once, for what is known without touching it (no counter, no log).
+pub(super) fn obstructed(start: u64, len: u64, wide: bool) -> bool {
+    let Ok(plan) = plan_for(start, len, if wide { By::Wide } else { By::Lists }) else { return true };
+    let banned = REG.lock().banned.blocks(plan.start, plan.end, super::bans::now_ms());
+    banned || !PUBLISHED.load().overlapping(start, len).is_empty() || standing::would_block(&plan) || super::screen::would_ban(start, len, plan.is_small())
+}
+
+pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
+    register_counters();
+    let plan = plan_for(start, len, by).map_err(Why::Plan)?;
     {
         let reg = REG.lock();
         let now = super::bans::now_ms();

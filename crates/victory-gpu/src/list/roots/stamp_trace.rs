@@ -8,7 +8,7 @@
 //! puts off the moves it could concern; while a move is under way nothing is dropped (`counters::held`).
 //! Counters `vram_shadow.trace.{pending,full,slice_full,cut,raw_root}`; `raw_root` = root pointers into a watched range, which are
 //! in the slice and not in a table: they are counted, not repaired.
-use super::{Root, which, with_list};
+use super::{trace_memo, which, with_list};
 use crate::phys::vram_shadow::counters;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -18,7 +18,7 @@ struct Filter {
     kernels: Vec<String>,
     trace: bool,
     repair: bool,
-    /// `VICTORY_REPAIR_SMALL_BYTES=watched`: any size, any program, only ranges `counters::watches` names, only while armed.
+    /// `VICTORY_REPAIR_SMALL_BYTES=watched`: any size, any program, only ranges `counters::Watch` holds, only while armed.
     watched: bool,
 }
 
@@ -99,20 +99,20 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
     let Some((roots, mask, offset)) = with_list(id, |lists| {
         lists
             .get(&id)
-            .map(|e| (e.roots[w], e.table_mask[w], e.meta.offset(w)))
+            .map(|e| (super::collect_roots_masked(&e.roots[w], e.addr_mask[w]), e.table_mask[w], e.meta.offset(w)))
     }) else {
         return;
     };
     let slice = offset.map(super::carry::slice_at);
-    for (root, value) in roots.iter().enumerate() {
-        let Root::Address(base) = *value else {
-            continue;
-        };
+    // One snapshot for all slots: a range watched from now on asks for lists recorded later (`counters::LOOK_MS`).
+    let watch = counters::watching();
+    let resolve = if filter.watched && trace_memo::enabled() { trace_memo::resolve } else { trace_memo::look_up };
+    for (root, base) in roots {
         if base < 0x10000 {
             continue;
         }
         if mask & (1u64 << root) == 0 {
-            if filter.watched && counters::watches(base, 4) {
+            if filter.watched && watch.holds(base, 4) {
                 RAW_ROOT.fetch_add(1, Relaxed);
             }
             continue;
@@ -132,11 +132,10 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
             if !filter.trace && if filter.watched { size == 0 || size > filter.bytes } else { size != filter.bytes } {
                 continue;
             }
-            let view = crate::descriptor::view_of_record([words[0], words[1], words[2]]);
-            let (Some(host), Some(len)) = crate::frame_dump::host_and_full(view) else {
+            let Some((host, len)) = resolve([words[0], words[1], words[2]]) else {
                 continue;
             };
-            let wanted = if filter.watched { counters::watches(host, len) } else { len == filter.bytes };
+            let wanted = if filter.watched { watch.holds(host, len) } else { len == filter.bytes };
             if !wanted || host < 0x10000 {
                 continue;
             }
@@ -327,6 +326,10 @@ fn decode(bytes: &[u8; 24], record: [u32; 3]) -> Option<u64> {
 #[cfg(test)]
 #[path = "stamp_trace_tests.rs"]
 mod trace_tests;
+
+#[cfg(test)]
+#[path = "trace_bench.rs"]
+pub(crate) mod trace_bench;
 
 #[cfg(test)]
 mod tests {

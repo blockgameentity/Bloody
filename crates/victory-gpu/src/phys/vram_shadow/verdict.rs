@@ -91,6 +91,11 @@ pub(super) fn unripe(start: u64, len: u64, hits: u32) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn tried_not_physical() -> u64 {
+    COUNTS[5].load(Relaxed)
+}
+
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     for (n, c) in KINDS.iter().zip(&COUNTS) {
         out.push((format!("vram_shadow.attempts.{n}"), c.load(Relaxed)));

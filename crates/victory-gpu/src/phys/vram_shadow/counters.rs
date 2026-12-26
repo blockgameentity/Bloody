@@ -114,7 +114,7 @@ static LOST_ALL: AtomicU64 = AtomicU64::new(0);
 static MOVING: AtomicBool = AtomicBool::new(false);
 static HELD_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Every range proposed as a small shadow, sorted by start. A range may move again, so one goes only for want of room ([`insert`]).
-static WATCH: LazyLock<ArcSwap<Vec<Watched>>> = LazyLock::new(Default::default);
+static WATCH: LazyLock<ArcSwap<Watch>> = LazyLock::new(Default::default);
 static WRITE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +126,45 @@ struct Watched {
     last: u64,
     /// When the trace last lost a sample of it (ms; 0 = never).
     lost: u64,
+}
+
+/// Bits of [`Watch::pages`].
+const PAGE_BITS: usize = 1 << 14;
+
+/// The watched ranges, as the recording threads ask for them: once a slot of every table while armed.
+#[derive(Default)]
+pub(crate) struct Watch {
+    ranges: Vec<Watched>,
+    /// A bit for every 64 KiB page (folded) that holds bytes of a range: nearly every view is told apart by this alone. Empty: no range.
+    pages: Vec<u64>,
+}
+
+fn page_bit(page: u64) -> (usize, u64) {
+    let i = (page.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - PAGE_BITS.ilog2())) as usize;
+    (i / 64, 1 << (i % 64))
+}
+
+impl Watch {
+    fn of(ranges: Vec<Watched>) -> Watch {
+        let mut pages = vec![0; PAGE_BITS / 64];
+        for page in ranges.iter().flat_map(|r| r.start >> 16..=r.end.saturating_sub(1).max(r.start) >> 16) {
+            let (word, bit) = page_bit(page);
+            pages[word] |= bit;
+        }
+        Watch { ranges, pages }
+    }
+
+    /// Whether `[start, start + len)` lies in a watched range.
+    #[inline]
+    pub(crate) fn holds(&self, start: u64, len: u64) -> bool {
+        let (word, bit) = page_bit(start >> 16);
+        self.pages.get(word).is_some_and(|w| w & bit != 0) && contains(&self.ranges, start, start.saturating_add(len))
+    }
+}
+
+/// The ranges watched now.
+pub(crate) fn watching() -> arc_swap::Guard<std::sync::Arc<Watch>> {
+    WATCH.load()
 }
 
 /// `WRITE` is held.
@@ -203,8 +242,8 @@ pub(crate) fn lost(view: Option<(u64, u64)>) {
     match view {
         None => LOST_ALL.store(now, Relaxed),
         Some((start, len)) => {
-            if let Some(v) = with_loss(&WATCH.load(), start, start.saturating_add(len), now) {
-                WATCH.store(std::sync::Arc::new(v));
+            if let Some(v) = with_loss(&WATCH.load().ranges, start, start.saturating_add(len), now) {
+                WATCH.store(std::sync::Arc::new(Watch::of(v)));
             }
         }
     }
@@ -237,7 +276,7 @@ pub(super) fn begin(start: u64, len: u64) -> Option<Moving> {
 /// added to the old copy, and it went home again, for the run: 2.5 ms a frame there and 1.2 in its two neighbours.
 pub(crate) fn may_move(start: u64, len: u64) -> bool {
     let ready = armed() && crate::list::roots::stamp_trace::covers();
-    let (ok, but_for_losses) = looked(&WATCH.load(), start, start + len, SINCE.load(Relaxed), LOST_ALL.load(Relaxed), super::bans::now_ms());
+    let (ok, but_for_losses) = looked(&WATCH.load().ranges, start, start + len, SINCE.load(Relaxed), LOST_ALL.load(Relaxed), super::bans::now_ms());
     EARLY.fetch_add(u64::from(!(ready && ok)), Relaxed);
     PUT_OFF.fetch_add(u64::from(ready && !ok && but_for_losses), Relaxed);
     ready && ok
@@ -264,8 +303,8 @@ pub(super) fn still_waiting(start: u64, len: u64) {
 fn watch(start: u64, len: u64, delay_ms: u64) {
     let _one = WRITE.lock();
     let now = super::bans::now_ms();
-    if let Some(v) = insert(&WATCH.load(), start, start + len, now, super::delay_ms() + AFTER_MS, super::serves) {
-        WATCH.store(std::sync::Arc::new(v));
+    if let Some(v) = insert(&WATCH.load().ranges, start, start + len, now, super::delay_ms() + AFTER_MS, super::serves) {
+        WATCH.store(std::sync::Arc::new(Watch::of(v)));
     }
     // The watch is published first: a table recorded while armed is compared with it.
     arm(now, delay_ms + AFTER_MS);
@@ -279,15 +318,9 @@ pub(super) fn moving() {
     }
 }
 
-/// Whether `[start, start + len)` lies in a watched range.
-#[inline]
-pub(crate) fn watches(start: u64, len: u64) -> bool {
-    contains(&WATCH.load(), start, start.saturating_add(len))
-}
-
 fn counts(out: &mut Vec<(String, u64)>) {
     crate::list::roots::stamp_trace::counts(out);
-    for (n, v) in [("lost", LOST.load(Relaxed)), ("put_off", PUT_OFF.load(Relaxed)), ("sighted", SIGHTED.load(Relaxed)), ("watched", WATCH.load().len() as u64), ("evicted", EVICTED.load(Relaxed)), ("early", EARLY.load(Relaxed)), ("armed", u64::from(armed()))] {
+    for (n, v) in [("lost", LOST.load(Relaxed)), ("put_off", PUT_OFF.load(Relaxed)), ("sighted", SIGHTED.load(Relaxed)), ("watched", WATCH.load().ranges.len() as u64), ("evicted", EVICTED.load(Relaxed)), ("early", EARLY.load(Relaxed)), ("armed", u64::from(armed()))] {
         out.push((format!("vram_shadow.shared.{n}"), v));
     }
 }
@@ -328,6 +361,7 @@ mod tests {
             (0x4000, 0x4004, false),
         ] {
             assert_eq!(contains(&all, s, e), want, "{s:#x}..{e:#x}");
+            assert_eq!(Watch::of(all.clone()).holds(s, e - s), want, "{s:#x}..{e:#x}");
         }
     }
 

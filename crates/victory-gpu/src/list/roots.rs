@@ -260,6 +260,7 @@ pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
 }
 
 pub(crate) mod stamp_trace;
+mod trace_memo;
 mod scratch_audit;
 
 // One recording thread at a time owns a given list. Cache only the small shared metadata,
