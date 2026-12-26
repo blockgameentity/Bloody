@@ -286,7 +286,8 @@ fn a_dispatch_whose_set_is_not_exact_stays_a_heap_writer() {
     crate::list::roots::set_for(list as crate::object::This, true, 0, far.at, true);
     let uavs: &'static [Uav] = &[Uav { root: 0, slot: 40 }];
     let prog = crate::dispatch_access::Prog { ok: false, root_uav: true };
-    let info = super::super::Info { class: Class::Deep(uavs), root_uav: false };
+    let proof: &'static Proof = Box::leak(Box::new(Proof::of(Some(uavs.to_vec()))));
+    let info = super::super::Info { class: Class::Deep(proof), root_uav: false };
     super::super::set_bound(list, &(info, Arc::from("test_deep"), prog));
     // With `=2` the length is not asked for; no books in a unit test know the buffer's pages then.
     let why = if mode().uncounted { Why::PagesUnknown } else { Why::NoCount } as usize;
@@ -302,6 +303,29 @@ fn a_dispatch_whose_set_is_not_exact_stays_a_heap_writer() {
         assert_eq!(hint.writes, WriteSet::Unknown);
     }
     crate::list::roots::clear_list(list as crate::object::This);
+}
+
+/// Not proved yet, or refused: never an exact set (an empty one would say the dispatch writes nothing).
+#[test]
+fn a_program_without_a_proof_has_no_exact_set() {
+    let pending = Proof::default();
+    assert!(pending.0.get().is_none());
+    assert!(writes(0x7f21, &pending).is_none());
+    assert!(writes(0x7f21, &Proof::of(None)).is_none());
+}
+
+/// The proof made off the recording thread is the one [`prove`] gives.
+#[test]
+fn the_worker_settles_a_proof() {
+    let good = program(&[&store_root1(0xe0, NO_REG), &store_root0(0x1dc0)], &[(8, 7), (10, 238)]);
+    let want = Some(vec![Uav { root: 0, slot: 238 }, Uav { root: 1, slot: 7 }]);
+    let proof: &'static Proof = Box::leak(Box::default());
+    worker::ask(good, proof);
+    let began = std::time::Instant::now();
+    while proof.0.get().is_none() && began.elapsed().as_secs() < 20 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(proof.0.get(), Some(&want));
 }
 
 #[test]

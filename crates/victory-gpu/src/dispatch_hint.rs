@@ -42,7 +42,7 @@ pub(crate) enum Class {
     /// A UAV comes from the resource heap or from far into a table.
     Heap,
     /// Every UAV sits at one of these fixed table slots, some past the scan (`VICTORY_PRECISE_DEEP`, [`deep`]).
-    Deep(&'static [deep::Uav]),
+    Deep(&'static deep::Proof),
 }
 
 /// A program's class, and whether it has a UAV that is not a descriptor-table / heap entry (a root
@@ -331,7 +331,7 @@ pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
     // No UAV is a root address: whatever the scan misses is memory a descriptor names.
     let bounded = !info.root_uav && bound_on();
     let deep = match info.class {
-        Class::Deep(uavs) => deep::writes(list, uavs),
+        Class::Deep(proof) => deep::writes(list, proof),
         _ => None,
     };
     let writes = match (info.class, deep) {

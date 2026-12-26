@@ -26,6 +26,10 @@
 //! What it shares with [`super::Class::Roots`]: tables and page mappings are read when the dispatch is
 //! recorded, and a view is taken to bound its accesses to its resource.
 //!
+//! The first proof decodes and traces the whole program: ~0.1-0.3 s for a 60 KiB one. On the recording thread that ended a
+//! load (w373: 216 programs, one after another, until the title's 30 s watchdog), so `worker` makes it on a thread of its
+//! own, short programs first; `.pending` counts the dispatches recorded before their program's turn.
+//!
 //! Counters: `dispatch_hint.deep.known` and `.refused.<reason>` a dispatch, `.programs_proved` and
 //! `.program_refused.<reason>` a program; the clamp passes saved are `indirect.clamp_deep_spared`.
 
@@ -101,15 +105,34 @@ pub(super) fn class(p: &NativeProgram) -> Class {
     if !mode().prove {
         return Class::Heap;
     }
-    match prove(p) {
-        Ok(uavs) => {
-            PROVED.add(1);
-            Class::Deep(Vec::leak(uavs))
-        }
-        Err(why) => {
-            UNPROVED[why as usize].add(1);
-            Class::Heap
-        }
+    let proof: &'static Proof = Box::leak(Box::default());
+    worker::ask(p.clone(), proof);
+    Class::Deep(proof)
+}
+
+/// What [`prove`] said of a program, once `worker` came to it: its UAV slots, or `None` for a refused one. Until then
+/// its dispatches stay the heap writers they were.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Proof(OnceLock<Option<Vec<Uav>>>);
+
+impl Proof {
+    fn settle(&self, p: &NativeProgram) {
+        let uavs = match prove(p) {
+            Ok(uavs) => {
+                PROVED.add(1);
+                Some(uavs)
+            }
+            Err(why) => {
+                UNPROVED[why as usize].add(1);
+                None
+            }
+        };
+        let _ = self.0.set(uavs);
+    }
+
+    #[cfg(test)]
+    pub(super) fn of(uavs: Option<Vec<Uav>>) -> Self {
+        Self(OnceLock::from(uavs))
     }
 }
 
@@ -255,6 +278,7 @@ const REASONS: [&str; 12] = [
 
 static PROVED: Sharded = Sharded::new();
 static UNPROVED: [Sharded; UNPROVED_REASONS.len()] = [const { Sharded::new() }; UNPROVED_REASONS.len()];
+static PENDING: Sharded = Sharded::new();
 static KNOWN: Sharded = Sharded::new();
 static UNCOUNTED: Sharded = Sharded::new();
 static WHY: [Sharded; REASONS.len()] = [const { Sharded::new() }; REASONS.len()];
@@ -263,7 +287,7 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
     if !mode().prove {
         return;
     }
-    for (name, v) in [("programs_proved", &PROVED), ("known", &KNOWN), ("known_uncounted", &UNCOUNTED)] {
+    for (name, v) in [("programs_proved", &PROVED), ("pending", &PENDING), ("known", &KNOWN), ("known_uncounted", &UNCOUNTED)] {
         out.push((format!("dispatch_hint.deep.{name}"), v.get()));
     }
     for (name, v) in UNPROVED_REASONS.iter().zip(&UNPROVED) {
@@ -275,8 +299,15 @@ pub(super) fn fields(out: &mut Vec<(String, u64)>) {
 }
 
 /// Everything the dispatch `list` is about to record can write, or `None`: treat it as a heap writer.
-pub(super) fn writes(list: usize, uavs: &[Uav]) -> Option<Arc<[Range]>> {
-    on().then(|| resolved(list, uavs)).flatten()
+pub(super) fn writes(list: usize, proof: &Proof) -> Option<Arc<[Range]>> {
+    if !on() {
+        return None;
+    }
+    let Some(settled) = proof.0.get() else {
+        PENDING.add(1);
+        return None;
+    };
+    resolved(list, settled.as_deref()?)
 }
 
 fn resolved(list: usize, uavs: &[Uav]) -> Option<Arc<[Range]>> {
@@ -414,6 +445,7 @@ pub(super) fn alone(range: Range, look: impl FnOnce(u64, u64) -> Option<bool>) -
 }
 
 pub(crate) mod stores;
+mod worker;
 
 #[cfg(test)]
 mod tests;
