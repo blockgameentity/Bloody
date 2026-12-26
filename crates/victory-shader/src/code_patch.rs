@@ -12,7 +12,8 @@
 //! Ported from vodka (GPL-3.0, `larp-shader/src/emit/by_hash.rs` `CODE` and
 //! `by_hash/code.rs`), entry by entry with its reason. `VICTORY_CODE_PATCH=0`
 //! decodes every program as stored, `=all` adds the opt-in rules (keyed in the
-//! shader caches). The water programs' rules are in `code_patch/water.rs`.
+//! shader caches). The water programs' rules are in `code_patch/water.rs`; `water_reject.rs`
+//! has a switch of its own (`VICTORY_WATER_REJECT=1`) and is not in the table.
 
 /// A stretch of one program's code replaced by other code.
 pub struct Code {
@@ -190,6 +191,7 @@ const FOG_TILE_BOUNDS: &[u32] = include!("code_patch/fog_tile_bounds.rs");
 
 mod pops;
 mod water;
+pub mod water_reject;
 
 /// Every rule: [`CODE`], the water programs' ([`water::WATER`]), the POPS stretch ([`pops::POPS`]).
 pub fn all() -> impl Iterator<Item = &'static Code> {
@@ -230,10 +232,14 @@ pub fn rules(code: &[u8]) -> impl Iterator<Item = &'static Code> + '_ {
     })
 }
 
-/// `code` with what [`CODE`] replaces in it.
-pub fn apply(code: &mut [u8]) {
+/// `code` with what [`CODE`] replaces in it, and with [`water_reject`]'s appended code.
+pub fn apply(code: &mut Vec<u8>) {
     if !enabled() {
         return;
+    }
+    if water_reject::enabled() && water_reject::matches(code) {
+        water_reject::reroute(code, water_reject::SITES);
+        return; // The program has no rule in the table.
     }
     let rules: Vec<&Code> = rules(code).collect();
     for rule in rules {

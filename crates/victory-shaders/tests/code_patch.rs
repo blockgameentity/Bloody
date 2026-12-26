@@ -142,3 +142,44 @@ fn the_defrag_scan_is_refused_at_wave_32_without_its_rule() {
     }
     assert_eq!(refused, 2);
 }
+
+/// `VICTORY_WATER_REJECT=1`: the one program it is for, by length and hash. Off, the code is the
+/// title's; on, only the ten loads differ inside it, the rest is appended, and it is valid SPIR-V.
+#[test]
+fn the_water_reject_rule_matches_its_program_in_the_archive() {
+    use victory_shader::code_patch::{apply, water_reject};
+    let Ok(data) = std::fs::read(RPF) else { return };
+    let mut seen = 0;
+    for s in sources(&data) {
+        let Source::Packed(r) = &s else { continue };
+        if !r.name.is_some_and(|n| n.contains("CS_TemporalResolve2")) {
+            continue;
+        }
+        let Some(bytes) = s.bytes() else { continue };
+        let ours = hash16(&bytes) == "220dec4770fa2d94";
+        for p in programs_of(&bytes) {
+            assert_eq!(water_reject::matches(&p.code), ours, "{}", hash16(&bytes));
+            unsafe { std::env::remove_var("VICTORY_WATER_REJECT") };
+            let mut plain = p.code.clone();
+            apply(&mut plain);
+            assert_eq!(plain, p.code, "off by default");
+            unsafe { std::env::set_var("VICTORY_WATER_REJECT", "1") };
+            let mut patched = p.code.clone();
+            apply(&mut patched);
+            if !ours {
+                assert_eq!(patched, p.code);
+                continue;
+            }
+            assert!(patched.len() > p.code.len());
+            let inside = |a: usize| water_reject::SITES.iter().any(|&(at, was)| (at..at + 4 * was.len()).contains(&a));
+            for a in (0..p.code.len()).step_by(4) {
+                assert_eq!(patched[a..a + 4] != p.code[a..a + 4], inside(a), "{a:#x}");
+            }
+            for host in [32, 64] {
+                victory_shader::emit::with_host_max_wave(host, || translates(&p, "220dec4770fa2d94", host));
+            }
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 1);
+}

@@ -264,6 +264,8 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_TSHARP_CONSTANTS",
     // `0`: no per-program GFX10 code replacements (`victory_shader::code_patch`); `all`: also the opt-in ones.
     "VICTORY_CODE_PATCH",
+    // `1`: water's temporal resolve takes no radiance of invalid rays (`code_patch/water_reject.rs`).
+    "VICTORY_WATER_REJECT",
     // `0`: v_rcp_f32 is the plain division even where a rounding reads it (`rcp_round.rs`).
     "VICTORY_RCP_ROUND",
     // `0`: v_mad_f32/madak/madmk/mad_legacy are fused (`Fma`), not product rounded then add (`emitter/mad_unfused.rs`).

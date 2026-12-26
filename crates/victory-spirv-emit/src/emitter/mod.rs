@@ -488,6 +488,8 @@ pub(crate) mod tests_ptr;
 #[cfg(test)]
 mod tests_texbuf;
 #[cfg(test)]
+mod tests_water_reject;
+#[cfg(test)]
 mod tests_typed_format;
 #[cfg(test)]
 mod tests_typed_once;

@@ -358,6 +358,8 @@ checks every `was` word against the archive and validates the patched translatio
 | `0x38bf_6bf8_a176_2414` | `VS_WaterResolveTiled_Variant` 3310e46021bf3bd7: `v_cmp_lt_u32 vcc, 2, v3` at 0x1cc then `v_cndmask_b32 v0, v0, v7, vcc` at 0x1d8 | not ported | c | Their translation rebuilt vcc at 0x1cc from earlier mask tests (a chain of i1 selects), and the host ran it as false. Ours keeps the compare's own per-lane bit (a `Lane` atom in the structured form, read by `v_cndmask`). The title's code needs no change. |
 | `0xa936_ffd2_ae90_59be` | `PS_VoxelizeVisiblity` (3 builds): `v56` lanes used as a park for scalars | not ported | c | It was their refusal ("an opaque lane mask" at a join). Ours translates all three (`vodka_census`). |
 | `0x40c3_10aa_bce1_82f4` (x2), `0x342a_9848_c7dc_1377` (x2) | `CS_TraceShadowRays_ScreenSpaceOnlyFullRes` eb9a057a81d18c42 / `_Checkerboard` e6ac855a4cddb16d: shift a stored value for their shadow atlas layout | not ported | c | These encode their own atlas layout, matching their hand-written HLSL replacements of the atlas readers. We keep the console's layout. |
+| `by_hash.rs` invalid-ray rejection (TibixDev, iceboerg00/larp-amd #720) | `sr_denoising:CS_TemporalResolve2_Water` 220dec4770fa2d94: the two fallback 5-tap searches take the radiance of rays whose ID has bit 29 (invalid) | ported as our own GFX10 detour (`code_patch/water_reject.rs`), **`VICTORY_WATER_REJECT=1`, off by default**, CPU-proved only | b | The console's own code has this fault (the centre and guided taps test the bit, these ten loads do not), so it is an improvement on the console, not a translation fix. |
+| the same program's coordinate, history and store words (Nerr/larp-nerr f73e22b, aqu1nex #533, PoolBoyVI #1285) | `CS_TemporalResolve2_Water` with reflections traced at full resolution | not ported | c | At half resolution, the console's setting, they compute what the title's words compute; the faults need full-resolution tracing, plus vodka's redirected dispatch record. |
 
 ## Open, found on the way
 
@@ -785,7 +787,7 @@ both are off by default in vodka itself, so neither is a parity target:
 | vodka table | what | picture | ours | status |
 |---|---|---|---|---|
 | `WATER_TAPS` (`LARP_WATER_TAPS=1`, code len 78528, FNV `50dd1599dd208467`: `CS_TemporalResolve2_Water`) | "Private A/B" from PoolBoyVI #1285: makes the 3x3 temporal search use all four projected taps (two code words at 0x114, 0x1d8) | y (water reflections history), but a deliberate divergence from the console | none; ours runs the title's own code | c (vodka opt-in experiment) |
-| `SUN_TILE_PACK` (`LARP_SUN_TILE_PACK=1`) | sun-shadow tile-flag packing correction from Whiskey v0.1.1 | y (sun tiles), unproven | none | c (vodka: "off by default pending visual checks") |
+| `SUN_TILE_PACK` (`LARP_SUN_TILE_PACK`; code words 0x1330, 0x1354 of `deferred_tiled:CS_DepthProcessingHBO`, ours f3e2d16a1c231d45) | masks the tile flags to 4 bits before packing two of them in a byte (@frizzynero, Whiskey v0.1.1) | nothing to fix: s20 is an OR of terms that are at most 15 (0xa60-0xb98) and s8 is `s21 & 15` or 2, so `(s20 << 4) \| s8` fits the byte and equals their sum (read from the disassembly, 2026-12-26) | none | c (no-op) |
 
 ### 3. Replacement shaders (`shaders/replace`, 204 files = 110 programs + sidecars)
 
@@ -1036,7 +1038,7 @@ Run `target/loop/w103-ab/0-plain/at-80`. Numbers are from `magick -alpha off`, s
 |---|---|
 | `599d6c4` rounded point samples: `CS_MinMaxGenerateMipMaps` point-samples at `u = n/w` with `TRUNC_COORD` clear; nudged by 1/512 texel | **ported, generalised** (`VICTORY_POINT_SNAP`, on, `=0` old; `emitter/point_snap.rs`): every explicit-level 2D sample with a literal XY-point S# snaps to the texel centre on the 1/256 grid. The host sampler's filter no longer matters; `VICTORY_SHARP_ALU` makes this program's `s_brev_b32` S# a literal. Implicit-derivative and non-literal samples: open |
 | `599d6c4` cube arrays (layer = face + 8 * slice) | **same** (`image_ext::cube_layer`) |
-| `599d6c4` `SUN_TILE_PACK` is now on by default (`LARP_SUN_TILE_PACK=0` off) | **open**, code words `0x1330`, `0x1354`; semantics not worked out |
+| `599d6c4` `SUN_TILE_PACK` is now on by default (`LARP_SUN_TILE_PACK=0` off) | not needed: both flag fields are at most 4 bits already (see its row above), code words `0x1330`, `0x1354` |
 | `599d6c4` shadow-mask sampling body wave-local at wave 32 | speed; ours is `VICTORY_LANE_EXACT_LOOPS` |
 | `599d6c4` submerged volumetric columns | underwater only, not looked at |
 | `9eaebdc`, `e4cf540`, `7fc1ea0`, `678d3ed` | D3D12 limits, their mip bias, their lighting split, overlay: **c** |
