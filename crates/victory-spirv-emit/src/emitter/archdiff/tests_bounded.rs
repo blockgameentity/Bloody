@@ -90,3 +90,33 @@ fn the_gaussian_weight_reads_are_bounded_only_with_the_switch() {
         println!("{} {}: {} s_buffer_load, {} bounded resolves", e.hash, e.name, scalar_buffer_loads, bounded_calls(&on));
     }
 }
+
+/// Why the default (`smem_bounds::SmemMode::Whole`) is the console's answer for these two: it differs
+/// from the per-dword rule only where one load straddles the view's end. Of the four loads three are
+/// single dwords, and the pair reads at `i << 3` from a view of 8-byte elements, so the end falls
+/// between two pairs, never inside one.
+#[test]
+fn no_gaussian_weight_read_can_straddle_the_end_of_its_view() {
+    let Some(data) = archive::open() else { return };
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        std::env::set_var("ARCHDIFF_STAGE", "ps");
+        std::env::set_var("ARCHDIFF_HASH", PROGRAMS.join(","));
+    }
+    let entries = archive::compute(&data, "", 4);
+    assert_eq!(entries.len(), 2, "both programs are in the archive");
+    for e in &entries {
+        let list = victory_shader::gfx10::decode(&e.program.code).unwrap();
+        let text: Vec<String> = list.iter().map(|i| i.text(e.program.wave64)).collect();
+        let pairs: Vec<usize> = (0..text.len()).filter(|&k| text[k].starts_with("s_buffer_load_dwordx")).collect();
+        assert_eq!(pairs.len(), 1, "{}: {pairs:?}", e.name);
+        let pair = &text[pairs[0]];
+        assert!(pair.starts_with("s_buffer_load_dwordx2 "), "{}: {pair}", e.name);
+        let offset = pair.rsplit(',').next().unwrap().trim();
+        let made = text[..pairs[0]].iter().rev().find(|t| {
+            t.split_once(' ').is_some_and(|(_, ops)| ops.trim().split(',').next() == Some(offset))
+        });
+        let made = made.unwrap_or_else(|| panic!("{}: nothing writes {offset}", e.name));
+        assert!(made.starts_with("s_lshl_b32 ") && made.trim_end().ends_with(", 3"), "{}: {made}", e.name);
+    }
+}
