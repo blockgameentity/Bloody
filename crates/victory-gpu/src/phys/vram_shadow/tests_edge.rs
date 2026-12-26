@@ -316,3 +316,42 @@ fn a_scratch_shadow_still_goes_home_on_a_cpu_touch_of_its_interior_and_past_its_
     assert!(!w.live(), "the trapped interior is untouched by the preset");
     w.assert_coherent("interior");
 }
+
+/// `993228c8`'s signature: one dword every 32 bytes over the 2,736 and 1,360 edge bytes of `0x734e651550+1536000`.
+fn one_dword_an_element() -> Vec<Change> {
+    [(0u64, 2736usize), (1_536_000 - 1360, 1360)]
+        .into_iter()
+        .map(|(off, n)| {
+            let base = super::coherence::poison_bytes(n);
+            let mut now = base.clone();
+            now.chunks_mut(32).for_each(|e| e[..4].copy_from_slice(&[0x80, 0, 0, 0]));
+            Change { off, base, now }
+        })
+        .collect()
+}
+
+#[test]
+fn a_large_shadow_takes_a_bounded_number_of_rewrites() {
+    let ch = one_dword_an_element();
+    let taken = |used, allowed| super::edge::patches_max(&ch, super::edge::run_limit(false, used, allowed)).map(|p| p.len());
+    assert_eq!(taken(0, 0), None, "off: home, as before");
+    assert_eq!(taken(0, 2), Some(86 + 43));
+    assert_eq!(taken(1, 2), Some(86 + 43));
+    assert_eq!(taken(2, 2), None, "written again and again: home");
+    assert_eq!(super::edge::run_limit(true, 9, 0), usize::MAX, "small shadows as before");
+}
+
+/// An adopted rewrite leaves in the shadow exactly the bytes a demotion would leave in the host.
+#[test]
+fn an_adopted_rewrite_keeps_the_bytes_the_way_home_keeps() {
+    for c in one_dword_an_element() {
+        let shadow: Vec<u8> = (0..c.now.len()).map(|i| i as u8).collect();
+        let home = super::coherence::readback_bytes(&shadow, true, &[(0, &c.base, &c.now)]);
+        let mut adopted = shadow.clone();
+        let one = Change { off: 0, base: c.base.clone(), now: c.now.clone() };
+        for (at, b) in super::edge::patches_max(&[one], super::edge::run_limit(false, 0, 1)).unwrap() {
+            adopted[at as usize..at as usize + b.len()].copy_from_slice(&b);
+        }
+        assert_eq!(adopted, home);
+    }
+}

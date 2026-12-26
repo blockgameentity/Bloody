@@ -60,6 +60,30 @@ fn adopt_cap() -> u64 {
     *V.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_EDGE_MAX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
 }
 
+/// Most runs a [`rewrites_allowed`] adoption takes (the scratch shadows' figure): both edges hold fewer than 8,192 bytes.
+const REWRITE_RUNS: usize = 4096;
+
+/// `VICTORY_SHADOW_EDGE_REWRITES=<n>` (0 = off, the default): a large shadow adopts up to `n` changes of more than [`MAX_RUNS`]
+/// runs before one of them sends it home.
+///
+/// w300..w327: 39 homes with a ban of `0x734e651550` (128 runs, one dword an element) and `0x734d403c00` (81 runs), many at the first
+/// check after the creation (age 0.3 s): a GPU list stamped before the shadow was live wrote the host copy once. The ban (4 s, then
+/// 16 s, 64 s) cost more than the frame. The bytes are those a demotion would keep (`readback_bytes`: a changed edge byte is the
+/// host's), so the adoption loses nothing the way home does not lose; a range written so again and again still goes home.
+fn rewrites_allowed() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("VICTORY_SHADOW_EDGE_REWRITES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// The run limit of one check: a small shadow has none, a large one [`REWRITE_RUNS`] while it has rewrites left.
+pub(super) fn run_limit(small: bool, rewrites: u32, allowed: u32) -> usize {
+    match (small, rewrites < allowed) {
+        (true, _) => usize::MAX,
+        (false, true) => REWRITE_RUNS,
+        (false, false) => MAX_RUNS,
+    }
+}
+
 /// One edge whose host bytes differ from the baseline.
 pub(super) struct Change {
     /// Offset of the edge in the shadowed range.
@@ -128,6 +152,7 @@ pub(super) enum Outcome {
 static C_CHANGES: AtomicU64 = AtomicU64::new(0);
 static C_ADOPTED: AtomicU64 = AtomicU64::new(0);
 static C_ADOPTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static C_REWRITES: AtomicU64 = AtomicU64::new(0);
 static C_EQUAL: AtomicU64 = AtomicU64::new(0);
 static C_HOME: AtomicU64 = AtomicU64::new(0);
 static C_OVER_CAP: AtomicU64 = AtomicU64::new(0);
@@ -140,6 +165,7 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
         ("changes", &C_CHANGES),
         ("adopted", &C_ADOPTED),
         ("adopted_bytes", &C_ADOPTED_BYTES),
+        ("rewrites_adopted", &C_REWRITES),
         ("equal_to_shadow_bytes", &C_EQUAL),
         ("home", &C_HOME),
         ("over_cap", &C_OVER_CAP),
@@ -173,7 +199,7 @@ pub(super) fn reconcile(sh: &Shadow) -> Outcome {
     let taken = sh.adopted.load(Relaxed);
     // A small shadow is counters: "every word changed" is a list with the old address or a clear, once, and a ban costs more than a
     // frame of counts (w303). The adoption cap still sends one home that is written again and again.
-    let runs = if sh.plan.is_small() { usize::MAX } else { MAX_RUNS };
+    let runs = run_limit(sh.plan.is_small(), sh.rewrites.load(Relaxed), rewrites_allowed());
     let (cap, max_runs) = super::scratch::limits(sh.scratch, adopt_cap(), runs);
     let patch = patches_max(&ch, max_runs);
     let adopt = policy() == Policy::Adopt && taken < cap && patch.is_some();
@@ -189,6 +215,10 @@ pub(super) fn reconcile(sh: &Shadow) -> Outcome {
     if sh.buf.upload_patches(&patch).is_err() {
         C_HOME.fetch_add(1, Relaxed);
         return Outcome::Home;
+    }
+    if !sh.plan.is_small() && !sh.scratch && patch.len() > MAX_RUNS {
+        sh.rewrites.fetch_add(1, Relaxed);
+        C_REWRITES.fetch_add(1, Relaxed);
     }
     C_ADOPTED_BYTES.fetch_add(patch.iter().map(|(_, b)| b.len() as u64).sum(), Relaxed);
     let mut edges = sh.edges.lock();

@@ -329,6 +329,8 @@ mod reimport;
 pub(crate) mod pin;
 #[path = "resource/window_check.rs"]
 pub(crate) mod window_check;
+#[path = "resource/window_hold.rs"]
+pub(crate) mod window_hold;
 #[path = "resource/window_restore.rs"]
 mod window_restore;
 #[cfg(test)]
@@ -1301,6 +1303,7 @@ pub(crate) fn retire_imports(start: u64, end: u64) -> u64 {
         return 0;
     }
     for r in &ranges {
+        window_hold::gone(r.start, r.end);
         reimport::retired(r.start, r.end, r.end.min(end).saturating_sub(r.start.max(start)));
     }
     let retired_held = retired.len() as u64;
@@ -1389,6 +1392,9 @@ fn register_import(
     let mut retired = Vec::new();
     let displaced;
     let (gaps, hit): (Vec<(u64, u64)>, Vec<(u64, u64)>);
+    // Live device-local windows under the import: they go back in before the lock is dropped (`window_hold`).
+    let kept: Vec<window_hold::Kept>;
+    let again: Vec<overlay::Moved>;
     {
         let mut all = IMPORTS.write();
         let mut held = IMPORT_HELD.write();
@@ -1405,6 +1411,7 @@ fn register_import(
             .map(|(r, v)| (v.0, r.end.min(end).saturating_sub(r.start.max(base))))
             .collect();
         reimport::made(cause, base, end, buffer, &over);
+        kept = window_hold::over(&all, base, end);
         let mut suffix: Option<(std::ops::Range<u64>, (u64, u64, u64))> = None;
         for (r, (old_buf, old_dev, old_into)) in overlaps {
             if r.start < base || r.end > end {
@@ -1454,13 +1461,15 @@ fn register_import(
         if let Some(old) = held.insert(base, held_owner) {
             retired.push(old);
         }
+        let (moved, orphans) = window_hold::reenter(&mut all, &mut *held, &kept);
+        again = moved;
+        retired.extend(orphans);
     }
     for old in retired {
         crate::remap::retire_unlisted(old, 0);
     }
-    for (lo, hi) in hit {
-        crate::list::heap_roots::on_import_retired(lo, hi);
-    }
+    overlay::report(window_hold::spared(hit.into_iter().map(|(lo, hi)| (lo, hi, false)).collect(), &kept));
+    overlay::report(again);
     // Where no import was, a stamp wrote the title's own pointer
     // (`device_address_of`'s answer then), which the guard refuses: those slots
     // are stamped again too (`bs3`: 38 slots held such a pointer).
@@ -1527,7 +1536,13 @@ pub(crate) fn hold_chunk(place: &crate::phys::Place) {
         let mut held = IMPORT_HELD.write();
         let value = (place.buffer, place.device, place.into);
         import_heal::note_cut(&all, place.va_lo, place.va_hi);
-        overlay::insert(&mut all, Some(&mut *held), place.va_lo, place.va_hi, value)
+        let kept = window_hold::over(&all, place.va_lo, place.va_hi);
+        let (moved, mut orphans) = overlay::insert(&mut all, Some(&mut *held), place.va_lo, place.va_hi, value);
+        let (again, more) = window_hold::reenter(&mut all, &mut *held, &kept);
+        orphans.extend(more);
+        let mut moved = window_hold::spared(moved, &kept);
+        moved.extend(again);
+        (moved, orphans)
     };
     IMPORT_MIN.fetch_min(place.va_lo, std::sync::atomic::Ordering::Release);
     IMPORT_MAX.fetch_max(place.va_hi, std::sync::atomic::Ordering::Release);
@@ -4400,6 +4415,7 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
             let mut held = IMPORT_HELD.write();
             window_restore::capture(&all, va, va + len);
             import_heal::note_cut(&all, va, va + len);
+            window_hold::entered(va, va + len, (buffer, device, into));
             overlay::insert(&mut all, Some(&mut *held), va, va + len, (buffer, device, into)).1
         };
         for h in orphans {
@@ -4409,6 +4425,7 @@ pub(crate) fn devmem_publish(va: u64, len: u64, buffer: u64, device: u64, into: 
         let mut all = IMPORTS.write();
         window_restore::capture(&all, va, va + len);
         import_heal::note_cut(&all, va, va + len);
+        window_hold::entered(va, va + len, (buffer, device, into));
         let _ = overlay::insert::<()>(&mut all, None, va, va + len, (buffer, device, into));
     }
     crate::list::heap_roots::on_import_retired(va, va + len);
@@ -4424,6 +4441,7 @@ pub(crate) fn devmem_republish(va: u64, len: u64, buffer: u64, device: u64, into
             let mut all = IMPORTS.write();
             let mut held = IMPORT_HELD.write();
             import_heal::note_cut(&all, va, va + len);
+            window_hold::entered(va, va + len, (buffer, device, into));
             overlay::insert(&mut all, Some(&mut *held), va, va + len, (buffer, device, into)).1
         };
         for h in orphans {
@@ -4432,6 +4450,7 @@ pub(crate) fn devmem_republish(va: u64, len: u64, buffer: u64, device: u64, into
     } else {
         let mut all = IMPORTS.write();
         import_heal::note_cut(&all, va, va + len);
+        window_hold::entered(va, va + len, (buffer, device, into));
         let _ = overlay::insert::<()>(&mut all, None, va, va + len, (buffer, device, into));
     }
     crate::list::heap_roots::on_import_retired(va, va + len);
@@ -4452,6 +4471,8 @@ fn window_keeps_held() -> bool {
 /// while holding the table, and a queued writer also holds every new reader back) must not wait for good.
 pub(crate) fn devmem_retract_for(va: u64, len: u64, limit: std::time::Duration) -> bool {
     title_stamp::window(va, len, false);
+    // Before the table: an import made while this waits (or after it was deferred) must not enter the window again.
+    window_hold::gone(va, va + len);
     let done = if let Some(mut all) = IMPORTS.try_write_for(limit) {
         import_heal::note_cut(&all, va, va + len);
         overlay::remove(&mut all, va, va + len);
@@ -4468,6 +4489,8 @@ pub(crate) fn devmem_retract_for(va: u64, len: u64, limit: std::time::Duration) 
 
 pub(crate) fn devmem_retract(va: u64, len: u64, may_wait: bool) {
     title_stamp::window(va, len, false);
+    // Before the table: an import made while this waits (or after it was deferred) must not enter the window again.
+    window_hold::gone(va, va + len);
     if may_wait {
         let mut all = IMPORTS.write();
         import_heal::note_cut(&all, va, va + len);

@@ -127,6 +127,7 @@ pub(super) fn check(sh: &Arc<Shadow>) {
 }
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
+    crate::resource::window_hold::counts(out);
     for (n, v) in [
         ("checks", &C_CHECKS),
         ("busy", &C_BUSY),

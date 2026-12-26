@@ -345,6 +345,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   **VRAM shadows default on (w137, 2026-12-19):** `VICTORY_VRAM_SHADOW` (`=0` = off; discrete GPUs only) gives a
   GPU-written range at a page offset its own device buffer. w137: 10.5 fps, GPU 77.3 ms/frame vs plain 8.3 / 9.4 fps,
   91.4 / 88.1 ms; GatherCopy (eed314ce, 7-10 ms) left the top list; picture unchanged (lit 90-91 %). `_SMALL=1` adds nothing (10.1).
+  **Shadows lost by luck (2026-12-26, both off, runtime, no warm, never run on a device):** `VICTORY_SHADOW_WINDOW_HOLD=1`: a host import no longer
+  displaces a live shadow's window until the next 250 ms tick (`993228c8` 0.02 or 0.95 ms a frame by luck; read `vram_shadow.window.hold.*`, `window.lost` should fall to ~0).
+  `VICTORY_SHADOW_EDGE_REWRITES=<n>` (try 2): a large shadow adopts n whole-edge rewrites before it goes home with a ban (`edge.rewrites_adopted`, `demoted.edge_write`).
   **Update 2026-12-19 (w135):** depth 8 with honest fences and held writes is the default (`=3` = the previous default; w135 depth 8: 9.55 fps vs plain 7.75/8.50, GPU idle 35 -> 21 ms/frame; the w132 depth-8 collapse was a fault-path backlog stall, cut by `VICTORY_DEVMEM_BACKLOG_STALL_MS`, default 250). Before w135: depth 3 was the default (`overlap.rs`; `VICTORY_QUEUE_OVERLAP=<n>` up to 8,
   `=auto` grows 3 -> 8 while the ring runs the GPU dry); 6 and 8 ran clean live but only title-bound. The most a ring can give on
   w123 is 19 of 109 ms/frame (replay K=8 99, K=inf 90). Read `perf queue    ring:` (`ring.in_flight_*` counters) for the depth a
