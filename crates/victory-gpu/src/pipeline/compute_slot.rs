@@ -38,6 +38,8 @@ pub(super) struct Slot {
     pub(super) producer: OnceLock<bool>,
     /// It outlived a bind that waited for it (`bind_wait`): no other bind waits.
     pub(super) waited: AtomicBool,
+    /// The program's thread group (`numthreads`), once a compile of it was started.
+    pub(super) threads: OnceLock<[u32; 3]>,
     /// Its arms of an in-run A/B (`crate::ab`), only when it is listed.
     pub(super) ab: OnceLock<Arc<crate::ab::variants::Slot>>,
 }

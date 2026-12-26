@@ -20,9 +20,22 @@ pub(super) fn count() -> u64 {
     COUNT.get()
 }
 
-/// Whether the compute program bound on `list` is known to be one the policy skips.
+/// Whether the compute program bound on `list` is one the policy skips. The lock-free summary may have forgotten it (lists share its cells),
+/// so its "no" is asked again of the list's own record: w381 reported a structure-builder dispatch as lost for want of that.
 pub(crate) fn policy_bound(list: usize) -> bool {
-    super::quick::enabled() && super::quick_summary().is_dead(list)
+    (super::quick::enabled() && super::quick_summary().is_dead(list))
+        || super::binds::global().lock(list).get(&list).is_some_and(|b| matches!(b.bound, super::Bound::Policy(_)))
+}
+
+/// The compute program bound on `list`.
+pub(crate) fn bound_hash(list: usize) -> Option<std::sync::Arc<str>> {
+    super::binds::global().lock(list).get(&list).map(|b| std::sync::Arc::clone(&b.hash))
+}
+
+/// Whether two lists share a cell of the lock-free summary.
+#[cfg(test)]
+pub(crate) fn same_cell(a: usize, b: usize) -> bool {
+    super::quick::Quick::cell(a) == super::quick::Quick::cell(b)
 }
 
 /// Whether `list`'s next compute dispatch runs a program the policy skips and nothing of it has to be noted. Counts it as dropped.

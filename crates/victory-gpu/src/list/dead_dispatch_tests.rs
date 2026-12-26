@@ -88,3 +88,45 @@ fn only_a_policy_skip_is_dead_and_a_rebind_revives_the_list() {
     assert!(!crate::taint::dead::dispatch(list));
     DEAD.force(None);
 }
+
+/// w381: two lists share a cell of the lock-free summary, the second bind takes it, and the first list's builder kernel was reported lost.
+#[test]
+fn a_policy_skip_is_known_when_another_list_took_its_cell() {
+    let _serial = crate::test_serial::lock();
+    let list = 0xdead_2000usize;
+    let other = (1..1 << 20).map(|i| list + i * 0x10).find(|&l| crate::taint::dead::same_cell(l, list)).unwrap();
+    crate::taint::set_pipeline(list, SKIPPED, &[], Bound::Policy("binary shaders off"));
+    crate::taint::set_pipeline(other, LIVE, &[], Bound::Ready);
+    assert!(crate::taint::dead::policy_bound(list) && !crate::taint::dead::policy_bound(other));
+}
+
+#[test]
+fn a_dispatch_counted_in_threads_is_recorded_in_groups() {
+    use super::barriers::{dispatch_x, threads::ON};
+    use crate::work_books::thread_dims_counts as counts;
+    let _serial = crate::test_serial::lock();
+    let _ = victory_shaders::names::install(None, std::path::Path::new("/nonexistent/shaders.rpf"));
+    let list = Box::into_raw(super::boxed(1, std::ptr::null(), false));
+    let this: This = list.cast_const().cast();
+    let recorded = || -> Vec<[u32; 3]> {
+        let list = super::vulkan(this).unwrap();
+        list.stream().commands().iter().filter_map(|c| if let Command::Dispatch { x, y, z } = c { Some([*x, *y, *z]) } else { None }).collect()
+    };
+    crate::pipeline::compute::test_seed_threads(LIVE, [8, 8, 1]);
+    crate::taint::set_pipeline(this as usize, LIVE, &[], Bound::Ready);
+    let before = counts();
+    dispatch_x(this, 64, 16, 1, 0x8020);
+    assert_eq!(recorded(), [[8, 2, 1]]);
+    dispatch_x(this, 3, 2, 1, 0);
+    assert_eq!(recorded(), [[8, 2, 1], [3, 2, 1]], "without the flag they are groups");
+    dispatch_x(this, 65, 16, 1, 0x20);
+    ON.force(Some(false));
+    dispatch_x(this, 64, 16, 1, 0x20);
+    ON.force(None);
+    crate::taint::set_pipeline(this as usize, SKIPPED, &[], Bound::Policy("binary shaders off"));
+    dispatch_x(this, 64, 16, 1, 0x20);
+    assert_eq!(recorded().len(), 2, "a last group in part, the switch off, a policy skip");
+    assert_eq!(counts(), (before.0 + 1, before.1 + 3, before.2 + 2));
+    // SAFETY: made by `Box::into_raw` above and used by this thread only.
+    drop(unsafe { Box::from_raw(list.cast::<List>()) });
+}

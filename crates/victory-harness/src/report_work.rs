@@ -25,6 +25,8 @@ pub struct Work {
     pub program_count: u64,
     /// What was lost, by cause; only causes that happened.
     pub lost: Vec<(&'static str, u64)>,
+    /// The first binds whose draws were lost, `<programs>.<w>x<h>.f<frame>.<once|again>` and the draws: those not made again first.
+    pub lost_draws: Vec<(String, u64)>,
     /// Whether draws without a pipeline were counted at all (`VICTORY_GPU_TIMESTAMPS` on).
     pub draws_watched: bool,
 }
@@ -64,6 +66,9 @@ impl Work {
             ("indirect calls not recorded", w("indirect_refused")),
             ("DispatchX in thread dimensions", w("thread_dims_live")),
         ];
+        let mut lost_draws: Vec<(String, u64)> =
+            c.fields.iter().filter_map(|(n, v)| Some((n.strip_prefix("lost_draw.at.")?.to_owned(), *v))).collect();
+        lost_draws.sort_by_key(|(n, _)| !n.ends_with(".once"));
         Some(Work {
             draws: (w("asked.draws"), w("issued.draws")),
             dispatches: (w("asked.dispatches"), w("issued.dispatches")),
@@ -76,6 +81,7 @@ impl Work {
             programs: c.fields.iter().filter_map(|(n, v)| Some((n.strip_prefix("work.policy.")?.to_owned(), *v))).collect(),
             program_count: w("policy_programs"),
             lost: lost.into_iter().filter(|(_, n)| *n != 0).collect(),
+            lost_draws,
             draws_watched: gpu.is_some_and(|g| g.get("null_interval.opened") != 0),
         })
     }
@@ -113,6 +119,12 @@ impl Work {
             lost += " (draws without a pipeline not counted: needs VICTORY_GPU_TIMESTAMPS)";
         }
         out.push(lost);
+        if !self.lost_draws.is_empty() {
+            let named: Vec<String> = self.lost_draws.iter().take(NAMED).map(|(n, v)| format!("{n} {v}")).collect();
+            let more = self.lost_draws.len().saturating_sub(NAMED);
+            let more = if more == 0 { String::new() } else { format!(", {more} more in the log") };
+            out.push(format!("  lost draws    {}{more}", named.join(", ")));
+        }
         out
     }
 
@@ -219,6 +231,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(w.lost, [("dispatches without a pipeline", 2)]);
+    }
+
+    #[test]
+    fn lost_draws_are_named_those_not_made_again_first() {
+        let w = work(
+            "{\"work.asked.draws\":7,\"lost_draw.at.aa+bb.2560x1440.f9.again\":3,\"lost_draw.at.cc+dd.512x512.f10.once\":1}",
+            "{\"null_interval.opened\":2,\"null_interval.dropped_draw\":4}",
+        )
+        .unwrap();
+        assert_eq!(w.lines()[3], "  lost draws    cc+dd.512x512.f10.once 1, aa+bb.2560x1440.f9.again 3");
     }
 
     #[test]

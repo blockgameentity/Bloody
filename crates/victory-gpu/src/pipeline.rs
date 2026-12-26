@@ -487,6 +487,7 @@ mod waited_book;
 mod hot_translate;
 mod bind_wait;
 mod draw_wait;
+mod once_draw;
 mod integer_inputs;
 pub(crate) mod giant_permit;
 mod giant_probe;

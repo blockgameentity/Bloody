@@ -522,6 +522,11 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   that long together (or a tenth of the frame before, at most 400 ms) for graphics pipelines of the warm book, queued ones too; read `draw_bind_wait.{made,late,longest_us,no_share}`. `VICTORY_SHADOW_ARGS_REPAIR`
   (`=0` = old): indirect arguments recorded before their range moved into VRAM are read from there; bad records `0xf2ede8e3 e6e1fcf7 faf5f0eb` are our own edge poison. Read
   `vram_shadow.args.repaired`. `docs/status/late-pipelines-args-2026-12-26.md`.
+- **A draw made once waits as a compute bind does (2026-12-26, `VICTORY_ONCE_DRAW_WAIT`, default on, `=0` = old; runtime, no warm, CPU-proved only, not loaded yet).** A pass whose target is not
+  output-shaped and was not drawn into for 120 frames in a row (texture bakes, cached shadow maps) waits up to `VICTORY_COMPUTE_BIND_WAIT_MS` for a pipeline, outside the 50 ms a frame; `once_draw_wait.{made,late,longest_us}`,
+  `late` must be 0 on a warm cache. Lost draws are named: log `draws are lost: ...`, counters `lost_draw.{once,again,at.*}`, report line `lost draws` (programs, target size, frame, `once` = not made again). `pipeline/once_draw.rs`.
+- **`DispatchX` counted in threads (flag 0x20; 2026-12-26, `VICTORY_THREAD_DIMENSIONS`, default on, `=0` = none recorded; runtime, no warm, CPU-proved only).** Whole groups are recorded, a last group in part is not (counted and
+  logged as lost). In w300..w383 only four BVH builder kernels call it, all left out by policy; the `LOST n DispatchX` of those reports was a miscount (two lists sharing a cell of `taint::quick`), fixed. `list/barriers/threads.rs`.
 - **Guarded memory is never freed by its last owner (2026-12-25): dropped while the guard table lists it, it goes back to the retired list (`remap.orphans`).** Used graphics
   pipelines are kept too (`VICTORY_PIPELINE_KEEP_USED`). `docs/status/orphan-memory-2026-12-25.md`.
 - **Draws inside a pass overlap; the first draw behind a pass open pays its whole latency (2026-12-26, read from the w336 marks).** 40-60 us for a shadow or G-buffer pass's first

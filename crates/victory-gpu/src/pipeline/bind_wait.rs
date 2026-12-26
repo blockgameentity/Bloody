@@ -55,23 +55,38 @@ pub(super) struct Tally {
     longest_us: AtomicU64,
 }
 
-static TALLY: Tally = Tally { made: AtomicU64::new(0), made_us: AtomicU64::new(0), late: AtomicU64::new(0), late_us: AtomicU64::new(0), longest_us: AtomicU64::new(0) };
+impl Tally {
+    const fn new() -> Tally {
+        Tally {
+            made: AtomicU64::new(0),
+            made_us: AtomicU64::new(0),
+            late: AtomicU64::new(0),
+            late_us: AtomicU64::new(0),
+            longest_us: AtomicU64::new(0),
+        }
+    }
+}
+
+static TALLY: Tally = Tally::new();
+/// Of submissions for draws made once: a cold cache's graphics compiles do not use the compute binds' budget up.
+static DRAWN: Tally = Tally::new();
 
 fn fields(out: &mut Vec<(String, u64)>) {
-    for (name, v) in [
-        ("made", &TALLY.made),
-        ("made_us", &TALLY.made_us),
-        ("late", &TALLY.late),
-        ("late_us", &TALLY.late_us),
-        ("longest_us", &TALLY.longest_us),
-    ] {
-        out.push((format!("compute_bind_wait.{name}"), v.load(Relaxed)));
+    for (of, t) in [("compute_bind_wait", &TALLY), ("once_draw_wait", &DRAWN)] {
+        for (name, v) in [("made", &t.made), ("made_us", &t.made_us), ("late", &t.late), ("late_us", &t.late_us), ("longest_us", &t.longest_us)] {
+            out.push((format!("{of}.{name}"), v.load(Relaxed)));
+        }
     }
 }
 
 /// Waits until `ready` or `limit`; whether it became ready. `late` = the pipeline's own "outlived a wait" flag.
 pub(super) fn wait(hash: &str, limit: Duration, late: &AtomicBool, ready: impl Fn() -> bool) -> bool {
     wait_in(&TALLY, hash, limit, late, ready)
+}
+
+/// [`wait`] of a submission, for a draw made once (`once_draw`).
+pub(super) fn wait_drawn(hash: &str, limit: Duration, late: &AtomicBool, ready: impl Fn() -> bool) -> bool {
+    wait_in(&DRAWN, hash, limit, late, ready)
 }
 
 fn wait_in(tally: &Tally, hash: &str, limit: Duration, late: &AtomicBool, ready: impl Fn() -> bool) -> bool {

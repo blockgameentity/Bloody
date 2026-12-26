@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 use victory_vulkan::stream::{Command, Moving, Stream};
 
 use super::draw_state::{Draw, State};
+use super::once_draw::{self, Lost, Pass};
 
 fn opens_pass(command: &Command) -> bool {
     matches!(command, Command::BeginTarget { .. } | Command::BeginRendering { .. })
@@ -62,6 +63,9 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
     // pass opening: descriptor-set and begin-target commands own heap `Vec`s.
     let mut last_graphics_sets_idx: Option<usize> = None;
     let mut current_opening_idx: Option<usize> = None;
+    // The pass the command is in, and the bind in force when it came to no pipeline.
+    let mut pass: Option<Pass> = None;
+    let mut lost: Option<Lost> = None;
     let graphics_point = victory_vulkan::stream::handles::graphics();
     let widened_indirect = stream.take_widened_indirect_ordinals();
     // What goes in after an opening and in place of a null bind is state, nothing of note to the index.
@@ -79,6 +83,14 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
             _ => false,
         };
         let is_opening = opens_pass(&command);
+        if let Some(lost) = &mut lost {
+            lost.saw(&command);
+        }
+        if is_opening {
+            pass = once_draw::opened(&command);
+        }
+        let is_bind = matches!(&command, Command::BindPipeline { point, .. } if *point == graphics_point);
+        let mut missing = None;
         let inject_state = if is_opening {
             let at = if per_open { &*draw.opens[opened] } else { &**draw };
             opened += 1;
@@ -95,8 +107,11 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
             let original = nulls.get(null).and_then(|state| {
                 let (_, shaders) = state.bind.as_ref()?;
                 let opening = current_opening_idx.map(|i| &with[i])?;
-                super::vulkan::bind_in_at_submission(state, shaders, opening)
+                super::vulkan::bind_in_at_submission(state, shaders, opening, pass.is_some_and(|p| p.once))
             });
+            if original.is_none() {
+                missing = nulls[null].bind.as_ref().and_then(|(_, shaders)| Lost::new(shaders, pass));
+            }
             null += 1;
             original
         } else {
@@ -105,13 +120,19 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
         let pushed_idx = with.len();
         let is_end_rendering = has_nulls && matches!(command, Command::EndRendering);
         with.push(replace.unwrap_or(command));
+        if is_bind {
+            lost = missing;
+        }
         if is_gfx_sets {
             last_graphics_sets_idx = Some(pushed_idx);
         }
         if is_opening {
+            lost = None;
             if let Some(at) = inject_state {
                 let sets_cmd = last_graphics_sets_idx.map(|i| with[i].clone());
-                append_at_opening(&mut with, pushed_idx, at, true, sets_cmd);
+                if !append_at_opening(&mut with, pushed_idx, at, true, sets_cmd, pass.is_some_and(|p| p.once)) {
+                    lost = at.bind.as_ref().and_then(|(_, shaders)| Lost::new(shaders, pass));
+                }
             }
             if has_nulls {
                 current_opening_idx = Some(pushed_idx);
@@ -138,16 +159,18 @@ fn null_bind(command: &Command, graphics_point: ash::vk::PipelineBindPoint) -> b
 }
 
 /// Appends what goes in after the pass-opening command at `out[opening_idx]`
-/// for the list state `draw` held there.
+/// for the list state `draw` held there; whether a pipeline is bound after it. `once`: the pass is one the title does not
+/// draw again (`super::once_draw`).
 fn append_at_opening(
     out: &mut Vec<Command>,
     opening_idx: usize,
     draw: &State,
     submission: bool,
     stream_sets: Option<Command>,
-) {
+    once: bool,
+) -> bool {
     let Some((bind, shaders)) = &draw.bind else {
-        return;
+        return false;
     };
     let opening = &out[opening_idx];
     // The pipeline is fixed to the attachment formats of the pass it
@@ -155,7 +178,7 @@ fn append_at_opening(
     // pass -- the remembered command is right only when the formats
     // agree (`VUID-vkCmdDraw-dynamicRenderingUnusedAttachments-08914`).
     let made = if submission {
-        super::vulkan::bind_in_at_submission(draw, shaders, opening)
+        super::vulkan::bind_in_at_submission(draw, shaders, opening, once)
     } else {
         super::vulkan::bind_in(draw, shaders, opening)
     };
@@ -183,13 +206,15 @@ fn append_at_opening(
     // for another pass's attachment formats, and submitting it here would
     // draw through that incompatible pipeline. As with a pending bind, use
     // no pipeline and let the next submission retry the pass-correct one.
-    out.push(made.unwrap_or_else(|| {
+    let put = made.unwrap_or_else(|| {
         if waiting {
             Command::unbind(victory_vulkan::stream::handles::graphics())
         } else {
             bind.clone()
         }
-    }));
+    });
+    let bound = !null_bind(&put, victory_vulkan::stream::handles::graphics());
+    out.push(put);
     // And the descriptor sets that bind belongs with: a pipeline
     // without them is `-08600`. Prefer this stream's own last graphics sets
     // so we never stomp them with another concurrently-recording list's slice.
@@ -219,6 +244,7 @@ fn append_at_opening(
     if let Some(index) = &draw.index {
         out.push(index.clone());
     }
+    bound
 }
 
 /// What goes in after the command `opening`, which opens a pass, for the list
@@ -232,7 +258,7 @@ fn at_opening(
 ) -> SmallVec<[Command; 16]> {
     let mut out = Vec::with_capacity(17);
     out.push(opening.clone());
-    append_at_opening(&mut out, 0, draw, submission, stream_sets.cloned());
+    append_at_opening(&mut out, 0, draw, submission, stream_sets.cloned(), false);
     out.into_iter().skip(1).collect()
 }
 
@@ -252,7 +278,7 @@ pub(crate) mod edges {
     static OPENINGS: AtomicU64 = AtomicU64::new(0);
     static UNMATCHED: AtomicU64 = AtomicU64::new(0);
 
-    fn is_draw(command: &Command) -> bool {
+    pub(crate) fn is_draw(command: &Command) -> bool {
         matches!(
             command,
             Command::Draw { .. }
@@ -263,6 +289,9 @@ pub(crate) mod edges {
                 | Command::DrawIndexedIndirectCount { .. }
                 | Command::MultiDraw { .. }
                 | Command::MultiDrawIndexed { .. }
+                | Command::DrawMeshTasks { .. }
+                | Command::DrawMeshTasksIndirect { .. }
+                | Command::DrawMeshTasksIndirectCount { .. }
         )
     }
 
@@ -368,6 +397,34 @@ mod tests {
         let after = edges::totals();
         assert_eq!(after[0], before[0] + 1);
         assert_eq!(after[1], before[1] + 2);
+    }
+
+    /// Draws under a bind that came to no pipeline are named with their programs, target and frame.
+    #[test]
+    fn a_lost_draw_is_named_and_one_with_a_pipeline_is_not() {
+        let _serial = crate::test_serial::lock();
+        use std::sync::Arc;
+        use ash::vk::Handle as _;
+        use victory_vulkan::stream::handles::graphics;
+        let bind = |raw| Command::BindPipeline { point: graphics(), pipeline: ash::vk::Pipeline::from_raw(raw), layout: Default::default() };
+        let state = State { bind: Some((bind(0), Arc::default())), ..State::default() };
+        let fake_list = 0x5520usize as crate::object::This;
+        crate::pipeline::draw_state::edit(fake_list, |s| *s = state.clone());
+        crate::pipeline::draw_state::note_pass_open(fake_list);
+        let own = crate::pipeline::draw_state::snapshot(fake_list);
+        crate::pipeline::draw_state::reset(fake_list);
+        once_draw::test_forget();
+        let mut opening = target();
+        let Command::BeginTarget { color, extent, .. } = &mut opening else { unreachable!() };
+        color[0].0 = ash::vk::Image::from_raw(0x5520);
+        *extent = ash::vk::Extent2D { width: 512, height: 256 };
+        let mesh = Command::DrawMeshTasks { x: 1, y: 1, z: 1 };
+        // Two draws under the opening's bind, one under a null bind, one under a pipeline.
+        let stream = Stream::from_commands(vec![opening, draw(), mesh, bind(0), draw(), bind(9), draw(), Command::EndRendering]);
+        passes(stream, &own, &[Arc::new(state)]);
+        let named: Vec<_> = once_draw::test_named().into_iter().filter(|(k, _)| k.starts_with("lost_draw.at.")).collect();
+        assert_eq!(named, [(format!("lost_draw.at..512x256.f{}.once", crate::frame::current()), 3)]);
+        once_draw::test_forget();
     }
 
     #[test]

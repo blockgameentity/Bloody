@@ -26,6 +26,7 @@ static PROGRAMS: Mutex<Vec<&'static Program>> = Mutex::new(Vec::new());
 static INDIRECT_REFUSED: AtomicU64 = AtomicU64::new(0);
 static THREAD_DIMS: AtomicU64 = AtomicU64::new(0);
 static THREAD_DIMS_LIVE: AtomicU64 = AtomicU64::new(0);
+static THREAD_DIMS_RUN: AtomicU64 = AtomicU64::new(0);
 static MOVIE_BINDS: AtomicU64 = AtomicU64::new(0);
 static MOVIE_DRAWS: Sharded = Sharded::new();
 static POLICY_DRAWS: Sharded = Sharded::new();
@@ -81,13 +82,33 @@ pub(crate) fn indirect_refused() {
     INDIRECT_REFUSED.fetch_add(1, Relaxed);
 }
 
-/// A `DispatchX` in thread dimensions, which is not recorded; `policy`: its program is one the policy leaves out anyway.
-pub(crate) fn thread_dimensions(policy: bool) {
+/// What became of a `DispatchX` in thread dimensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadDims {
+    /// Recorded, in groups.
+    Run,
+    /// Its program is one the policy leaves out anyway.
+    Policy,
+    Lost,
+}
+
+/// Counts one. `work.thread_dims` are those not recorded, `work.thread_dims_live` the lost ones among them.
+pub(crate) fn thread_dimensions(what: ThreadDims) {
     register();
+    if what == ThreadDims::Run {
+        THREAD_DIMS_RUN.fetch_add(1, Relaxed);
+        return;
+    }
     THREAD_DIMS.fetch_add(1, Relaxed);
-    if !policy {
+    if what == ThreadDims::Lost {
         THREAD_DIMS_LIVE.fetch_add(1, Relaxed);
     }
+}
+
+/// `(run, not recorded, lost)`.
+#[cfg(test)]
+pub(crate) fn thread_dims_counts() -> (u64, u64, u64) {
+    (THREAD_DIMS_RUN.load(Relaxed), THREAD_DIMS.load(Relaxed), THREAD_DIMS_LIVE.load(Relaxed))
 }
 
 /// A graphics bind left out because movies are skipped.
@@ -133,6 +154,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("indirect_refused", INDIRECT_REFUSED.load(Relaxed)),
         ("thread_dims", THREAD_DIMS.load(Relaxed)),
         ("thread_dims_live", THREAD_DIMS_LIVE.load(Relaxed)),
+        ("thread_dims_run", THREAD_DIMS_RUN.load(Relaxed)),
         ("movie_binds", MOVIE_BINDS.load(Relaxed)),
         ("movie_draws", MOVIE_DRAWS.get()),
         ("policy_draws", POLICY_DRAWS.get()),
@@ -167,11 +189,12 @@ mod tests {
 
     #[test]
     fn a_live_program_is_told_from_a_skipped_one() {
-        let at = || (THREAD_DIMS.load(Relaxed), THREAD_DIMS_LIVE.load(Relaxed));
-        let before = at();
-        thread_dimensions(true);
-        thread_dimensions(false);
-        assert_eq!(at(), (before.0 + 2, before.1 + 1));
+        let _serial = crate::test_serial::lock();
+        let before = thread_dims_counts();
+        for what in [ThreadDims::Policy, ThreadDims::Lost, ThreadDims::Run] {
+            thread_dimensions(what);
+        }
+        assert_eq!(thread_dims_counts(), (before.0 + 1, before.1 + 2, before.2 + 1));
     }
 
     #[test]

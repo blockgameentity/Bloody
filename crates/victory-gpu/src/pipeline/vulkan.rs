@@ -139,6 +139,7 @@ fn try_ready_command(key: u128) -> Option<Option<Command>> {
 mod ab_arm;
 pub(crate) mod kept;
 mod made;
+mod once;
 pub(crate) mod superseded;
 pub(crate) use made::stranded;
 use made::{Built, Slot, made_ok, settle};
@@ -740,17 +741,18 @@ fn build_async(
 /// hand and this is the whole of what it can say about which pipeline is legal
 /// there.
 pub(crate) fn bind_in(draw: &State, shaders: &[Arc<Shader>], command: &Command) -> Option<Command> {
-    bind_in_inner(draw, shaders, command, false)
+    bind_in_inner(draw, shaders, command, false, false)
 }
 
 /// Submission-time form: waits for the compile this bind started instead of
-/// emitting a second null bind into a one-shot stream.
+/// emitting a second null bind into a one-shot stream. `once`: a draw the title does not make again (`super::once_draw`).
 pub(crate) fn bind_in_at_submission(
     draw: &State,
     shaders: &[Arc<Shader>],
     command: &Command,
+    once: bool,
 ) -> Option<Command> {
-    bind_in_inner(draw, shaders, command, true)
+    bind_in_inner(draw, shaders, command, true, once)
 }
 
 fn bind_in_inner(
@@ -758,6 +760,7 @@ fn bind_in_inner(
     shaders: &[Arc<Shader>],
     command: &Command,
     wait: bool,
+    once: bool,
 ) -> Option<Command> {
     let Command::BeginTarget { color, depth, .. } = command else {
         return None;
@@ -771,12 +774,17 @@ fn bind_in_inner(
     let topology = draw.bind_topology.unwrap_or_else(|| draw.topology_class());
     let sync = made::sync_only(shaders);
     let wait = wait || sync.is_some();
+    let hold = |slot: &Slot| match sync {
+        Some(limit) => slot.wait_for(limit),
+        None if once && slot.wait_once(shaders.last().map_or("", |s| s.hash()), super::bind_wait::limit()) => {}
+        None => slot.wait(),
+    };
     if wait
         && super::async_make::enabled()
         && let Some(slot) = pipeline_slot(draw, shaders, &color, depth, topology)
         && slot.is_empty()
     {
-        sync.map_or_else(|| slot.wait(), |limit| slot.wait_for(limit));
+        hold(&slot);
     }
     let made = bind_for(draw, shaders, &color, depth, topology);
     if wait && super::async_make::enabled() && made.is_none() {
@@ -784,7 +792,7 @@ fn bind_in_inner(
         // call that started the compile. Waiting only for slots that already
         // existed above would still submit this one-shot list with a null.
         if let Some(slot) = pipeline_slot(draw, shaders, &color, depth, topology) {
-            sync.map_or_else(|| slot.wait(), |limit| slot.wait_for(limit));
+            hold(&slot);
             return bind_for(draw, shaders, &color, depth, topology);
         }
     }

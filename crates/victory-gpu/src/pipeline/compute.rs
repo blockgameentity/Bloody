@@ -58,6 +58,29 @@ pub(crate) fn slot_state(hash: &str) -> &'static str {
     }
 }
 
+/// The thread group (`numthreads`) of the compute program `hash`, known from its first bind on.
+pub(crate) fn threads(hash: &str) -> Option<[u32; 3]> {
+    MADE.get()?.lock().get(hash)?.threads.get().copied()
+}
+
+/// Files `shader`'s thread group.
+fn note_threads(slot: &Slot, shader: &Shader) {
+    use victory_shader::native::{StageIo, native_programs};
+    if slot.threads.get().is_some() {
+        return;
+    }
+    let read = || {
+        let c = victory_shader::Container::parse(shader.container()).ok()?;
+        native_programs(c.part(victory_shader::FourCC::DXIL)?.data).ok()?.iter().find_map(|p| match &p.io {
+            StageIo::Cs(io) => Some(io.threads),
+            _ => None,
+        })
+    };
+    if let Some(threads) = read() {
+        let _ = slot.threads.set(threads);
+    }
+}
+
 /// One pipeline's slot: the map is locked to find or add it and not while it
 /// is built, so a compile blocks only the lookups of that same pipeline (with
 /// async compiling off; on, it blocks nothing).
@@ -118,6 +141,7 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
             }
             if !slot.started.swap(true, Ordering::AcqRel) {
                 super::hot_pipelines::note_compute(shader);
+                note_threads(&slot, shader);
                 let container_bytes = shader.container().len();
                 let priority = queue_priority(shader, container_bytes);
                 // Primed (no bind yet): an earlier run's waited-on pipeline goes first.
@@ -140,6 +164,7 @@ fn bind_or_prime(shaders: &[Arc<Shader>], bound: bool) -> Option<Command> {
         }
         return if bound { slot.command() } else { None };
     }
+    note_threads(&slot, shader);
     slot.get_or_init_command(|| match make(shaders, shader, None, Siblings::AsSet) {
         Built::Done(made, store_backed) => (made, store_backed),
         Built::Requeue(..) => (None, false),
@@ -539,6 +564,11 @@ pub(super) fn dump_refused(shaders: &[Arc<Shader>]) {
 #[inline]
 fn compute_store_backed(heap_form: bool, ok: bool, binary_active: bool, store_hit: bool) -> bool {
     !heap_form && ok && binary_active && store_hit
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_threads(hash: &str, threads: [u32; 3]) {
+    let _ = slot_for_hash(hash).threads.set(threads);
 }
 
 #[cfg(test)]

@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub(super) mod threads;
+
 /// A resource barrier as titles pass it: type, flags, then a resource and
 /// either a subresource and two states (transition) or a second resource
 /// (aliasing). The same layout as the host's.
@@ -282,41 +284,22 @@ pub(super) extern "win64" fn driver_hint(_: This, _feature: u64, _value: u64) ->
 }
 
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags, of which the
-/// host follows one: the counts are threads, not groups (`draw.rs`
-/// `THREAD_DIMENSIONS`; the ray-tracing structure builder dispatches this way).
+/// host follows one: the counts are threads, not groups ([`threads`]).
 pub(super) extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     if defer::take(this, || defer::Op::DispatchX(x, y, z, flags)) {
         return;
     }
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_DISPATCH);
     count_dispatch();
-    {
-        const THREAD_DIMENSIONS: u32 = 0x20;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static DX_N: AtomicU64 = AtomicU64::new(0);
-        let n = DX_N.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 8 || n.is_power_of_two() {
-            tracing::info!(n, x, y, z, flags = format_args!("{flags:#x}"), "DispatchX called on Vulkan");
-        }
-        if flags & THREAD_DIMENSIONS == 0 {
-            record_call::dispatch(this, x, y, z);
-        } else {
-            static TD_N: AtomicU64 = AtomicU64::new(0);
-            let td = TD_N.fetch_add(1, Ordering::Relaxed) + 1;
-            crate::work_books::thread_dimensions(crate::taint::dead::policy_bound(this as usize));
-            let cs = crate::indirect_audit::current_compute_shader(this as usize);
-            let hash = cs.as_ref().map(|(h, _, _)| h.as_str()).unwrap_or("none");
-            let first_for_hash = {
-                static SEEN: std::sync::OnceLock<parking_lot::Mutex<rustc_hash::FxHashSet<String>>> =
-                    std::sync::OnceLock::new();
-                let mut g = SEEN.get_or_init(Default::default).lock();
-                g.len() < 32 && g.insert(hash.to_owned())
-            };
-            if td <= 4 || first_for_hash || td.is_power_of_two() {
-                let label = cs.as_ref().map(|(_, l, _)| l.as_str()).unwrap_or("none");
-                let compiled = cs.as_ref().map(|(_, _, c)| *c).unwrap_or(false);
-                tracing::warn!(td, x, y, z, flags = format_args!("{flags:#x}"), shader = %label, compiled, "DispatchX with THREAD_DIMENSIONS skipped on Vulkan");
-            }
-        }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DX_N: AtomicU64 = AtomicU64::new(0);
+    let n = DX_N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::info!(n, x, y, z, flags = format_args!("{flags:#x}"), "DispatchX called on Vulkan");
+    }
+    if flags & threads::THREAD_DIMENSIONS == 0 {
+        record_call::dispatch(this, x, y, z);
+    } else {
+        threads::dispatch(this, [x, y, z], flags);
     }
 }
