@@ -269,3 +269,54 @@ fn nothing_is_recorded_when_off_or_with_no_streams() {
     assert_eq!(streams[0].commands().len(), before);
     assert!(plan(&mut [], &[candidate(1, 0x11)]).is_empty());
 }
+
+#[test]
+fn the_index_finds_the_writes_a_walk_finds() {
+    let color = |image: u64| (handles::image(image), handles::image_view(1), vk::Format::R32G32B32A32_SFLOAT);
+    let candidate = |image: u64, uav_written: bool| Candidate {
+        key: image as usize,
+        image,
+        format: vk::Format::R32G32B32A32_SFLOAT.as_raw(),
+        spec: CopySpec { extent: (1, 1), row_length: 0, bytes: 16, texel: 16, is_one_by_one: true },
+        buffer: None,
+        owed: false,
+        uav_written,
+    };
+    let extent = handles::extent(1, 1);
+    let commands = [
+        Command::Dispatch { x: 1, y: 1, z: 1 },
+        Command::BeginTarget { color: vec![color(9), color(1)], depth: Some(color(2)), extent, clear: [0.0; 4] },
+        Command::EndRendering,
+        Command::ClearColorImage { image: handles::image(3), layout: vk::ImageLayout::GENERAL, color: [0.0; 4] },
+        Command::CopyImage { from: handles::image(5), to: handles::image(4), extent },
+        Command::DispatchIndirect { buffer: handles::buffer(1), offset: 0 },
+        Command::CopyBufferToImage { src: handles::buffer(1), src_offset: 0, image: handles::image(1), extent },
+        Command::SetStencilReference(0),
+    ];
+    let candidates: Vec<Candidate> = (1..=6).map(|i| candidate(i, i % 3 == 0)).collect();
+    // Every subset of the commands, spread over two streams.
+    for chosen in 0u32..1 << commands.len() {
+        let mut indexed = [Stream::new(), Stream::new()];
+        for (i, c) in commands.iter().enumerate().filter(|(i, _)| chosen >> i & 1 != 0) {
+            indexed[i % 2].push(c.clone());
+        }
+        let walked = indexed.clone().map(|s| Stream::from_commands(s.into_commands()));
+        assert!(indexed.iter().all(|s| s.index().is_some()) && walked.iter().all(|s| s.index().is_none()));
+        assert_eq!(written_kinds(&indexed, &candidates), written_kinds(&walked, &candidates));
+    }
+}
+
+#[test]
+#[ignore = "a bench"]
+fn readback_walk_cost() {
+    use crate::submit_walk_cost::{frame, time, unindexed};
+    let spec = CopySpec { extent: (1, 1), row_length: 0, bytes: 16, texel: 16, is_one_by_one: true };
+    let candidates = [1, 2].map(|i| Candidate { key: i, image: i as u64, format: 109, spec, buffer: None, owed: false, uav_written: false });
+    let indexed = frame();
+    let plain = unindexed(&indexed);
+    for _ in 0..2 {
+        for (name, frame) in [("map readback, every command", &plain), ("map readback, by index", &indexed)] {
+            time(name, || frame.iter().for_each(|s| drop(std::hint::black_box(written_kinds(s, &candidates)))));
+        }
+    }
+}

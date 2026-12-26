@@ -370,9 +370,9 @@ pub(crate) struct Candidate {
 }
 
 /// Which candidates some stream writes via render-target attachment, clear, copy destination,
-/// or compute dispatch (when the candidate has an active UAV storage bind). One walk over the
-/// commands regardless of the number of candidates: this runs on the submitting thread, switch
-/// on or off.
+/// or compute dispatch (when the candidate has an active UAV storage bind). One look at each
+/// command that touches an image ([`Stream::index`]) regardless of the number of candidates: this
+/// runs on the submitting thread, switch on or off.
 fn written_kinds(streams: &[Stream], candidates: &[Candidate]) -> Vec<WriteMask> {
     let mut found = vec![WriteMask::NONE; candidates.len()];
     let mut has_dispatch = false;
@@ -383,7 +383,7 @@ fn written_kinds(streams: &[Stream], candidates: &[Candidate]) -> Vec<WriteMask>
             }
         }
     };
-    for command in streams.iter().flat_map(|s| s.commands()) {
+    let mut look = |command: &Command| {
         match command {
             Command::BeginTarget { color, depth, .. } => {
                 for &(image, _, _) in color {
@@ -407,7 +407,18 @@ fn written_kinds(streams: &[Stream], candidates: &[Candidate]) -> Vec<WriteMask>
             }
             _ => {}
         }
+    };
+    let mut indexed_dispatch = false;
+    for stream in streams {
+        match stream.index() {
+            Some(index) => {
+                index.images().iter().for_each(|&i| look(&stream.commands()[i as usize]));
+                indexed_dispatch |= index.dispatches();
+            }
+            None => stream.commands().iter().for_each(&mut look),
+        }
     }
+    has_dispatch |= indexed_dispatch;
     if has_dispatch {
         for (candidate, slot) in candidates.iter().zip(found.iter_mut()) {
             if candidate.uav_written {

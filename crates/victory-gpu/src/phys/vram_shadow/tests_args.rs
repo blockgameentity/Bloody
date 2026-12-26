@@ -108,3 +108,33 @@ fn a_run_is_noted_record_by_record_while_its_range_may_move() {
     assert_eq!(ranges, [(at, 12), (at + 0x20, 12)], "the third lies past the range");
     assert!(inside(at, 0x40) && !inside(at + 0x40, 0x40));
 }
+
+#[test]
+fn the_index_names_what_a_walk_names() {
+    let mut s = Stream::new();
+    for k in 0..5 {
+        s.push(Command::Dispatch { x: k, y: 1, z: 1 });
+        s.extend(every_kind());
+        s.push(Command::EndRendering);
+    }
+    let n = notes(&[((HOST, 0x100), (LIST, 12)), ((HOST, 0x200), (LIST + 0x400, 4))]);
+    let walked = [Stream::default(), Stream::from_commands(s.commands().to_vec())];
+    let indexed = [Stream::default(), s];
+    assert!(indexed[1].index().is_some() && walked[1].index().is_none());
+    assert_eq!(find(&indexed, &n).0, find(&walked, &n).0);
+    assert_eq!(find(&indexed, &n).0.len(), 50);
+}
+
+#[test]
+#[ignore = "a bench"]
+fn args_walk_cost() {
+    use crate::submit_walk_cost::{frame, time, unindexed};
+    let indexed = frame();
+    let plain = unindexed(&indexed);
+    let n: FxHashMap<Place, Range> = (0..400).map(|i| ((1 + i % 40, i / 40 * 16), (LIST + i * 16, 12))).collect();
+    for _ in 0..2 {
+        for (name, frame) in [("argument places, every command", &plain), ("argument places, by index", &indexed)] {
+            time(name, || frame.iter().for_each(|s| drop(std::hint::black_box(find(s, &n)))));
+        }
+    }
+}

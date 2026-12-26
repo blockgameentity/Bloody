@@ -3,7 +3,7 @@
 
 #[cfg(test)]
 use smallvec::SmallVec;
-use victory_vulkan::stream::{Command, Stream};
+use victory_vulkan::stream::{Command, Moving, Stream};
 
 use super::draw_state::{Draw, State};
 
@@ -26,7 +26,10 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
     if draw.bind.is_none() {
         return stream;
     }
-    let openings = stream.commands().iter().filter(|c| opens_pass(c)).count();
+    let openings = match stream.index() {
+        Some(index) => index.images().iter().filter(|&&i| opens_pass(&stream.commands()[i as usize])).count(),
+        None => stream.commands().iter().filter(|c| opens_pass(c)).count(),
+    };
     let has_nulls = !nulls.is_empty();
     if openings == 0 {
         // Without a pass opening `current_opening` stays `None`, so no null
@@ -61,10 +64,15 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
     let mut current_opening_idx: Option<usize> = None;
     let graphics_point = victory_vulkan::stream::handles::graphics();
     let widened_indirect = stream.take_widened_indirect_ordinals();
+    // What goes in after an opening and in place of a null bind is state, nothing of note to the index.
+    let mut index = stream.take_index().map(Moving::new);
     let commands = stream.into_commands();
     // These follow each opening: bind, sets, the dynamic block, vertex, index.
     let mut with = Vec::with_capacity(commands.len() + openings * (super::dynamic::BLOCK + 5));
-    for command in commands {
+    for (from, command) in commands.into_iter().enumerate() {
+        if let Some(index) = &mut index {
+            index.moved(from, with.len());
+        }
         let is_gfx_sets = match &command {
             Command::PushDescriptorBuffer { point, .. }
             | Command::BindDescriptorSets { point, .. } => *point == graphics_point,
@@ -114,6 +122,9 @@ pub(crate) fn passes(mut stream: Stream, draw: &Draw, nulls: &[std::sync::Arc<St
     }
     let mut out = Stream::from_commands(with);
     out.set_widened_indirect_ordinals(widened_indirect);
+    if let Some(index) = index {
+        out.set_index(index.done());
+    }
     out
 }
 
@@ -479,7 +490,7 @@ mod tests {
             sets: vec![],
             dynamic_offsets: vec![9999],
         };
-        let stream = Stream::from_commands(vec![
+        let list = vec![
             gfx_sets_1,
             gfx_sets_2,
             cmp_sets,
@@ -487,8 +498,14 @@ mod tests {
             draw(),
             Command::EndRendering,
             target(),
-        ]);
-        let out = passes(stream, &draw_state, &[]);
+        ];
+        // Recorded, it knows where its passes are, and so does the result; the commands are the same.
+        let mut recorded = Stream::new();
+        recorded.extend(list.iter().cloned());
+        let recorded = passes(recorded, &draw_state, &[]);
+        assert_eq!(recorded.index(), Some(&victory_vulkan::stream::Index::of(recorded.commands())));
+        let out = passes(Stream::from_commands(list), &draw_state, &[]);
+        assert!(out.commands().iter().map(Command::name).eq(recorded.commands().iter().map(Command::name)));
         let injected_offsets: Vec<u32> = out
             .commands()
             .iter()

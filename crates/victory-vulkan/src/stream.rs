@@ -34,6 +34,8 @@ pub(crate) use begin_target::record_begin_target;
 use begin_target::{default_depth_clear, dispatch_reopen_enabled, pass_depth_compare, push_close, record_begin_target_prepared};
 mod plan;
 mod edit;
+mod index;
+pub use index::{Index, Moving};
 
 /// One recorded operation, with its arguments by value.
 ///
@@ -569,6 +571,9 @@ pub struct Stream {
     barrier_count: usize,
     /// Sorted 0-based `Command::Barrier` ordinals widened without title `0x200`.
     widened_indirect: Vec<usize>,
+    /// Where the commands of note lie, unless `unindexed` (`index.rs`).
+    index: Index,
+    unindexed: bool,
 }
 
 impl Stream {

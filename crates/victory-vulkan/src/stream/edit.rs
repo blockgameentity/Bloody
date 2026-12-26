@@ -24,6 +24,9 @@ impl Stream {
             self.barrier(barriers);
             return;
         }
+        if !self.unindexed {
+            self.index.note(self.commands.len(), &command);
+        }
         self.commands.push(command);
     }
 
@@ -103,6 +106,8 @@ impl Stream {
             entry: Default::default(),
             barrier_count,
             widened_indirect: Vec::new(),
+            index: Index::default(),
+            unindexed: true,
         }
     }
 
@@ -150,6 +155,8 @@ impl Stream {
         self.commands.clear();
         self.barrier_count = 0;
         self.widened_indirect.clear();
+        self.index.clear();
+        self.unindexed = false;
         if self.commands.capacity() > MAX_RETAINED_COMMANDS {
             self.commands.shrink_to(MAX_RETAINED_COMMANDS);
         }

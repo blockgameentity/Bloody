@@ -153,12 +153,16 @@ pub(crate) fn named(streams: &[Stream]) -> Named {
 fn find(streams: &[Stream], notes: &FxHashMap<Place, Range>) -> Named {
     let mut out = Vec::new();
     for (stream, s) in streams.iter().enumerate() {
-        for (command, c) in s.commands().iter().enumerate() {
+        let mut look = |command: usize, c: &Command| {
             for count in [false, true] {
                 if let Some(&range) = place(c, count).and_then(|p| notes.get(&p)) {
                     out.push(Use { stream, command, count, range });
                 }
             }
+        };
+        match s.index() {
+            Some(index) => index.indirect().iter().for_each(|&i| look(i as usize, &s.commands()[i as usize])),
+            None => s.commands().iter().enumerate().for_each(|(i, c)| look(i, c)),
         }
     }
     Named(out)
