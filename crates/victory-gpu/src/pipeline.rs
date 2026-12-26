@@ -133,10 +133,6 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<rustc_hash::FxHashMap<victory_core::hash::Hash, Arc<Shader>>>> =
     Mutex::new(None);
 
-/// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
-static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let identity = victory_core::hash::hash(bytes);
@@ -145,8 +141,6 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .get_or_insert_with(Default::default)
         .entry(identity)
         .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             let hash = OnceLock::new();
             let _ = hash.set(identity.to_hex()[..16].to_owned());
             Arc::new(Shader {
@@ -155,7 +149,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 inputs: OnceLock::new(),
                 twin: None,
                 module: None,
-                container: std::borrow::Cow::Owned(bytes.to_vec()),
+                container: shader_borrow::keep(identity, bytes),
             })
         })
         .clone()
@@ -173,7 +167,6 @@ fn archived_shader(stage: &'static str, bytes: &'static [u8]) -> Arc<Shader> {
     map.get_or_insert_with(Default::default)
         .entry(key)
         .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: OnceLock::new(),
@@ -454,6 +447,7 @@ pub(crate) mod slow_list;
 mod lane_borrow;
 mod par_parts;
 mod store_prefetch;
+pub(crate) mod shader_borrow;
 mod thread_name;
 pub(crate) mod cold_evict;
 pub(crate) mod async_queue;

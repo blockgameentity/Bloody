@@ -91,10 +91,17 @@ pub(super) fn opened() -> bool {
 /// the ones its book names without unpacking the archive), then lets the file's pages go.
 pub(super) fn for_each(mut f: impl FnMut(&'static [u8])) {
     let Some((map, by)) = STORE.get().and_then(|s| s.kept.as_ref()) else { return };
+    let mut index = super::shader_borrow::index_wanted();
     for &(start, len) in by.values() {
         if let Some(bytes) = map.get(start..start + len) {
             f(bytes);
+            if let Some(index) = &mut index {
+                index.add(bytes);
+            }
         }
+    }
+    if let Some(index) = index {
+        super::shader_borrow::publish(index);
     }
     // The pass faulted the whole file in (188 MiB of clean pages that count against the run); the
     // few thousand containers a load reads fault back from the page cache.
