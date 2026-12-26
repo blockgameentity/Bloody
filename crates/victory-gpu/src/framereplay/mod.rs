@@ -23,6 +23,7 @@ pub mod passes;
 pub mod states;
 mod pipes;
 mod run;
+mod samplers;
 mod skip;
 mod split;
 #[cfg(test)]

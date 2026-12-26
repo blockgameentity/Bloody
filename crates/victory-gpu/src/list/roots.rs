@@ -26,6 +26,7 @@ use super::stamp_stall::{self, Phase};
 mod bind_lazy;
 mod last_constants;
 pub(crate) mod owed;
+pub(crate) mod sampler_heap;
 mod store;
 mod words;
 pub(crate) use store::Root;
@@ -231,23 +232,30 @@ pub(crate) fn parameters_into(
     });
 }
 
-pub(crate) fn publish() -> u32 {
-    let roots = store::last(0);
-    let consts = store::last_constants(0, &roots);
+/// The roots and constants set last on any list at `w`, and the words of a slice of them. A slice that belongs to
+/// no list names no sampler heap: a list that set one always writes a slice of its own before it draws.
+fn last_words(w: usize) -> ([Root; SLOTS], ConstantSnapshot, smallvec::SmallVec<[(u32, u64); 16]>) {
+    let roots = store::last(w);
+    let consts = store::last_constants(w, &roots);
     let (words, _) = device_words(&roots, &consts, None);
+    (roots, consts, words)
+}
+
+pub(crate) fn publish() -> u32 {
+    let (roots, consts, words) = last_words(0);
     publish_graphics_words(&roots, &consts, &words)
 }
 
 /// Publishes `list`'s root arguments only if dirty (or if the bindless heap
 /// device address changed). Returns `Some(offset)` when a new parameter slice
-/// was written and should be bound, or `None` when the previously bound slice
+/// was written and should be bound (also when a placed sampler heap moved), or `None` when the previously bound slice
 /// is still current.
 pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
     let (result, _) = flush_inner(list, compute, true);
     if compute {
-        stamp_trace::after_flush(list as usize, result.is_some());
         scratch_audit::after_flush(list as usize);
     }
+    stamp_trace::after_flush(list as usize, compute, result.is_some());
     result
 }
 
@@ -261,7 +269,7 @@ thread_local! {
 }
 
 #[inline]
-fn cached(id: usize, w: usize, pay: bool) -> Option<(u32, u64)> {
+fn cached(id: usize, w: usize, pay: bool) -> Option<(u32, u64, sampler_heap::Published)> {
     use std::sync::atomic::Ordering::Acquire;
     LAST_LIST.with(|last| {
         let last = last.borrow();
@@ -271,7 +279,7 @@ fn cached(id: usize, w: usize, pay: bool) -> Option<(u32, u64)> {
         {
             return None;
         }
-        Some((meta.offset(w)?, meta.heap_dev(w)))
+        Some((meta.offset(w)?, meta.heap_dev(w), sampler_heap::Published::of(meta, w)))
     })
 }
 
@@ -283,8 +291,9 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
     super::heap_roots::flush_urgent_ready();
     let id = list as usize;
     let w = which(compute);
-    if let Some((offset, heap)) = cached(id, w, pay)
+    if let Some((offset, heap, samplers)) = cached(id, w, pay)
         && !super::heap_roots::needs_publish(heap)
+        && !samplers.moved()
     {
         super::ei_phase::mark(super::ei_phase::Phase::FlushLists);
         return (None, Some(offset));
@@ -298,7 +307,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
         Fresh(Arc<ListMeta>),
     }
     enum Action {
-        Clean(u64, Option<u32>),
+        Clean(u64, sampler_heap::Published, Option<u32>),
         Publish {
             addrs: smallvec::SmallVec<[(u32, u64); 16]>,
             has_roots: bool,
@@ -315,7 +324,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
     if !pay { stamp_stall::root_phase(Phase::List); }
     let action = with_list(id, |lists| {
         let Some(entry) = lists.get_mut(&id).filter(|e| !e.pristine) else {
-            return Action::Clean(0, None);
+            return Action::Clean(0, sampler_heap::Published::default(), None);
         };
         if pay && compute {
             owed::take_due(entry, &mut due);
@@ -350,7 +359,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
                 meta,
             }
         } else {
-            Action::Clean(entry.meta.heap_dev(w), offset)
+            Action::Clean(entry.meta.heap_dev(w), sampler_heap::Published::of(&entry.meta, w), offset)
         }
     });
     if !due.is_empty() {
@@ -358,16 +367,17 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
     }
     super::ei_phase::mark(super::ei_phase::Phase::FlushLists);
     match action {
-        Action::Clean(last_heap, offset) => {
-            if !super::heap_roots::needs_publish(last_heap) {
+        Action::Clean(last_heap, samplers, offset) => {
+            let samplers_moved = samplers.moved();
+            if !samplers_moved && !super::heap_roots::needs_publish(last_heap) {
                 return (None, offset);
             }
             let heap_word = super::heap_roots::word();
             let cur_heap = heap_word.map_or(0, |(_, dev)| dev);
-            if cur_heap == last_heap {
+            if !samplers_moved && cur_heap == last_heap {
                 return (None, offset);
             }
-            // Bindless heap base address changed: republish with the new word.
+            // The base address of the bindless heap or of a placed sampler heap changed: republish.
             let needs_full_roots = victory_vulkan::desc_heap::asked_once()
                 || crate::frame_dump::active()
                 || super::table_mirror::active();
@@ -482,9 +492,11 @@ fn write_slice(
     roots: Option<&[Root; SLOTS]>,
     consts: &ConstantSnapshot,
     precomputed_heap: Option<Option<(u32, u64)>>,
-) -> (u32, u64) {
+    samplers: u64,
+) -> (u32, u64, u64) {
     stamp_stall::root_phase(Phase::Words);
-    let (words, heap_dev) = device_words_addrs(addrs, roots, consts, precomputed_heap);
+    let (mut words, heap_dev) = device_words_addrs(addrs, roots, consts, precomputed_heap);
+    let sampler_dev = sampler_heap::add(&mut words, samplers);
     super::ei_phase::mark(super::ei_phase::Phase::FlushWords);
     #[cfg(test)]
     if tests::RECORDING.with(std::cell::Cell::get) {
@@ -512,13 +524,14 @@ fn write_slice(
     }
     super::ei_phase::mark(super::ei_phase::Phase::FlushSlice);
     stamp_stall::root_phase(Phase::Carry);
-    (at, heap_dev)
+    (at, heap_dev, sampler_dev)
 }
 
 #[cfg(test)]
-fn record_test_words(id: usize, w: usize, compute: bool, addrs: &[(u32, u64)], roots: Option<&[Root; SLOTS]>, consts: &ConstantSnapshot, precomputed_heap: Option<Option<(u32, u64)>>) {
+fn record_test_words(id: usize, w: usize, compute: bool, addrs: &[(u32, u64)], roots: Option<&[Root; SLOTS]>, consts: &ConstantSnapshot, precomputed_heap: Option<Option<(u32, u64)>>, samplers: u64) {
     if tests::RECORDING.with(std::cell::Cell::get) {
-        let (words, _) = device_words_addrs(addrs, roots, consts, precomputed_heap);
+        let (mut words, _) = device_words_addrs(addrs, roots, consts, precomputed_heap);
+        sampler_heap::add(&mut words, samplers);
         let fallback_roots;
         let check_roots = match roots {
             Some(r) => r,
@@ -527,8 +540,9 @@ fn record_test_words(id: usize, w: usize, compute: bool, addrs: &[(u32, u64)], r
                 &fallback_roots
             }
         };
-        let uncached = words::device_words_uncached(check_roots, consts, precomputed_heap).0.to_vec();
-        tests::WRITTEN.with(|wr| wr.borrow_mut().push((compute, words.to_vec(), uncached)));
+        let mut uncached = words::device_words_uncached(check_roots, consts, precomputed_heap).0;
+        sampler_heap::add(&mut uncached, samplers);
+        tests::WRITTEN.with(|wr| wr.borrow_mut().push((compute, words.to_vec(), uncached.to_vec())));
     }
 }
 
@@ -544,8 +558,8 @@ fn write_and_record_same_last(
     precomputed_heap: Option<Option<(u32, u64)>>,
 ) -> u32 {
     #[cfg(test)]
-    record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap);
-    let (at, heap_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap);
+    record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id));
+    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id));
     let updated = LAST_LIST.with(|last| {
         let guard = last.borrow();
         if let Some((k, meta)) = guard.as_ref()
@@ -554,6 +568,7 @@ fn write_and_record_same_last(
             carry::note_cached(at, meta);
             meta.set_offset(w, at);
             meta.set_heap_dev(w, heap_dev);
+            sampler_heap::note(meta, w, sampler_dev);
             meta.clean[w].store(true, std::sync::atomic::Ordering::Release);
             true
         } else {
@@ -566,6 +581,7 @@ fn write_and_record_same_last(
             let entry = lists.entry(id).or_default();
             entry.meta.set_offset(w, at);
             entry.meta.set_heap_dev(w, heap_dev);
+            sampler_heap::note(&entry.meta, w, sampler_dev);
         });
     }
     if super::table_mirror::active() && let Some(roots) = roots {
@@ -586,13 +602,15 @@ fn write_and_record(
     precomputed_heap: Option<Option<(u32, u64)>>,
     meta: Option<Arc<ListMeta>>,
 ) -> u32 {
+    let samplers = meta.as_ref().map_or(0, |m| m.samplers());
     #[cfg(test)]
-    record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap);
-    let (at, heap_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap);
+    record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap, samplers);
+    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, samplers);
     if let Some(meta) = meta {
         carry::note_cached(at, &meta);
         meta.set_offset(w, at);
         meta.set_heap_dev(w, heap_dev);
+        sampler_heap::note(&meta, w, sampler_dev);
         meta.clean[w].store(true, std::sync::atomic::Ordering::Release);
         LAST_LIST.with(|last| *last.borrow_mut() = Some((id, meta)));
     } else {
@@ -601,6 +619,7 @@ fn write_and_record(
             let entry = lists.entry(id).or_default();
             entry.meta.set_offset(w, at);
             entry.meta.set_heap_dev(w, heap_dev);
+            sampler_heap::note(&entry.meta, w, sampler_dev);
         });
     }
     if super::table_mirror::active() && let Some(roots) = roots {
@@ -699,9 +718,7 @@ static COMPUTE_OFFSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 /// dispatch reads what `SetComputeRoot*` stated and a draw does not.
 #[allow(dead_code)]
 pub(crate) fn publish_compute() -> u32 {
-    let roots = store::last(1);
-    let consts = store::last_constants(1, &roots);
-    let (words, _) = device_words(&roots, &consts, None);
+    let (_, _, words) = last_words(1);
     let at = victory_vulkan::pipeline::write_compute_parameters(&words);
     COMPUTE_OFFSET.store(at, std::sync::atomic::Ordering::Relaxed);
     at

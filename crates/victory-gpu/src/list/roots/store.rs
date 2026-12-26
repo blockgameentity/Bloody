@@ -99,6 +99,10 @@ pub(super) struct ListMeta {
     pub(super) clean: [std::sync::atomic::AtomicBool; 2],
     pub(super) owes_tables: std::sync::atomic::AtomicBool,
     heap_dev: [AtomicU64; 2],
+    /// The list's sampler heap word, 0 for none (`sampler_heap::named`).
+    samplers: AtomicU64,
+    /// The device address of that heap when each bind point's slice was written (`sampler_heap::moved`).
+    pub(super) sampler_dev: [AtomicU64; 2],
     pub(super) history: super::carry::History,
 }
 
@@ -109,6 +113,8 @@ impl ListMeta {
             clean: [const { std::sync::atomic::AtomicBool::new(false) }; 2],
             owes_tables: std::sync::atomic::AtomicBool::new(false),
             heap_dev: [AtomicU64::new(0), AtomicU64::new(0)],
+            samplers: AtomicU64::new(0),
+            sampler_dev: [AtomicU64::new(0), AtomicU64::new(0)],
             history: super::carry::History::new(),
         }
     }
@@ -140,7 +146,18 @@ impl ListMeta {
         self.heap_dev[w].store(dev, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(super) fn samplers(&self) -> u64 {
+        self.samplers.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn set_samplers(&self, heap: u64) {
+        self.samplers.store(heap, Ordering::Relaxed);
+    }
+
     pub(super) fn reset(&self) {
+        self.samplers.store(0, Ordering::Relaxed);
         self.clean[0].store(false, Ordering::Release);
         self.clean[1].store(false, Ordering::Release);
         self.offsets[0].store(0, Ordering::Relaxed);

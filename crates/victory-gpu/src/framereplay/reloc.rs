@@ -17,7 +17,8 @@ pub(crate) fn moved(mut all: Moves) -> Moves {
     all
 }
 
-fn lookup(moves: &Moves, word: u64) -> Option<u64> {
+/// Where `word` went, when it lies in a moved range.
+pub(crate) fn lookup(moves: &Moves, word: u64) -> Option<u64> {
     let i = moves.partition_point(|(old, _, _)| *old <= word).checked_sub(1)?;
     let (old, len, new) = moves[i];
     (word < old + len).then(|| new + (word - old))

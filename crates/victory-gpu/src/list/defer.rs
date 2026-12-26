@@ -67,6 +67,8 @@ pub(super) enum Op {
     CopyBufToTex(Box<copy_vulkan::BufToTexCopy>),
     /// `SetDescriptorHeaps` with heap geometry extracted at the call.
     Heap { start: u64, step: u64, count: u32 },
+    /// `SetDescriptorHeaps`: the sampler heap's word (`roots::sampler_heap::named`), 0 for none (`VICTORY_SAMPLER_HEAP=1`).
+    SamplerHeap(u64),
     /// `WriteBufferImmediate` (`write32`/`write64`) with call-time `seq`.
     Write { address: u64, value: u64, seq: u64, kind: u8, bytes: u8 },
     /// `WaitOnValue` (`wait_value`/`wait_value64`) with call-time `seq`.
@@ -126,6 +128,7 @@ impl Op {
             }
             Op::CopyBufToTex(copy) => copy_vulkan::apply_buf_to_tex(*copy),
             Op::Heap { start, step, count } => super::heap_roots::set_geometry(start, count, step),
+            Op::SamplerHeap(heap) => super::roots::sampler_heap::set(this, heap),
             Op::Write { address, value, seq, kind, bytes } => {
                 let what = match kind {
                     1 => crate::queue::Written::GpuTimestamp,

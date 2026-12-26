@@ -133,9 +133,18 @@ pub fn run(opts: &Options) -> Result<String, String> {
         let copied = dl.fill(&mapped)?;
         let _ = writeln!(text, "memory: VICTORY_REPLAY_DEVICE_LOCAL: {} MiB in {} device-local heaps (not imported host pages)", copied >> 20, dl.heaps.len());
     }
+    let captured: Vec<(u64, u64)> = meta.memory.iter().filter_map(|m| Some((m.device_address?, m.len))).collect();
     for ring in &meta.ring {
         let mut bytes = open.blob(&ring.section).map_err(|e| e.to_string())?;
+        let samplers = super::samplers::of(&meta.env, &bytes, &captured, &loaded.moves);
         relocated += reloc::words(&mut bytes, &moves);
+        if let Some(s) = samplers {
+            s.write(&mut bytes);
+            let _ = writeln!(text, "sampler heap: slot 55 names captured memory in {} ring slices", s.kept);
+            if s.lost > 0 {
+                let _ = writeln!(text, "WARNING: {} ring slices name a sampler heap the capture does not hold; their samplers read as zero", s.lost);
+            }
+        }
         restamped += super::exec::restamp_guard(&meta.env, meta.pointer_check_table, &mut bytes, victory_vulkan::sanitize::table_address())?;
         let probe = super::exec::restamp_probe(&mut bytes, victory_vulkan::mesh_probe::address());
         if probe > 0 {

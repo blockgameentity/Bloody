@@ -9,13 +9,14 @@ use super::{device_words, snapshot_constants, which, with_list};
 pub(crate) fn publish_with(list: crate::list::This, extra: &[(u32, u64)]) -> Option<u32> {
     let w = which(false);
     let id = list as usize;
-    let (roots, consts) = with_list(id, |lists| {
+    let (roots, consts, samplers) = with_list(id, |lists| {
         let entry = lists.get(&id).filter(|e| !e.pristine)?;
         let roots = entry.roots[w];
         let consts = snapshot_constants(&entry.constants[w], &roots);
-        Some((roots, consts))
+        Some((roots, consts, entry.meta.samplers()))
     })?;
-    let (words, _) = device_words(&roots, &consts, None);
+    let (mut words, _) = device_words(&roots, &consts, None);
+    super::sampler_heap::add(&mut words, samplers);
     let mut words: Vec<(u32, u64)> = words.into_iter().filter(|(s, _)| !extra.iter().any(|(e, _)| e == s)).collect();
     words.extend_from_slice(extra);
     let at = victory_vulkan::pipeline::write_parameters(&words);
