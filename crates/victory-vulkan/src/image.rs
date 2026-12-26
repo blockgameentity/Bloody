@@ -278,6 +278,7 @@ impl Image {
             }
             return Err(format!("vkBindImageMemory: {e}"));
         }
+        crate::target_layout::note_subresources(image, description.format, description.mips, description.layers);
         Ok(Image {
             device: device.device_shared(),
             image,

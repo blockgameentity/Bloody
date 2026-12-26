@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use parking_lot::Mutex;
 
+pub mod empty;
+
 /// Must equal `victory_spirv_emit::emitter::mesh_probe::SLOT` (checked by a
 /// `victory-gpu` test, the crate that sees both).
 pub const SLOT: u32 = 61;
@@ -21,9 +23,9 @@ const N: usize = WORDS as usize;
 type Words = [u64; N];
 const BYTES: u64 = BUCKETS as u64 * WORDS as u64 * 4;
 
-/// Whether the probe is on (`VICTORY_MESH_PROBE=wcull`, `wcull:far` or `naninit`).
+/// Whether the probe is on (`VICTORY_MESH_PROBE=wcull`, `wcull:far`, `naninit`, `count` or `empty`).
 pub fn enabled() -> bool {
-    mesh_modes() || loop_limit_count()
+    mesh_modes() || empty::enabled() || loop_limit_count()
 }
 
 /// `VICTORY_LOOP_LIMIT_COUNT=1`: translated loops add to [`LOOP_LIMIT_WORD`] of their program's bucket when a
@@ -34,7 +36,7 @@ pub fn loop_limit_count() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_LIMIT_COUNT").is_some_and(|v| v == "1"))
 }
 
-/// One of the `VICTORY_MESH_PROBE` modes.
+/// One of the `VICTORY_MESH_PROBE` modes this file logs ([`empty`] writes its own table).
 fn mesh_modes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_MESH_PROBE").is_ok_and(|v| v == "wcull" || v == "wcull:far" || v == "naninit" || v == "count"))
@@ -106,6 +108,9 @@ static READING: Mutex<()> = Mutex::new(());
 /// No more reads of the counter buffer (a replay calls it before its device goes away: the
 /// reader thread read the unmapped buffer at exit, SIGSEGV in `rp-seed2`).
 pub fn close() {
+    if empty::enabled() {
+        empty::publish(true);
+    }
     let _gate = READING.lock();
     HOST.store(0, Relaxed);
 }
@@ -271,6 +276,12 @@ fn reader() {
     let mut last: HashMap<u32, Words> = HashMap::new();
     loop {
         std::thread::sleep(std::time::Duration::from_secs(1));
+        if empty::enabled() {
+            empty::publish(false);
+            if !loop_limit_count() {
+                continue;
+            }
+        }
         let now = read();
         let changed = now.iter().any(|(b, w)| last.get(b) != Some(w));
         if !changed {

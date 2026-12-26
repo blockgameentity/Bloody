@@ -529,6 +529,9 @@ fn record_big_table(
     }
     let raw = device.device();
     let cb = commands.raw();
+    // Unconditionally invalidate: raw bind/push bypass `CommandBuffer::state`
+    // and fold tracking, and an incompatible layout push disturbs all push words.
+    commands.invalidate_compute_raw();
     if *bound != pipeline {
         *bound = pipeline;
         // SAFETY: recording is open outside a pass; pipeline and layout match.
@@ -583,6 +586,9 @@ pub(super) fn record(
     let ring_addr = res.ring.address().unwrap_or(0) + base;
     let raw = device.device();
     let cb = commands.raw();
+    // Unconditionally invalidate: raw bind/push bypass `CommandBuffer::state`
+    // and fold tracking, and an incompatible layout push disturbs all push words.
+    commands.invalidate_compute_raw();
     if *bound != pipeline {
         *bound = pipeline;
         // SAFETY: recording is open outside a pass; the pipeline and layout match.

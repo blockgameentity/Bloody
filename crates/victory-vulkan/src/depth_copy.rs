@@ -21,7 +21,7 @@ use ash::vk;
 use ash::vk::Handle as _;
 use parking_lot::Mutex;
 
-use crate::command::{Barrier, CommandBuffer};
+use crate::command::CommandBuffer;
 use crate::depth_copy_spv::{FRAG_FLOAT_SPV, FRAG_STEPS16_SPV, VERT_SPV};
 use crate::device::Device;
 
@@ -220,27 +220,8 @@ fn pipeline_for(
     Ok((cache.pipe_layout, pipe))
 }
 
-/// Returns `(depth_load_op, dst_pre_barrier_access)`. The fullscreen triangle
-/// overwrites every pixel's depth unconditionally (`CompareOp::ALWAYS`,
-/// `depth_write_enable = true`, no discard), so `LOAD_OP_DONT_CARE` is always
-/// valid for depth inside `render_area`; `DEPTH_STENCIL_ATTACHMENT_READ` is
-/// only needed when an existing stencil plane must be preserved via `LOAD`.
-fn depth_load_and_access(
-    dst_was: vk::ImageLayout,
-    has_stencil: bool,
-) -> (vk::AttachmentLoadOp, vk::AccessFlags2) {
-    let dst_access = if has_stencil && dst_was != vk::ImageLayout::UNDEFINED {
-        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
-            | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-    } else {
-        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
-    };
-    (vk::AttachmentLoadOp::DONT_CARE, dst_access)
-}
-
 /// Records one fullscreen depth copy outside an active render pass.
 pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
-    use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
     if copy.mode == DepthCopyMode::Stencil8 {
         crate::stencil_copy::record(commands, copy.src_image, copy.dst_image, copy.dst_format, copy.extent);
         return;
@@ -264,60 +245,32 @@ pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
             return;
         }
     };
-    let (src_was, src_writer) = crate::target_layout::state_of(copy.src_image);
-    let (dst_was, dst_writer) = crate::target_layout::state_of(copy.dst_image);
-    let (src_stage, src_access) = if src_was == L::UNDEFINED || src_writer.is_empty() {
-        (S::ALL_COMMANDS, A::MEMORY_WRITE)
-    } else {
-        src_writer.src_scope()
-    };
-    let (dst_stage, dst_src_access) = dst_writer.src_scope();
-    let src_from = if src_was == L::UNDEFINED {
-        L::GENERAL
-    } else {
-        src_was
-    };
-    let src_aspect = crate::format::aspect(copy.src_format);
-    let dst_aspect = crate::format::aspect(copy.dst_format);
     let has_stencil = crate::format::has_depth_and_stencil(copy.dst_format);
-    let (depth_load, dst_access) = depth_load_and_access(dst_was, has_stencil);
-    let before = [
-        Barrier::Image {
-            image: copy.src_image,
-            aspect: src_aspect,
-            from: src_from,
-            to: L::GENERAL,
-            src: src_stage,
-            dst: S::FRAGMENT_SHADER,
-            src_access,
-            dst_access: A::SHADER_SAMPLED_READ,
-        },
-        Barrier::Image {
-            image: copy.dst_image,
-            aspect: dst_aspect,
-            from: dst_was,
-            to: L::GENERAL,
-            src: dst_stage,
-            dst: S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
-            src_access: dst_src_access,
-            dst_access,
-        },
-    ];
-    commands.barrier(&before);
+    // Without `synchronization2` no barrier is recorded, so no layout may change.
+    let optimal = device.extensions.synchronization2 && crate::depth_copy_plan::optimal(copy);
+    let trace = if device.extensions.ray_tracing.ray_tracing_pipeline {
+        vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
+    } else {
+        vk::PipelineStageFlags2::NONE
+    };
+    let plan = crate::depth_copy_plan::plan(
+        copy,
+        crate::target_layout::state_of(copy.src_image),
+        crate::target_layout::state_of(copy.dst_image),
+        optimal,
+        trace,
+    );
+    commands.barrier(&plan.before);
+    // The triangle overwrites every pixel of the render area (`ALWAYS`, no discard): no depth to load.
     let depth_att = vk::RenderingAttachmentInfo::default()
         .image_view(copy.dst_view)
-        .image_layout(L::GENERAL)
-        .load_op(depth_load)
+        .image_layout(plan.dst_layout)
+        .load_op(vk::AttachmentLoadOp::DONT_CARE)
         .store_op(vk::AttachmentStoreOp::STORE);
-    let stencil_load = if dst_was == L::UNDEFINED {
-        vk::AttachmentLoadOp::CLEAR
-    } else {
-        vk::AttachmentLoadOp::LOAD
-    };
     let stencil_att = vk::RenderingAttachmentInfo::default()
         .image_view(copy.dst_view)
-        .image_layout(L::GENERAL)
-        .load_op(stencil_load)
+        .image_layout(plan.dst_layout)
+        .load_op(plan.stencil_load)
         .store_op(vk::AttachmentStoreOp::STORE)
         .clear_value(vk::ClearValue {
             depth_stencil: vk::ClearDepthStencilValue {
@@ -352,7 +305,7 @@ pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
     };
     let img_info = [vk::DescriptorImageInfo::default()
         .image_view(copy.src_view)
-        .image_layout(L::GENERAL)];
+        .image_layout(plan.src_layout)];
     let write = [vk::WriteDescriptorSet::default()
         .dst_binding(0)
         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
@@ -378,7 +331,7 @@ pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
     let raw_dev = device.device();
     let cb = commands.raw();
     // SAFETY: recording is open outside any render pass; `src_view` and
-    // `dst_view` are live 2D single-aspect/depth views in `GENERAL` layout;
+    // `dst_view` are live 2D single-aspect/depth views in the layouts `plan.before` left;
     // `pipeline` and `layout` match the attachment formats and push-descriptor
     // set 0.
     unsafe {
@@ -394,23 +347,10 @@ pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
     commands.bind_graphics(false);
     crate::target_layout::set_writer(
         copy.dst_image,
-        L::GENERAL,
+        vk::ImageLayout::GENERAL,
         crate::target_layout::TargetWriter::DEPTH_STENCIL,
     );
-    let after = Barrier::Image {
-        image: copy.dst_image,
-        aspect: dst_aspect,
-        from: L::GENERAL,
-        to: L::GENERAL,
-        src: S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
-        dst: S::ALL_GRAPHICS | S::COMPUTE_SHADER | S::ALL_TRANSFER,
-        src_access: A::DEPTH_STENCIL_ATTACHMENT_WRITE,
-        dst_access: A::DEPTH_STENCIL_ATTACHMENT_READ
-            | A::DEPTH_STENCIL_ATTACHMENT_WRITE
-            | A::SHADER_READ
-            | A::TRANSFER_READ,
-    };
-    commands.barrier(&[after]);
+    commands.barrier(&plan.after);
     let n = RECORDED.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 4 || n.is_power_of_two() {
         tracing::info!(
@@ -419,6 +359,8 @@ pub fn record(commands: &CommandBuffer<'_>, copy: &DepthCopy) {
             src_format = ?copy.src_format,
             dst_format = ?copy.dst_format,
             extent = ?copy.extent,
+            src_layout = ?plan.src_layout,
+            dst_layout = ?plan.dst_layout,
             "depth copy pass recorded"
         );
     }
@@ -439,25 +381,5 @@ mod tests {
             assert!(spv.len() >= 5);
             assert_eq!(spv[0], 0x0723_0203);
         }
-    }
-
-    #[test]
-    fn depth_load_is_dont_care_and_stencil_read_only_when_loaded() {
-        use vk::{AccessFlags2 as A, AttachmentLoadOp as L, ImageLayout as IL};
-        assert_eq!(
-            depth_load_and_access(IL::GENERAL, false),
-            (L::DONT_CARE, A::DEPTH_STENCIL_ATTACHMENT_WRITE)
-        );
-        assert_eq!(
-            depth_load_and_access(IL::UNDEFINED, true),
-            (L::DONT_CARE, A::DEPTH_STENCIL_ATTACHMENT_WRITE)
-        );
-        assert_eq!(
-            depth_load_and_access(IL::GENERAL, true),
-            (
-                L::DONT_CARE,
-                A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE
-            )
-        );
     }
 }

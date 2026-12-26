@@ -691,9 +691,23 @@ pub struct Stream {
     commands: Vec<Command>,
     /// What the lists before this one of a planned submission left ordered.
     entry: crate::title_barrier::entry::Slot,
+    /// `(key, first command)` of the open windows ([`Stream::open_window`]).
+    windows: Vec<(usize, usize)>,
 }
 
 impl Stream {
+    /// What is recorded from here on belongs to the window `key` (a resource shaders may write), until it is closed or the stream cleared.
+    pub fn open_window(&mut self, key: usize) {
+        self.windows.retain(|w| w.0 != key);
+        self.windows.push((key, self.commands.len()));
+    }
+
+    /// Ends the window `key`: its commands, `None` if it was not opened in this recording.
+    pub fn close_window(&mut self, key: usize) -> Option<&[Command]> {
+        let i = self.windows.iter().position(|w| w.0 == key)?;
+        self.commands.get(self.windows.swap_remove(i).1..)
+    }
+
     /// An empty stream.
     pub fn new() -> Stream {
         Stream::default()
@@ -747,7 +761,7 @@ impl Stream {
 
     /// A stream of `commands`, in that order.
     pub fn from_commands(commands: Vec<Command>) -> Stream {
-        Stream { commands, entry: Default::default() }
+        Stream { commands, entry: Default::default(), windows: Vec::new() }
     }
 
     /// A copy with other barriers is recorded in place of this stream.
@@ -792,6 +806,7 @@ impl Stream {
     pub fn clear(&mut self) {
         const MAX_RETAINED_COMMANDS: usize = 4096;
         self.commands.clear();
+        self.windows.clear();
         if self.commands.capacity() > MAX_RETAINED_COMMANDS {
             self.commands.shrink_to(MAX_RETAINED_COMMANDS);
         }
@@ -904,6 +919,7 @@ impl Stream {
         let probing = crate::repeat_probe::enabled() && timing.is_some();
         let kinds = crate::mark_kinds::enabled() && timing.is_some();
         let mut probe_pipeline = vk::Pipeline::null();
+        let mut draw_probe = crate::repeat_probe::draws::Probe::new(timing.is_some());
         let mut bound_buffers = crate::stream_opt::binds::BoundBuffers::new(crate::stream_opt::binds::enabled());
         // `VICTORY_BARRIER_RANGES`: title barriers between dispatches whose buffer ranges do not conflict.
         // Planned first: the elision below then sees the stream without them.
@@ -973,6 +989,7 @@ impl Stream {
             if probing && let Command::BindPipeline { pipeline, .. } = command {
                 probe_pipeline = *pipeline;
             }
+            draw_probe.note(command);
             nulls.step(command, clamp.starts_batch(command_index));
             if let Command::ClearTarget {
                 image,
@@ -1586,7 +1603,26 @@ impl Stream {
                 _ => {}
             }
             let emitted = redirected.as_ref().unwrap_or(command);
-            if !bound_buffers.redundant(emitted) {
+            // A pass `BeginTarget` opened with a mesh pipeline bound: what `repeat_probe::draws` can open again.
+            if is_draw_cmd
+                && last_begin.is_some()
+                && commands.can_draw_mesh()
+                && let Some(label) = draw_probe.wants(emitted, &open)
+                && let Some(t) = timing.as_deref_mut()
+            {
+                use crate::repeat_probe::draws::{Put, record};
+                let scissors = if let Some(Command::SetScissor(r)) = last_scissor { r.len() } else { 1 };
+                record(commands, t, label, &open, scissors, |put| {
+                    if put == Put::Draw {
+                        return emitted.record_with_desc_state(commands, &mut desc_state);
+                    }
+                    commands.set_stencil_reference(stencil_reference);
+                    for again in [last_viewport, last_scissor, last_bind, last_sets].into_iter().flatten() {
+                        again.record_with_desc_state(commands, &mut desc_state)?;
+                    }
+                    Ok(())
+                })?;
+            } else if !bound_buffers.redundant(emitted) {
                 emitted.record_with_desc_state(commands, &mut desc_state)?;
             }
             if is_draw_cmd {

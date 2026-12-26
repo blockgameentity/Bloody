@@ -237,15 +237,38 @@ impl CommandBuffer<'_> {
         let Some(mut bound) = self.fold.get() else { return };
         // `Bound::want`: nothing when that pipeline is bound; else its handle (also when the title's bind was left
         // for this dispatch, `VICTORY_FOLD_LAZY_BIND`).
-        if let Some(pipeline) = bound.want(folded) {
-            self.state
-                .borrow_mut()
-                .set_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
+        let pipeline = {
+            let mut state = self.state.borrow_mut();
+            select_fold_bind(&mut state, super::state_cache::enabled(), &mut bound, folded)
+        };
+        self.fold.set(Some(bound));
+        if let Some(pipeline) = pipeline {
             // SAFETY: recording is open outside a pass; both pipelines were made on this layout.
             unsafe { self.device().cmd_bind_pipeline(self.raw(), vk::PipelineBindPoint::COMPUTE, pipeline) };
         }
-        self.fold.set(Some(bound));
     }
+}
+
+/// Decides whether `use_folded` must emit `vkCmdBindPipeline`, keeping
+/// `StateCache` and `Bound` consistent across lazy binds and dedupe.
+pub(super) fn select_fold_bind(
+    state: &mut super::state_cache::StateCache,
+    dedup: bool,
+    bound: &mut crate::wg_fold::Bound,
+    folded: bool,
+) -> Option<vk::Pipeline> {
+    let pipeline = bound.want(folded)?;
+    if dedup {
+        if state.same_or_set_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline) {
+            return None;
+        }
+    } else {
+        state.set_pipeline(vk::PipelineBindPoint::COMPUTE, pipeline);
+    }
+    Some(pipeline)
+}
+
+impl CommandBuffer<'_> {
 
     /// Zero selects the original GPU-supplied width in an indirect-capable sibling.
     pub(crate) fn bind_folded(&self, layout: vk::PipelineLayout, x: u32) {

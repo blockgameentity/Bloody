@@ -58,6 +58,13 @@ impl Bound {
         self.on_folded = folded;
         Some(if folded { self.binding.folded } else { self.base })
     }
+
+    /// Marks the GPU's bound compute pipeline as unknown after an out-of-band
+    /// raw compute bind (such as `indirect_clamp::gpu`), forcing the next
+    /// dispatch to rebind either the folded sibling or the base pipeline.
+    pub fn invalidate(&mut self) {
+        self.deferred = true;
+    }
 }
 
 /// Makes `folded` (which runs `k` workgroups of `base` per workgroup) the direct-dispatch form of

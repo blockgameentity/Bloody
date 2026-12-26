@@ -72,6 +72,9 @@ pub struct Extras {
     pub narrow_stores: bool,
     /// `VK_KHR_maintenance8`: image copies between a colour and a stencil aspect (`crate::stencil_copy`).
     pub maintenance8: bool,
+    /// `vulkanMemoryModel` with `vulkanMemoryModelDeviceScope`, asked for only under
+    /// `VICTORY_VK_MEMORY_MODEL=1`; enabled in the Vulkan 1.2 struct (`create.rs`).
+    pub vulkan_memory_model: bool,
 }
 
 impl Extras {
@@ -88,6 +91,7 @@ impl Extras {
             | flag(self.compute_derivative_linear, s::DERIVATIVES_LINEAR)
             | flag(self.compute_derivative_quads, s::DERIVATIVES_QUADS)
             | flag(self.ray_query, s::RAY_QUERY)
+            | flag(self.vulkan_memory_model, s::VULKAN_MEMORY_MODEL)
     }
 
     /// The line the device logs.
@@ -97,7 +101,7 @@ impl Extras {
             "memory_budget={} memory_priority={} pageable_device_local_memory={} device_fault={}{} \
              address_binding_report={} swapchain_maintenance1={} robust_image_access2={} present_id2={} \
              present_wait2={} fifo_latest_ready={} buffer_marker={} maximal_reconvergence={} quad_control={} \
-             compute_derivatives={}/{} maintenance8={}",
+             compute_derivatives={}/{} maintenance8={} vulkan_memory_model={}",
             f(self.memory_budget),
             f(self.memory_priority),
             f(self.pageable_device_local_memory),
@@ -119,6 +123,7 @@ impl Extras {
             f(self.compute_derivative_linear),
             f(self.compute_derivative_quads),
             f(self.maintenance8),
+            f(self.vulkan_memory_model),
         )
     }
 }
@@ -226,6 +231,7 @@ pub(super) fn query(
     let mut quad = vk::PhysicalDeviceShaderQuadControlFeaturesKHR::default();
     let mut deriv = vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR::default();
     let mut m8 = vk::PhysicalDeviceMaintenance8FeaturesKHR::default();
+    let mut memory_model = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
     let mut tail: *mut c_void = std::ptr::null_mut();
     macro_rules! link {
         ($on:expr, $node:ident) => {
@@ -274,6 +280,7 @@ pub(super) fn query(
     link!(has(vk::KHR_SHADER_QUAD_CONTROL_NAME) && has(vk::KHR_SHADER_MAXIMAL_RECONVERGENCE_NAME), quad);
     link!(has(vk::KHR_COMPUTE_SHADER_DERIVATIVES_NAME), deriv);
     link!(has(vk::KHR_MAINTENANCE8_NAME), m8);
+    link!(victory_shader::emit::vk_memory_model(), memory_model);
     let mut query = vk::PhysicalDeviceFeatures2::default();
     query.p_next = tail;
     // SAFETY: a physical device the caller's instance listed; the chain is
@@ -307,6 +314,8 @@ pub(super) fn query(
         compute_derivative_linear: on(deriv.compute_derivative_group_linear),
         compute_derivative_quads: on(deriv.compute_derivative_group_quads),
         maintenance8: on(m8.maintenance8),
+        vulkan_memory_model: on(memory_model.vulkan_memory_model)
+            && on(memory_model.vulkan_memory_model_device_scope),
     }
 }
 
@@ -438,6 +447,14 @@ mod tests {
         assert!(none.extensions().is_empty());
         let mut chain = Chain::default();
         assert!(chain.link(&none, std::ptr::null_mut()).is_null());
+    }
+
+    #[test]
+    fn the_memory_model_is_stated_to_the_translator_only_when_offered() {
+        use victory_shader::spv_features::support::VULKAN_MEMORY_MODEL;
+        let some = Extras { vulkan_memory_model: true, ..Extras::default() };
+        assert_ne!(some.spv_feature_bits() & VULKAN_MEMORY_MODEL, 0);
+        assert_eq!(Extras::default().spv_feature_bits() & VULKAN_MEMORY_MODEL, 0);
     }
 
     #[test]

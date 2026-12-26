@@ -619,8 +619,22 @@ impl<'a> CommandBuffer<'a> {
     }
 
     /// The raw handle, for submission and for a layer that must hold one.
+    ///
+    /// Any caller that records pipeline, push-constant, descriptor-set, or
+    /// dynamic-state mutations through this handle must invalidate the
+    /// affected entries in `self.state` (and `self.fold` via
+    /// [`Self::invalidate_compute_raw`] for compute binds).
     pub fn raw(&self) -> vk::CommandBuffer {
         self.buffer
+    }
+
+    /// Invalidates compute pipeline, push constant, and folded-sibling state
+    /// around an out-of-band raw compute bind/push (such as
+    /// `indirect_clamp::gpu`).
+    pub(crate) fn invalidate_compute_raw(&self) {
+        let mut fold = self.fold.get();
+        invalidate_compute_raw_state(&mut self.state.borrow_mut(), &mut fold);
+        self.fold.set(fold);
     }
 
     /// The device the buffer was allocated on.
@@ -723,9 +737,14 @@ impl CommandBuffer<'_> {
             });
             return;
         }
-        // Out-of-band helpers (`indirect_clamp`, `depth_copy`) mutate pipeline/push
-        // state via `commands.raw()` immediately before calling `barrier()`.
-        self.state.borrow_mut().invalidate_after_barrier();
+        // `vkCmdPipelineBarrier2` does not disturb bound pipelines, dynamic
+        // state, push constants, or descriptor sets. Out-of-band `commands.raw()`
+        // mutators invalidate their own affected state (`indirect_clamp::gpu`,
+        // `depth_copy::record`). Keep legacy invalidation unless opted in via
+        // `VICTORY_BARRIER_KEEP_STATE=1`.
+        self.state
+            .borrow_mut()
+            .maybe_invalidate_after_barrier(super::state_cache::barrier_keep_state());
         crate::stats::barrier();
         // Most calls carry one dependency. Large batches spill without a
         // separate recording path or a change to the order of image transitions.
@@ -843,7 +862,10 @@ impl CommandBuffer<'_> {
             // `VICTORY_FOLD_LAZY_BIND`: a pipeline with a folded sibling is bound by its dispatch (`use_folded`),
             // which names the pipeline it runs; the title's bind would be replaced at once. Not for a heap
             // pipeline (its block goes by push data at the bind).
-            let lazy = crate::wg_fold::lazy_bind_enabled() && !self.heap_compute.get();
+            let lazy = should_defer_fold_bind(
+                crate::wg_fold::lazy_bind_enabled(),
+                self.heap_compute.get(),
+            );
             self.fold.set(
                 (pipeline != vk::Pipeline::null() && layout != vk::PipelineLayout::null())
                     .then(|| crate::wg_fold::lookup(pipeline))
@@ -911,6 +933,24 @@ pub(crate) fn next_bind_state(
         (pass_open, pass_open && is_mesh, compute)
     } else {
         (graphics, mesh, true)
+    }
+}
+
+/// Whether a compute pipeline bind with a folded sibling may be deferred until dispatch.
+/// Heap pipelines are excluded because their parameter block is pushed at bind time.
+pub(super) fn should_defer_fold_bind(lazy_enabled: bool, heap_compute: bool) -> bool {
+    lazy_enabled && !heap_compute
+}
+
+/// Invalidates compute pipeline, all push constant words, and marks any active
+/// folded-sibling binding deferred after an out-of-band raw compute bind/push.
+pub(super) fn invalidate_compute_raw_state(
+    state: &mut super::state_cache::StateCache,
+    fold: &mut Option<crate::wg_fold::Bound>,
+) {
+    state.invalidate_compute_raw();
+    if let Some(bound) = fold.as_mut() {
+        bound.invalidate();
     }
 }
 
@@ -1454,4 +1494,8 @@ mod tests {
         assert_eq!(batch[1].src_access_mask, A::TRANSFER_WRITE);
     }
 }
+
+#[cfg(test)]
+#[path = "barrier_keep_state_tests.rs"]
+mod barrier_keep_state_tests;
 

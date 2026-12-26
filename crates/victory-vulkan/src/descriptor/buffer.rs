@@ -873,6 +873,7 @@ impl super::super::command::CommandBuffer<'_> {
             ));
         }
         let device = self.backend_device();
+        self.state.borrow_mut().invalidate_desc_sets(point);
         if let Some(state) = super::bound::lookup_layout(layout)
             && state.device_handle() == device.device().handle()
         {

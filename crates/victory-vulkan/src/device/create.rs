@@ -301,6 +301,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     );
     // The 8-bit feature is part of the Vulkan 1.2 indexing chain below.
     extras_offered.narrow_stores &= offered.descriptor_indexing;
+    extras_offered.vulkan_memory_model &= offered.descriptor_indexing;
     enabled.extend(extras_offered.extensions());
     // SAFETY: `chosen.physical` was enumerated from `instance`.
     let vendor_id = unsafe { instance.get_physical_device_properties(chosen.physical) }.vendor_id;
@@ -355,6 +356,8 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
     // optional.
     let mut indexing = vk::PhysicalDeviceVulkan12Features::default()
         .storage_buffer8_bit_access(extras_offered.narrow_stores)
+        .vulkan_memory_model(extras_offered.vulkan_memory_model)
+        .vulkan_memory_model_device_scope(extras_offered.vulkan_memory_model)
         .sampler_mirror_clamp_to_edge(offered.mirror_clamp)
         .sampler_filter_minmax(offered.filter_minmax)
         .host_query_reset(offered.host_query_reset);

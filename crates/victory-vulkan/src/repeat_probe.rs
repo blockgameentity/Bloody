@@ -9,12 +9,15 @@
 //!
 //! A program without atomics writes the same values again, so the picture stays (a read-modify-write without atomics would
 //! be applied four times: judge no picture of such a run). `VICTORY_GPU_MARKS=1` writes the marks.
+//! Depth-only mesh draws: [`draws`].
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use ash::vk;
 use parking_lot::Mutex;
+
+pub mod draws;
 
 /// Set in a mark's label beside the pipeline handle (user-space pointers: under 2^47).
 pub const COLD: u64 = 1 << 60;
@@ -26,14 +29,21 @@ const PART: u64 = 7 << 60;
 
 /// `(part's name, pipeline)` of a mark's label; no name for an ordinary mark.
 pub fn split(label: u64) -> (Option<&'static str>, u64) {
+    let draw = label & draws::DRAW != 0;
     let part = match label & PART {
+        COLD if draw => "draw cold",
+        WARM if draw => "draw warm",
+        TWICE if draw => "draw twice",
+        AFTER if draw => "draw after",
+        draws::MESH if draw => "draw mesh",
+        draws::EMPTY if draw => "draw empty",
         COLD => "cold",
         WARM => "warm",
         TWICE => "twice",
         AFTER => "after",
         _ => return (None, label),
     };
-    (Some(part), label & !PART)
+    (Some(part), label & !(PART | draws::DRAW | draws::FEWER))
 }
 
 fn every() -> u32 {

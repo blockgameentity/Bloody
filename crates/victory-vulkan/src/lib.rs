@@ -41,6 +41,7 @@ pub mod copy_region;
 pub mod defrag;
 pub mod depth_copy;
 pub mod indirect_clamp;
+mod depth_copy_plan;
 mod depth_copy_spv;
 #[cfg(test)]
 mod depth_class_tests;

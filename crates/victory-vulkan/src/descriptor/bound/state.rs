@@ -78,6 +78,9 @@ impl BindingState {
             self.plan.set1_base_offset,
             self.plan.set2_base_offset,
         ];
+        // Setting descriptor-buffer offsets displaces conventional descriptor
+        // sets at this bind point, even when no pipeline barrier intervenes.
+        commands.state.borrow_mut().invalidate_desc_sets(point);
         // SAFETY: recording is open, buffers were bound via `bind_buffers`, and
         // all offsets are aligned to `descriptorBufferOffsetAlignment`.
         unsafe {
@@ -102,6 +105,7 @@ impl BindingState {
     ) {
         let indices = [self.plan.set0_buffer_index];
         let offsets = [set0_offset];
+        commands.state.borrow_mut().invalidate_desc_sets(point);
         // SAFETY: as in `set_all_offsets`; Set 1 and Set 2 remain intact for `layout`.
         unsafe {
             self.loader.cmd_set_descriptor_buffer_offsets(
@@ -319,6 +323,10 @@ impl CommandBindState {
         dynamic_offsets: &[u32],
     ) -> bool {
         if !sets.is_empty() {
+            // The conventional bind below replaces at least one set. The
+            // buffers remain bound, but the next offset bind must restore
+            // every set, even if its parameter-ring offset hasn't changed.
+            self.invalidate_offsets();
             return false;
         }
         let layout_raw = layout.as_raw();

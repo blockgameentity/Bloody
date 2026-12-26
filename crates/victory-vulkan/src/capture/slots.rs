@@ -11,6 +11,9 @@
 //!   through it. Replayed verbatim, it names memory the replay never made.
 //! - `RESOURCE_HEAP_SLOT` (60) names the title's descriptor heap, which is
 //!   title memory (an import): relocation covers it; [`audit`] says so.
+//!
+//! `SAMPLER_HEAP_SLOT` (55) names the sampler heap, a mirror or an import, captured as memory either way:
+//! `framereplay::samplers` writes where it is now, or 0.
 
 use std::collections::BTreeMap;
 
@@ -18,6 +21,9 @@ use crate::pipeline::{POINTER_CHECK_SLOT, PARAMETERS_SLICE_BYTES};
 
 /// The resource heap slot (`victory_shader::emit::RESOURCE_HEAP_SLOT`).
 pub const RESOURCE_HEAP_SLOT: u32 = 60;
+
+/// The sampler heap slot (`victory_shader::emit::SAMPLER_HEAP_SLOT`), 0 without `VICTORY_SAMPLER_HEAP=1`.
+pub const SAMPLER_HEAP_SLOT: u32 = 55;
 
 /// The word at `slot` of every whole slice of `ring`, with how many slices hold it.
 pub fn values(ring: &[u8], slot: u32) -> BTreeMap<u64, usize> {
@@ -71,7 +77,7 @@ pub fn captured_table(meta_value: Option<u64>, ring: &[u8]) -> Option<u64> {
 /// (`(device base, len)`) holds it (only those are relocated by a replay).
 pub fn audit(ring: &[u8], ranges: &[(u64, u64)]) -> Vec<String> {
     let inside = |v: u64| ranges.iter().any(|(b, l)| v >= *b && v < b + l);
-    [(POINTER_CHECK_SLOT, "pointer-check table"), (RESOURCE_HEAP_SLOT, "resource heap")]
+    [(POINTER_CHECK_SLOT, "pointer-check table"), (RESOURCE_HEAP_SLOT, "resource heap"), (SAMPLER_HEAP_SLOT, "sampler heap")]
         .iter()
         .map(|(slot, what)| {
             let vals = values(ring, *slot);
@@ -116,9 +122,10 @@ mod tests {
 
     #[test]
     fn the_audit_says_which_slot_relocation_cannot_reach() {
-        let r = ring(&[(POINTER_CHECK_SLOT, 0x5_0000_0000), (RESOURCE_HEAP_SLOT, 0x1_0000_0100)], 3);
+        let r = ring(&[(POINTER_CHECK_SLOT, 0x5_0000_0000), (RESOURCE_HEAP_SLOT, 0x1_0000_0100), (SAMPLER_HEAP_SLOT, 0x1_0000_0200)], 3);
         let lines = audit(&r, &[(0x1_0000_0000, 0x1000)]);
         assert!(lines[0].contains("3 slices non-zero") && lines[0].contains("0 of them inside") && lines[0].ends_with("3 not"), "{lines:?}");
         assert!(lines[1].contains("3 of them inside") && lines[1].ends_with("0 not"), "{lines:?}");
+        assert!(lines[2].contains("sampler heap") && lines[2].contains("3 of them inside"), "{lines:?}");
     }
 }

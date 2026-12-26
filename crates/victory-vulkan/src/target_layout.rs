@@ -25,7 +25,7 @@ mod hash;
 pub(crate) use hash::HandleMap;
 #[path = "target_layout_wide.rs"]
 mod wide;
-pub use wide::{barrier_extent, widen_barriers};
+pub use wide::{barrier_extent, barriers_cover, note_subresources, widen_barriers};
 
 static LAYOUTS: LazyLock<Mutex<GlobalState>> = LazyLock::new(|| Mutex::new(GlobalState::default()));
 

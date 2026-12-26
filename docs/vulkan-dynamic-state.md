@@ -96,9 +96,9 @@ that block vary. The Windows-only host path carries the full
 | Front face | fixed clockwise (flipped viewport, `pipeline.rs:1235`) | raster state | `vkCmdSetFrontFace` (EDS1) | no |
 | Polygon mode / line width | fixed FILL / 1.0 | raster state | `vkCmdSetPolygonModeEXT` (EDS3), `vkCmdSetLineWidth` | no |
 | Depth clamp / clip | not carried | default | `vkCmdSetDepthClampEnableEXT`, `vkCmdSetDepthClipEnableEXT` (EDS3 + `VK_EXT_depth_clip_enable`) | no |
-| Depth bias | not carried (`PA_SU_POLY_OFFSET_*`) | none | `vkCmdSetDepthBiasEnable` (EDS2), `vkCmdSetDepthBias` | no |
+| Depth bias | not carried (`PA_SU_POLY_OFFSET_*`; counted by `pipeline/depth_census.rs`) | none | `vkCmdSetDepthBiasEnable` (EDS2), `vkCmdSetDepthBias` | no |
 | Depth test / write / compare | `DB_DEPTH_CONTROL` bits 1, 2, 4-6 | `depth_stencil.rs:36`; forced off by `VICTORY_DEPTH_TEST=off` and absent depth format | `vkCmdSetDepthTestEnable`, `...WriteEnable`, `...CompareOp` (EDS1) | no |
-| Depth bounds | `OMSetDepthBounds` (Windows path only) | disabled | `vkCmdSetDepthBoundsTestEnable` (EDS1), `vkCmdSetDepthBounds` | no |
+| Depth bounds | `OMSetDepthBounds` (list slot 0x230, 0x220 on older lists) and `DB_DEPTH_CONTROL` bit 3; counted by `pipeline/depth_census.rs` | disabled | `vkCmdSetDepthBoundsTestEnable` (EDS1), `vkCmdSetDepthBounds` | no |
 | Stencil test/ops/masks | `DB_STENCIL_CONTROL`, `DB_STENCILREFMASK` | `depth_stencil.rs:52-66` baked; **reference** dynamic only if `stencil()` | `vkCmdSetStencilTestEnable`, `vkCmdSetStencilOp` (EDS1), `...CompareMask`, `...WriteMask`, `...Reference` | no |
 | Blend enable / equation (target 0) | `CB_BLEND0_CONTROL`, `translate::gfx10_blend` | `Blend::attachment`, `pipeline.rs:1071`; key `@b` | `vkCmdSetColorBlendEnableEXT`, `vkCmdSetColorBlendEquationEXT` (EDS3) | no |
 | Blend, targets 1..7 | none read; written opaque (`pipeline.rs:1243-1254`) | baked | same, per attachment index | no |

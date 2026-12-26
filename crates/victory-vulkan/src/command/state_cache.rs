@@ -6,13 +6,21 @@
 //!
 //! Safety against out-of-band raw `vkCmd*` calls:
 //! - `depth_copy::record` binds its own graphics pipeline (which only declares
-//!   `VIEWPORT`/`SCISSOR` dynamic), sets viewport/scissor/push constants, then calls
-//!   `commands.bind_graphics(false)` and `commands.barrier(...)`.
-//!   `bind_graphics(false)` calls [`StateCache::invalidate_graphics`] and `barrier()`
-//!   calls [`StateCache::invalidate_after_barrier`].
-//! - `indirect_clamp::gpu` binds its compute pipeline and pushes constants directly
-//!   via `commands.raw()`, then calls `commands.barrier(...)`.
-//!   `barrier()` calls [`StateCache::invalidate_after_barrier`].
+//!   `VIEWPORT`/`SCISSOR` dynamic), sets viewport/scissor/push descriptor set 0/
+//!   push constants, then calls `commands.bind_graphics(false)`, which calls
+//!   [`StateCache::invalidate_graphics`] (clearing `gfx_pipeline`, graphics
+//!   dynamic states, `push`, and `desc_sets[0]`).
+//! - `indirect_clamp::gpu` calls `commands.invalidate_compute_raw()`
+//!   unconditionally before its raw compute bind/push calls, clearing
+//!   `comp_pipeline`, all `push` words, and marking `CommandBuffer::fold`
+//!   deferred.
+//! - `CommandBuffer::barrier()` preserves `StateCache` only when opt-in
+//!   `VICTORY_BARRIER_KEEP_STATE=1` is set (default OFF: keeps legacy
+//!   [`StateCache::invalidate_after_barrier`]).
+//! - Note: `VK_EXT_descriptor_buffer` binds in `descriptor/bound/state.rs` and
+//!   `descriptor/buffer.rs` bypass `desc_sets`; do not assume `desc_sets` stays
+//!   fresh if a command buffer mixes descriptor-buffer and descriptor-set binds
+//!   on the same bind point without a `push_descriptor_buffer` in between.
 //! - Mesh pipelines omit `PRIMITIVE_TOPOLOGY` and `PRIMITIVE_RESTART_ENABLE` from
 //!   their dynamic state list, so binding one calls [`StateCache::invalidate_mesh_topology`].
 
@@ -46,6 +54,30 @@ fn init_enabled(slot: &AtomicU8) -> bool {
 
 pub(crate) fn enabled_with(val: Option<&str>) -> bool {
     !matches!(val.map(str::trim), Some("0" | "off" | "false"))
+}
+
+/// `VICTORY_BARRIER_KEEP_STATE=1` keeps `StateCache` across
+/// `CommandBuffer::barrier()` (default OFF).
+#[inline]
+pub(crate) fn barrier_keep_state() -> bool {
+    // 0 = uninitialized, 1 = disabled, 2 = enabled.
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_barrier_keep_state(&ON),
+    }
+}
+
+#[cold]
+fn init_barrier_keep_state(slot: &AtomicU8) -> bool {
+    let on = barrier_keep_state_with(std::env::var("VICTORY_BARRIER_KEEP_STATE").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+pub(crate) fn barrier_keep_state_with(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1" | "on" | "true"))
 }
 
 #[inline]
@@ -361,6 +393,19 @@ impl StateCache {
         self.push.clear();
         self.desc_sets[0].valid = false;
         self.desc_sets[1].valid = false;
+    }
+
+    pub(crate) fn maybe_invalidate_after_barrier(&mut self, keep_state: bool) {
+        if !keep_state {
+            self.invalidate_after_barrier();
+        }
+    }
+
+    /// Invalidates compute pipeline and all push constant words after an
+    /// out-of-band raw compute bind/push (`indirect_clamp::gpu`).
+    pub(crate) fn invalidate_compute_raw(&mut self) {
+        self.clear_pipeline(vk::PipelineBindPoint::COMPUTE);
+        self.push.clear();
     }
 
     pub(crate) fn invalidate_mesh_topology(&mut self) {
