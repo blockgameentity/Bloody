@@ -41,6 +41,16 @@ pub(super) fn boundaries(
     result.ok()
 }
 
+/// Whether `ir` is such a tile loop if its branches go one way for the workgroup. With `VICTORY_LDS_NO_SKIP` its
+/// halves then agree on the words that decide them (`lane_agree`): without an exact plan a loop bound out of a
+/// constant buffer counted as a half's own beside any store, and the loop lost both barriers
+/// (`CS_SmallMatMulOperation`, a5008a46, and its aligned twin 449adf11: a race, found 2026-12-26).
+pub(in super::super) fn shaped(ir: &Program) -> bool {
+    let n = ir.blocks.len();
+    let succ: Vec<Vec<usize>> = ir.blocks.iter().map(|b| b.exit.successors()).collect();
+    prove(ir, &vec![true; n], &vec![false; n], &super::blocks_in_cycles(n, &succ)).is_ok()
+}
+
 fn prove(
     ir: &Program, uniform: &[bool], guarded_exit: &[bool], in_cycle: &[bool],
 ) -> Result<[usize; 2], &'static str> {

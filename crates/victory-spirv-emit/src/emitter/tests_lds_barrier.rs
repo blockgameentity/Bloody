@@ -484,6 +484,30 @@ fn reloaded_bound_can_alias_a_tile_producer_store() {
     }
 }
 
+/// A trip bound out of a constant buffer beside a store: the halves agree on it (one exchange more), and the tile
+/// keeps its two barriers.
+#[test]
+fn a_loaded_tile_bound_is_agreed_on_with_no_skip() {
+    use victory_shader::native::{RootParam, RootType};
+    let mut words = tiled_loop();
+    words[11] = 0xBF0A_0804; // s_cmp_lt_u32 s4, s8
+    words[12] -= 2;
+    words.splice(4..4, [0xE210_2000, 0x8003_0000]); // buffer_store_format_d16_x v0, v0, s[12:15], 0 idxen
+    // s_load_dwordx4 s[12:15], s[2:3], 0x40; s_buffer_load_dword s8, s[12:15], 0x10
+    let mut code = vec![0xF408_0301, 0xFA00_0040, 0xF420_0206, 0xFA00_0010];
+    code.extend(words);
+    let mut p = make_cs(&code, [8, 8, 1], true);
+    p.io = StageIo::Cs(ComputeIo { rsrc2: RSRC2 | 4 << 1, threads: [8, 8, 1] });
+    p.layout = vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 2, base_register: 0, user_data: 2, slot: 0 }];
+    for (on, barriers) in [("0", 2), ("1", 3)] {
+        // SAFETY: nextest runs each test in its own process.
+        unsafe { std::env::set_var("VICTORY_LDS_NO_SKIP", on) };
+        let t = with_host_wave(32, || crate::driver::translate_program(&p).unwrap());
+        assert_eq!(validate(&t.spirv), None);
+        assert_eq!(count(&t.spirv, Op::ControlBarrier), barriers, "VICTORY_LDS_NO_SKIP={on}");
+    }
+}
+
 #[test]
 fn disabling_tile_sync_reproduces_the_original_emission() {
     // SAFETY: nextest runs each test in its own process.

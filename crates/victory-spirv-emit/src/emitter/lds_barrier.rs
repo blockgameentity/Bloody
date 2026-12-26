@@ -36,7 +36,7 @@
 //!      once `unblocked_cnt == 0`.
 
 mod graph;
-mod tile_loop;
+pub(super) mod tile_loop;
 
 pub(crate) use graph::blocks_in_cycles;
 pub(super) use graph::{post_dominates_entry, reachable_from_entry};

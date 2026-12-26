@@ -62,6 +62,7 @@ fn exact_for(program: &NativeProgram, ir: &Program, wave_test: bool) -> bool {
     };
     let size = cs.threads.iter().map(|t| (*t).max(1)).product::<u32>();
     let shape = (wave_test && size == wave::CONSOLE_WAVE && loop_free(ir))
+        || size == wave::CONSOLE_WAVE && super::lds_no_skip::strict() && super::lds_barrier::tile_loop::shaped(ir)
         || group_size_ok(size) && ir.blocks.iter().any(|blk| {
             blk.insts.iter().any(|i| is_collective_kind(i) && !super::spill_lanes::reads_slot(i, &slots))
         });
