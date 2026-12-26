@@ -656,27 +656,36 @@ pub(crate) fn skip_indirect(
 }
 
 
+/// Runs `f` on what a compute dispatch of `list` may write, for the clamp planner's hint
+/// (`VICTORY_DISPATCH_BARRIERS=precise`): the buffers of its table UAVs and the import windows
+/// of its root UAVs. Passes `None` when nothing could be resolved (the caller says "unknown").
+///
+/// Borrows the pooled walk buffer instead of stealing `r.uav` so its capacity stays warm in
+/// `walk::POOL`, and gathers mixed ranges on the stack up to 16 entries.
+pub(crate) fn with_dispatch_writes<R>(list: usize, f: impl FnOnce(Option<&[(u64, u64)]>) -> R) -> R {
+    let r = walk::take_handoff_box(list).unwrap_or_else(|| Box::new(roots(list)));
+    let total = r.uav.len() + r.raw_full.len() + r.uav_placed.len();
+    let other = r.uav_other;
+    let out = if total == 0 {
+        f((other > 0).then_some(&[][..]))
+    } else if r.raw_full.is_empty() && r.uav_placed.is_empty() {
+        f(Some(r.uav.as_slice()))
+    } else {
+        let mut buf: smallvec::SmallVec<[(u64, u64); 16]> = smallvec::SmallVec::with_capacity(total);
+        buf.extend_from_slice(&r.uav);
+        buf.extend_from_slice(&r.raw_full);
+        buf.extend_from_slice(&r.uav_placed);
+        f(Some(buf.as_slice()))
+    };
+    walk::pool_give_box(r);
+    out
+}
+
 /// What a compute dispatch of `list` may write, for the clamp planner's hint
 /// (`VICTORY_DISPATCH_BARRIERS=precise`): the buffers of its table UAVs and the import windows
 /// of its root UAVs. `None` when nothing could be resolved (the caller says "unknown").
 pub(crate) fn dispatch_writes(list: usize) -> Option<Vec<(u64, u64)>> {
-    let mut r = walk::take_handoff_box(list).unwrap_or_else(|| Box::new(roots(list)));
-    let total = r.uav.len() + r.raw_full.len() + r.uav_placed.len();
-    let other = r.uav_other;
-    let out = if total == 0 {
-        (other > 0).then(Vec::new)
-    } else if r.raw_full.is_empty() && r.uav_placed.is_empty() {
-        Some(std::mem::take(&mut r.uav))
-    } else {
-        // Keep `r.uav`'s allocation warm in the pool instead of stealing and reallocating it.
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&r.uav);
-        out.extend_from_slice(&r.raw_full);
-        out.extend_from_slice(&r.uav_placed);
-        Some(out)
-    };
-    walk::pool_give_box(r);
-    out
+    with_dispatch_writes(list, |r| r.map(|s| s.to_vec()))
 }
 
 mod census;

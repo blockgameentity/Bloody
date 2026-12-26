@@ -480,6 +480,14 @@ pub(super) fn pool_give_box(mut r: Box<Roots>) {
     POOL.with(|p| p.borrow_mut().push(r));
 }
 
+#[cfg(test)]
+pub(super) fn pool_top_uav_cap() -> Option<usize> {
+    POOL.with(|p| {
+        let p = p.borrow();
+        p.len.checked_sub(1).and_then(|i| p.items[i].as_ref()).map(|r| r.uav.capacity())
+    })
+}
+
 /// Gives `r` back: cleared, its vectors kept.
 pub(super) fn pool_give(mut r: Roots) {
     if !crate::compute_hooks::ROOTS_POOL.on() {

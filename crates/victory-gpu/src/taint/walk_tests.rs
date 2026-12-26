@@ -180,6 +180,46 @@ fn a_hint_gets_the_walk_of_its_hook_once_and_only_for_its_list() {
     crate::list::roots::clear_list(other.list as crate::object::This);
 }
 
+#[test]
+fn with_dispatch_writes_matches_and_keeps_pool_uav_capacity() {
+    let _serial = crate::test_serial::lock();
+    struct ResetPool;
+    impl Drop for ResetPool {
+        fn drop(&mut self) {
+            crate::compute_hooks::ROOTS_POOL.force(None);
+        }
+    }
+    let _reset = ResetPool;
+    crate::compute_hooks::ROOTS_POOL.force(Some(true));
+    std::thread::spawn(|| {
+        // Mixed table (table UAVs + placed UAVs): matches `dispatch_writes`.
+        let mixed = table(0x7420, 40, None);
+        let expected = dispatch_writes(mixed.list);
+        assert!(expected.as_ref().is_some_and(|w| !w.is_empty()));
+        assert_eq!(with_dispatch_writes(mixed.list, |r| r.map(|s| s.to_vec())), expected);
+        crate::list::roots::clear_list(mixed.list as crate::object::This);
+
+        // UAV-only table (takes the borrowed `r.uav` path): preserves `r.uav` capacity in `POOL`.
+        let list = 0x7430usize;
+        let b = crate::resource::test_buffer(0x4000) as usize;
+        let mut mem = vec![0u8; 18 * 32];
+        let base = (mem.as_mut_ptr() as u64 + 31) & !31;
+        test_record(base, View::Unordered(b, 0, None));
+        crate::list::roots::set_for(list as crate::object::This, true, 0, base, true);
+        let expected_uav = buffer_of(b).expect("buffer span");
+        let got = with_dispatch_writes(list, |r| r.map(|s| s.to_vec()));
+        assert_eq!(got, Some(vec![expected_uav]));
+        let cap = walk::pool_top_uav_cap().expect("pooled Roots after with_dispatch_writes");
+        assert!(cap > 0, "r.uav capacity must stay warm in the pool (got {cap})");
+        crate::list::roots::clear_list(list as crate::object::This);
+
+        // Unbound / empty list: `None` ("unknown").
+        assert_eq!(with_dispatch_writes(0x7440, |r| r.map(|s| s.to_vec())), None);
+    })
+    .join()
+    .unwrap();
+}
+
 /// `on_dispatch` then the hint's `dispatch_writes`, five threads: the walk done twice (old) against once.
 ///
 /// `cargo nextest run -p victory-gpu --release --run-ignored only bench_hook_and_hint --no-capture`

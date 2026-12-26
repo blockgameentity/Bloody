@@ -23,7 +23,7 @@ use std::sync::{LazyLock, Once, OnceLock};
 
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
-use victory_vulkan::indirect_clamp::precise::{DispatchHint, WriteSet};
+use victory_vulkan::indirect_clamp::precise::{DispatchHint, Range, WriteSet};
 use victory_vulkan::stream::Command;
 
 use crate::sharded::Sharded;
@@ -66,9 +66,43 @@ pub(crate) fn enabled() -> bool {
     }
 }
 
-/// Whether a hint is recorded at all: the clamp planner wants it, or `VICTORY_BARRIER_RANGES` does.
-fn wanted() -> bool {
-    enabled() || victory_vulkan::barrier_ranges::mode() != victory_vulkan::barrier_ranges::Mode::Off
+const HINT_ENABLED: u8 = 1;
+const HINT_RANGES: u8 = 2;
+const HINT_INIT: u8 = 4;
+
+/// Cached bitmask of [`enabled`] (`HINT_ENABLED`) and `barrier_ranges::mode() != Off` (`HINT_RANGES`).
+#[inline]
+fn hint_mode() -> u8 {
+    static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let m = MODE.load(std::sync::atomic::Ordering::Relaxed);
+    if m != 0 {
+        return m;
+    }
+    init_hint_mode(&MODE)
+}
+
+#[cold]
+fn init_hint_mode(cell: &std::sync::atomic::AtomicU8) -> u8 {
+    let mut m = HINT_INIT;
+    if enabled() {
+        m |= HINT_ENABLED;
+    }
+    if victory_vulkan::barrier_ranges::mode() != victory_vulkan::barrier_ranges::Mode::Off {
+        m |= HINT_RANGES;
+    }
+    cell.store(m, std::sync::atomic::Ordering::Relaxed);
+    m
+}
+
+static EMPTY_RANGES: LazyLock<Arc<[Range]>> = LazyLock::new(|| Arc::<[Range]>::from(&[][..]));
+
+#[inline]
+fn arc_ranges(ranges: &[Range]) -> Arc<[Range]> {
+    if ranges.is_empty() {
+        Arc::clone(&EMPTY_RANGES)
+    } else {
+        Arc::from(ranges)
+    }
 }
 
 fn heap_unknown() -> bool {
@@ -193,7 +227,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
 pub(crate) type Bound = (Info, Arc<str>, crate::dispatch_access::Prog);
 
 pub(crate) fn bind_parts(hash: &Arc<str>, container: &[u8]) -> Option<Bound> {
-    if !wanted() {
+    let mode = hint_mode();
+    if mode == HINT_INIT {
         return None;
     }
     static ONCE: Once = Once::new();
@@ -203,7 +238,7 @@ pub(crate) fn bind_parts(hash: &Arc<str>, container: &[u8]) -> Option<Bound> {
         .get_or_insert_with(Default::default)
         .entry(hash.to_string())
         .or_insert_with(|| classify(container));
-    let prog = if victory_vulkan::barrier_ranges::mode() == victory_vulkan::barrier_ranges::Mode::Off {
+    let prog = if (mode & HINT_RANGES) == 0 {
         crate::dispatch_access::Prog { ok: false, root_uav: true }
     } else {
         crate::dispatch_access::program(hash, container)
@@ -218,7 +253,8 @@ pub(crate) fn set_bound(list: usize, parts: &Bound) {
 
 /// A compute pipeline was bound on `list`.
 pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
-    if !wanted() {
+    let mode = hint_mode();
+    if mode == HINT_INIT {
         return;
     }
     static ONCE: Once = Once::new();
@@ -228,7 +264,7 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
         .get_or_insert_with(Default::default)
         .entry(hash.to_owned())
         .or_insert_with(|| classify(container));
-    let prog = if victory_vulkan::barrier_ranges::mode() == victory_vulkan::barrier_ranges::Mode::Off {
+    let prog = if (mode & HINT_RANGES) == 0 {
         crate::dispatch_access::Prog { ok: false, root_uav: true }
     } else {
         crate::dispatch_access::program(hash, container)
@@ -236,66 +272,94 @@ pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
     bound_shard(list).lock().get_or_insert_with(Default::default).insert(list, (info, hash.into(), prog));
 }
 
+#[cold]
+fn bump_hash(list: usize, hash: Option<Arc<str>>, k: usize) {
+    let hash = hash.unwrap_or_else(|| {
+        bound_shard(list)
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&list).map(|(_, h, _)| Arc::clone(h)))
+            .unwrap_or_else(|| Arc::clone(&UNKNOWN_HASH))
+    });
+    let mut shard = BY_HASH[Sharded::shard_index()].0.lock();
+    let map = shard.get_or_insert_with(Default::default);
+    if let Some(c) = map.get_mut(&*hash) {
+        c[k] += 1;
+    } else {
+        map.entry(hash).or_default()[k] += 1;
+    }
+}
+
 /// The hint for the dispatch `list` is about to record; `args` is an indirect record's address.
 pub(crate) fn hint(list: usize, args: Option<u64>) -> Option<Command> {
-    if !wanted() {
+    let mode = hint_mode();
+    if mode == HINT_INIT {
         return None;
     }
-    let (info, hash, prog) = bound_shard(list)
+    // Clone `hash` only for `Class::Heap` (which always records into `BY_HASH`); `Class::Roots`
+    // only needs it on the rare unresolved path, avoiding atomic refcount traffic on ~73% of dispatches.
+    let (info, prog, hash) = bound_shard(list)
         .lock()
         .as_ref()
-        .and_then(|m| m.get(&list).cloned())
-        .unwrap_or_else(|| (Info { class: Class::Heap, root_uav: true }, Arc::clone(&UNKNOWN_HASH), crate::dispatch_access::Prog { ok: false, root_uav: true }));
+        .and_then(|m| {
+            m.get(&list).map(|(info, h, prog)| {
+                let hash = (info.class == Class::Heap).then(|| Arc::clone(h));
+                (*info, *prog, hash)
+            })
+        })
+        .unwrap_or_else(|| {
+            (
+                Info { class: Class::Heap, root_uav: true },
+                crate::dispatch_access::Prog { ok: false, root_uav: true },
+                Some(Arc::clone(&UNKNOWN_HASH)),
+            )
+        });
     // `VICTORY_BARRIER_RANGES` alone (the clamp is not in `precise`): nobody reads the write set.
-    let access = (victory_vulkan::barrier_ranges::mode() != victory_vulkan::barrier_ranges::Mode::Off)
+    let access = ((mode & HINT_RANGES) != 0)
         .then(|| crate::dispatch_access::access(list, prog, args))
         .flatten();
-    if !enabled() {
+    if (mode & HINT_ENABLED) == 0 {
         return Some(Command::DispatchHint(DispatchHint { writes: WriteSet::Unknown, args: args.map(|a| (a, 12)), args_in_uav: true, access }));
     }
-    let bump = |k: usize| {
-        let mut shard = BY_HASH[Sharded::shard_index()].0.lock();
-        let map = shard.get_or_insert_with(Default::default);
-        match map.get_mut(&*hash) {
-            Some(c) => c[k] += 1,
-            None => map.entry(Arc::clone(&hash)).or_default()[k] += 1,
-        }
-    };
     // No UAV is a root address: whatever the scan misses is memory a descriptor names.
     let bounded = !info.root_uav && bound_on();
     let writes = match info.class {
         Class::None => {
             NONE.add(1);
-            WriteSet::Known(Vec::new().into())
+            WriteSet::Known(Arc::clone(&EMPTY_RANGES))
         }
         Class::Heap => {
             HEAP.add(1);
             if bounded {
                 BOUNDED.add(1);
-                bump(0);
-                WriteSet::Heap(crate::taint::dispatch_writes(list).unwrap_or_default().into())
+                bump_hash(list, hash, 0);
+                let ranges = crate::taint::with_dispatch_writes(list, |r| r.map_or_else(|| Arc::clone(&EMPTY_RANGES), arc_ranges));
+                WriteSet::Heap(ranges)
             } else {
-                bump(1);
+                bump_hash(list, hash, 1);
                 WriteSet::Unknown
             }
         }
-        Class::Roots => match crate::taint::dispatch_writes(list) {
-            Some(r) => {
-                KNOWN.add(1);
-                WriteSet::Known(r.into())
-            }
-            None => {
-                UNRESOLVED.add(1);
-                if bounded {
-                    BOUNDED.add(1);
-                    bump(2);
-                    WriteSet::Heap(Vec::new().into())
-                } else {
-                    bump(3);
-                    WriteSet::Unknown
+        Class::Roots => {
+            let resolved = crate::taint::with_dispatch_writes(list, |r| r.map(arc_ranges));
+            match resolved {
+                Some(r) => {
+                    KNOWN.add(1);
+                    WriteSet::Known(r)
+                }
+                None => {
+                    UNRESOLVED.add(1);
+                    if bounded {
+                        BOUNDED.add(1);
+                        bump_hash(list, hash, 2);
+                        WriteSet::Heap(Arc::clone(&EMPTY_RANGES))
+                    } else {
+                        bump_hash(list, hash, 3);
+                        WriteSet::Unknown
+                    }
                 }
             }
-        },
+        }
     };
     let args_in_uav = args.is_none_or(|a| crate::uav_memory::covers(a, 12));
     if args.is_some() {
@@ -324,6 +388,79 @@ mod tests {
             None => assert!(!enabled()),
             Some(Command::DispatchHint(h)) => assert!(matches!(h.writes, WriteSet::Unknown)),
             Some(_) => panic!("hint made a command that is not a dispatch hint"),
+        }
+    }
+
+    #[test]
+    fn arc_ranges_reuses_empty_singleton_and_copies_non_empty() {
+        let a = arc_ranges(&[]);
+        let b = arc_ranges(&[]);
+        assert!(a.is_empty());
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &*EMPTY_RANGES));
+        let c = arc_ranges(&[(0x1000, 0x200), (0x3000, 0x400)]);
+        assert_eq!(&*c, &[(0x1000, 0x200), (0x3000, 0x400)]);
+    }
+
+    #[test]
+    fn hint_mode_matches_enabled_and_barrier_ranges() {
+        let m = hint_mode();
+        assert_ne!(m & HINT_INIT, 0);
+        assert_eq!((m & HINT_ENABLED) != 0, enabled());
+        assert_eq!((m & HINT_RANGES) != 0, victory_vulkan::barrier_ranges::mode() != victory_vulkan::barrier_ranges::Mode::Off);
+    }
+
+    #[test]
+    fn bound_class_hints_match_write_sets_and_reuse_empty_arc() {
+        let _serial = crate::test_serial::lock();
+        if !enabled() {
+            return;
+        }
+        let prog = crate::dispatch_access::Prog { ok: false, root_uav: true };
+        let list_none = 0x7f10usize;
+        let list_roots = 0x7f11usize;
+        let list_heap = 0x7f12usize;
+        let b = crate::resource::test_buffer(0x4000) as usize;
+        let mut mem = vec![0u8; 18 * 32];
+        let base = (mem.as_mut_ptr() as u64 + 31) & !31;
+        crate::descriptor::test_record(base, crate::descriptor::View::Unordered(b, 0, None));
+        crate::list::roots::set_for(list_roots as crate::object::This, true, 0, base, true);
+        crate::list::roots::set_for(list_heap as crate::object::This, true, 0, base, true);
+        let expected = crate::taint::dispatch_writes(list_roots).expect("resolved root UAV");
+        set_bound(list_none, &(Info { class: Class::None, root_uav: false }, Arc::from("test_none"), prog));
+        set_bound(list_roots, &(Info { class: Class::Roots, root_uav: false }, Arc::from("test_roots"), prog));
+        set_bound(list_heap, &(Info { class: Class::Heap, root_uav: false }, Arc::from("test_heap"), prog));
+
+        if let Some(Command::DispatchHint(h)) = hint(list_none, None) {
+            match h.writes {
+                WriteSet::Known(r) => assert!(Arc::ptr_eq(&r, &*EMPTY_RANGES)),
+                other => panic!("expected empty Known for Class::None, got {other:?}"),
+            }
+        } else {
+            panic!("expected DispatchHint for Class::None");
+        }
+        if let Some(Command::DispatchHint(h)) = hint(list_roots, None) {
+            match h.writes {
+                WriteSet::Known(r) => assert_eq!(&*r, expected.as_slice()),
+                other => panic!("expected Known for Class::Roots, got {other:?}"),
+            }
+        } else {
+            panic!("expected DispatchHint for Class::Roots");
+        }
+        if let Some(Command::DispatchHint(h)) = hint(list_heap, None) {
+            match h.writes {
+                WriteSet::Heap(r) if bound_on() => assert_eq!(&*r, expected.as_slice()),
+                WriteSet::Unknown if !bound_on() => {}
+                other => panic!("unexpected WriteSet for Class::Heap: {other:?}"),
+            }
+        } else {
+            panic!("expected DispatchHint for Class::Heap");
+        }
+        for l in [list_none, list_roots, list_heap] {
+            if let Some(m) = bound_shard(l).lock().as_mut() {
+                m.remove(&l);
+            }
+            crate::list::roots::clear_list(l as crate::object::This);
         }
     }
 }
