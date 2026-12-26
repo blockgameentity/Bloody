@@ -44,7 +44,7 @@ mod tests_frame;
 #[cfg(test)]
 mod tests_ledger;
 #[cfg(test)]
-mod tests_live;
+pub(crate) mod tests_live;
 #[cfg(test)]
 mod tests_narrow;
 

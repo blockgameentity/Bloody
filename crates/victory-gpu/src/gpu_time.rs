@@ -118,6 +118,14 @@ impl Slots {
         Some(&mut self.pools[range])
     }
 
+    /// `slot` is submitted with `pool`'s marks, recorded elsewhere, after charging what its own measured
+    /// last time: `pool` is the slot's own then. As for [`Self::take`], that submission is over.
+    pub(crate) fn swap(&mut self, device: &victory_vulkan::device::Device, slot: usize, pool: &mut Option<TimestampPool>) {
+        if self.take(device, slot).is_some() {
+            std::mem::swap(&mut self.pools[slot], pool);
+        }
+    }
+
     /// Names the submission `value` that the slots of `range` were just
     /// submitted with, so their marks can be told apart on the queue timeline.
     pub(crate) fn submitted(&mut self, range: std::ops::Range<usize>, value: u64) {

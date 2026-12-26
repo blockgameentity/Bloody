@@ -26,6 +26,10 @@ pub(crate) use hash::HandleMap;
 #[path = "target_layout_wide.rs"]
 mod wide;
 pub use wide::{barrier_extent, barriers_cover, note_subresources, widen_barriers};
+#[path = "target_layout_ahead.rs"]
+mod ahead;
+pub(crate) use ahead::world_changed;
+pub use ahead::{Chain, Entry, Mismatch};
 
 static LAYOUTS: LazyLock<Mutex<GlobalState>> = LazyLock::new(|| Mutex::new(GlobalState::default()));
 
@@ -169,6 +173,8 @@ pub struct LayoutMap {
     pub(crate) entries: HandleMap<TargetState>,
     pub(crate) compute_epoch: u64,
     pub(crate) graphics_epoch: u64,
+    /// Images the recorder asked for that the plan did not name: it was told `UNDEFINED`.
+    pub(crate) missed: smallvec::SmallVec<[u64; 2]>,
 }
 
 impl LayoutMap {
@@ -201,8 +207,13 @@ pub fn get(image: vk::Image) -> vk::ImageLayout {
 pub fn state_of(image: vk::Image) -> (vk::ImageLayout, TargetWriter) {
     let raw = image.as_raw();
     let local = LOCAL_LAYOUTS.with(|cell| {
-        cell.borrow().as_ref().map(|map| {
-            let state = map.entries.get(&raw).copied().unwrap_or_default();
+        cell.borrow_mut().as_mut().map(|map| {
+            let state = map.entries.get(&raw).copied().unwrap_or_else(|| {
+                if raw != 0 {
+                    map.missed.push(raw);
+                }
+                TargetState::default()
+            });
             (
                 state.layout,
                 state.effective_writer(map.compute_epoch, map.graphics_epoch),
@@ -304,6 +315,8 @@ pub struct LayoutSnapshot<'a> {
     overrides: HandleMap<TargetState>,
     compute_epoch: u64,
     graphics_epoch: u64,
+    /// What the plan of a submission recorded ahead took from before it ([`Chain::plan`]).
+    reads: Option<RefCell<ahead::Reads>>,
 }
 
 impl LayoutSnapshot<'_> {
@@ -313,17 +326,18 @@ impl LayoutSnapshot<'_> {
             entries: HandleMap::default(),
             compute_epoch: self.compute_epoch,
             graphics_epoch: self.graphics_epoch,
+            missed: Default::default(),
         }
     }
 
     /// Returns the state of `image` visible at the current point in the plan.
     fn state(&self, image: vk::Image) -> TargetState {
         let raw = image.as_raw();
-        self.overrides
-            .get(&raw)
-            .or_else(|| self.base.get(&raw))
-            .copied()
-            .unwrap_or_default()
+        let state = self.overrides.get(&raw).or_else(|| self.base.get(&raw)).copied().unwrap_or_default();
+        if let Some(reads) = &self.reads {
+            reads.borrow_mut().note(raw, state);
+        }
+        state
     }
 
     /// Returns the layout of `image` visible at the current point in the plan.
@@ -382,6 +396,7 @@ pub fn plan_with<R>(f: impl FnOnce(&mut LayoutSnapshot<'_>) -> R) -> R {
         overrides: HandleMap::default(),
         compute_epoch: guard.compute_epoch,
         graphics_epoch: guard.graphics_epoch,
+        reads: None,
     };
     f(&mut snapshot)
 }
@@ -399,6 +414,13 @@ pub fn commit_layouts(maps: &[LayoutMap]) {
         guard.compute_epoch = guard.compute_epoch.max(map.compute_epoch);
         guard.graphics_epoch = guard.graphics_epoch.max(map.graphics_epoch);
     }
+}
+
+/// Nothing is known of any image (tests).
+#[cfg(test)]
+pub(crate) fn reset() {
+    *LAYOUTS.lock() = GlobalState::default();
+    wide::reset();
 }
 
 /// `image` is gone: a new image may get its handle, and starts undefined.

@@ -21,7 +21,10 @@ static ANY_WIDE: AtomicBool = AtomicBool::new(false);
 /// Makes every later barrier of `image` cover its `mips` x `layers`.
 pub fn widen_barriers(image: vk::Image, mips: u32, layers: u32) {
     if mips > 1 || layers > 1 {
-        WIDE.lock().insert(image.as_raw(), (mips.max(1), layers.max(1)));
+        let extent = (mips.max(1), layers.max(1));
+        if WIDE.lock().insert(image.as_raw(), extent) != Some(extent) {
+            super::ahead::world_changed();
+        }
         // After the insert: whoever sees the flag finds the entry.
         ANY_WIDE.store(true, Ordering::Release);
     }
@@ -60,6 +63,12 @@ pub(super) fn forget(image: vk::Image) {
     if ANY_WIDE.load(Ordering::Acquire) {
         WIDE.lock().remove(&image.as_raw());
     }
+}
+
+#[cfg(test)]
+pub(super) fn reset() {
+    WIDE.lock().clear();
+    MANY.lock().clear();
 }
 
 /// `(mips, layers)` a barrier of `image` covers: `(1, 1)` unless widened.

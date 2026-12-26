@@ -182,6 +182,8 @@ pub struct Recorder {
     /// `ERROR_DEVICE_LOST`, after which nothing is sent and the fence values
     /// advance in the harness instead (see [`Recorder::execute_streams`]).
     lost: bool,
+    /// The next submission's lists, already recorded (`crate::ahead`).
+    ahead: Option<victory_vulkan::command::ahead::Ready>,
 }
 
 impl Recorder {
@@ -334,6 +336,7 @@ impl Recorder {
             last_submit: None,
             crumbs,
             lost: false,
+            ahead: None,
         })
     }
 
@@ -447,6 +450,22 @@ impl Recorder {
         Ok(value)
     }
 
+    /// The next submission's lists as `crate::ahead` recorded them.
+    pub(crate) fn recorded_ahead(&mut self, ready: Option<victory_vulkan::command::ahead::Ready>) {
+        self.ahead = ready;
+    }
+
+    /// Puts the lists of `ready` into the ring's `range`. `false`: they are not what would be recorded now.
+    fn install_ahead(&mut self, ready: victory_vulkan::command::ahead::Ready, range: std::ops::Range<usize>) -> bool {
+        let Some(lists) = crate::ahead::commit(ready, range.len()) else { return false };
+        for (slot, mut spare) in range.zip(lists) {
+            self.ring.swap(slot, &mut spare);
+            self.timing.swap(self.ring.device(), slot, &mut spare.timing);
+            spare.keep();
+        }
+        true
+    }
+
     /// Executes already-recorded streams: the same submission as
     /// [`execute`](Self::execute), for a caller that keeps its recording
     /// inside its own objects and can only lend it.
@@ -472,6 +491,7 @@ impl Recorder {
         waits: &[Sem],
     ) -> Result<u64, String> {
         let is_compute = self.ring.queue() == RingQueue::Compute;
+        let ahead = self.ahead.take();
         // A lost device takes no more work: every later submission is
         // `ERROR_DEVICE_LOST` at best and a crash inside the driver at worst
         // (the loader's own bookkeeping is torn down while the title still
@@ -564,7 +584,9 @@ impl Recorder {
         static LAYOUT_ORDER: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let _layout_guard = (async_compute_enabled() && submit2::touches_image_layouts(&active_streams))
             .then(|| LAYOUT_ORDER.lock());
-        if should_parallel_record_refs(&active_streams) {
+        if ahead.is_some_and(|ready| self.install_ahead(ready, range.clone())) {
+            // The ring holds the lists now, as either way below would have recorded them.
+        } else if should_parallel_record_refs(&active_streams) {
             struct RecordTask<'a> {
                 stream: &'a victory_vulkan::stream::Stream,
                 timing: Option<&'a mut victory_vulkan::timestamps::TimestampPool>,
@@ -720,6 +742,11 @@ pub(crate) mod parallel;
 
 fn should_parallel_record_refs(streams: &[&victory_vulkan::stream::Stream]) -> bool {
     parallel::worthwhile(streams.iter().map(|stream| stream.len()))
+}
+
+/// Whether the lists of a submission are recorded in parallel, each from a plan.
+pub(crate) fn records_in_parallel(streams: &[Stream]) -> bool {
+    parallel::worthwhile(streams.iter().map(Stream::len))
 }
 
 #[cfg(test)]

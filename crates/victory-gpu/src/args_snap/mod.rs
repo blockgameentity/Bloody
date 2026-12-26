@@ -78,6 +78,11 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+/// Whether [`inject`] may put copies into a stream.
+pub(crate) fn rewrites() -> bool {
+    enabled() || !dispatch::filters().is_empty()
+}
+
 /// `streams` with the copies inserted.
 pub(crate) fn inject(device: &Device, streams: Vec<Stream>, frame: u64) -> Vec<Stream> {
     work::record(&streams, frame);

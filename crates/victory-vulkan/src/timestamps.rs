@@ -215,6 +215,12 @@ impl TimestampPool {
         (self.labels.last() == Some(&label)).then(|| self.labels.len() as u32 - 1)
     }
 
+    /// The last recording is not submitted: a reset it held has not run, so the next one clears everything.
+    pub(crate) fn discarded(&mut self) {
+        self.labels.clear();
+        self.dirty = POOL_SLOTS;
+    }
+
     /// Resets the pool at the start of a command buffer and writes the first
     /// mark.
     pub fn reset(&mut self, cb: vk::CommandBuffer) {

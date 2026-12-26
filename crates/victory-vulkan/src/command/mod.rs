@@ -73,6 +73,7 @@ pub fn guard_range_wanted() -> bool {
     pointer_check_enabled() || crate::wg_fold::enabled()
 }
 
+pub mod ahead;
 mod compute;
 mod dynamic;
 mod indirect;

@@ -53,6 +53,9 @@ pub struct Device {
 
 #[path = "handles.rs"]
 mod handles;
+#[cfg(test)]
+#[path = "mock.rs"]
+pub(crate) mod mock;
 
 impl Drop for Device {
     fn drop(&mut self) {

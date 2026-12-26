@@ -38,7 +38,7 @@ pub enum RingQueue {
 
 /// Dedicated pool for parallel `ExecuteCommandLists` stream recording so
 /// multi-list submissions do not contend with shader compilation or DStorage.
-fn recording_pool() -> Option<&'static rayon::ThreadPool> {
+pub(super) fn recording_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism()
@@ -57,7 +57,7 @@ fn recording_pool() -> Option<&'static rayon::ThreadPool> {
 /// One ring slot owns its own `VkCommandPool` and `VkCommandBuffer`, allowing
 /// independent slots to record concurrently on separate threads without
 /// violating Vulkan's external-synchronization contract on `VkCommandPool`.
-struct Slot {
+pub(super) struct Slot {
     pool: vk::CommandPool,
     buffer: vk::CommandBuffer,
     /// The pool is of a queue family without graphics.
@@ -65,7 +65,7 @@ struct Slot {
 }
 
 impl Slot {
-    fn allocate(device: &Device, queue_family: u32, compute_only: bool) -> Result<Slot, String> {
+    pub(super) fn allocate(device: &Device, queue_family: u32, compute_only: bool) -> Result<Slot, String> {
         let info = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
             .queue_family_index(queue_family);
@@ -94,7 +94,13 @@ impl Slot {
         Ok(Slot { pool, buffer, compute_only })
     }
 
-    fn record(
+    /// The buffer goes with its pool. The GPU is done with it.
+    pub(super) fn destroy(&self, device: &Device) {
+        // SAFETY: the buffer came from this pool, which nothing else refers to, on `device`.
+        unsafe { device.device().destroy_command_pool(self.pool, None) };
+    }
+
+    pub(super) fn record(
         &mut self,
         device: &Device,
         record: impl FnOnce(&mut CommandBuffer<'_>) -> Result<(), String>,
@@ -217,6 +223,18 @@ impl Ring {
                 .push(Slot::allocate(&self.device, self.queue_family, compute_only)?);
         }
         Ok(())
+    }
+
+    /// The command buffer at `slot`.
+    #[cfg(test)]
+    pub(super) fn raw(&self, slot: usize) -> vk::CommandBuffer {
+        self.slots[slot].buffer
+    }
+
+    /// `spare`'s command buffer, already recorded, takes the place of `slot`'s, which the GPU is done with
+    /// and which `spare` holds after this (`super::ahead`).
+    pub fn swap(&mut self, slot: usize, spare: &mut super::ahead::Spare) {
+        std::mem::swap(&mut self.slots[slot], &mut spare.slot);
     }
 
     /// Resets `slot`, records into it with `record`, and ends it, so the
@@ -344,12 +362,8 @@ impl Ring {
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        // SAFETY: every buffer in a slot came from that slot's pool, and `Ring`
-        // holds the only reference to each pool; `device` drops after `slots`.
-        unsafe {
-            for slot in self.slots.drain(..) {
-                self.device.device().destroy_command_pool(slot.pool, None);
-            }
+        for slot in self.slots.drain(..) {
+            slot.destroy(&self.device);
         }
     }
 }

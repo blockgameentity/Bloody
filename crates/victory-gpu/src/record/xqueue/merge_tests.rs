@@ -23,6 +23,7 @@ fn pending(lists: usize, offset: u64) -> Pending {
         skin: vec![],
         tile_writes: None,
         stamp_ticket: 0,
+        ahead: None,
     }
 }
 

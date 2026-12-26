@@ -136,6 +136,7 @@ pub(crate) mod desc_trace;
 pub mod framereplay;
 pub mod query;
 pub mod queue;
+mod ahead;
 mod queue_issue;
 mod queue_present;
 // The switch and the device seam of a NaN/Inf range probe

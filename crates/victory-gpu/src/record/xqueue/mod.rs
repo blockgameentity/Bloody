@@ -59,6 +59,8 @@ mod label_join_tests;
 #[cfg(test)]
 mod label_tests;
 #[cfg(test)]
+mod look_ahead_tests;
+#[cfg(test)]
 mod merge_tests;
 #[cfg(test)]
 mod poll_tests;

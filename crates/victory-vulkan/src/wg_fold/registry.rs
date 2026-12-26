@@ -300,6 +300,7 @@ impl Bound {
 pub fn register(base: vk::Pipeline, folded: Pipeline, k: u32, indirect: bool) {
     let handle = folded.handle();
     global().register(base, folded, handle, k, indirect);
+    crate::target_layout::world_changed();
 }
 
 /// Registers a foldable sibling under `VICTORY_WG_FOLD_LAZY=1` without building it yet.
@@ -310,7 +311,9 @@ pub fn register_pending(
     indirect: bool,
     enqueue: impl FnOnce(u64) + Send + Sync + 'static,
 ) -> u64 {
-    global().register_pending(base, k, indirect, Box::new(enqueue))
+    let generation = global().register_pending(base, k, indirect, Box::new(enqueue));
+    crate::target_layout::world_changed();
+    generation
 }
 
 /// Queues `base`'s pending lazy sibling if it has not been queued yet.
@@ -322,7 +325,11 @@ pub fn queue_pending(base: vk::Pipeline) -> bool {
 pub fn finish_pending(base: vk::Pipeline, generation: u64, folded: Pipeline) -> bool {
     let handle = folded.handle();
     match GLOBAL.get() {
-        Some(r) => r.finish_pending(base, generation, folded, handle),
+        Some(r) => {
+            let done = r.finish_pending(base, generation, folded, handle);
+            crate::target_layout::world_changed();
+            done
+        }
         None => {
             drop(folded);
             false

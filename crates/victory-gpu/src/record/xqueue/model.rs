@@ -529,6 +529,43 @@ impl<P> Model<P> {
         None
     }
 
+    /// Shows `f` the submissions [`Model::next`] is expected to hand out after the one of `own` that is
+    /// being issued, in that order, until it answers `false`: the payload, its lane, and whether it is the
+    /// last item of its queue (a later submission may still join that one, [`Model::merge_tail`]). A guess:
+    /// a hold that ends meanwhile, or a new call, can put others in between.
+    pub(crate) fn look_ahead(&mut self, own: QueueId, mut f: impl FnMut(&mut P, QueueLane, bool) -> bool) {
+        let mut turns: VecDeque<(QueueId, usize)> = self.ready.iter().map(|&id| (id, 0)).collect();
+        turns.push_back((own, 0));
+        let mut signalled = smallvec::SmallVec::<[(FenceId, u64); 8]>::new();
+        while let Some((id, mut at)) = turns.pop_front() {
+            loop {
+                let Some(q) = self.queues.get(&id).filter(|q| q.hold.is_none()) else { break };
+                match q.backlog.get(at) {
+                    None => break,
+                    Some(Item::Submit { .. }) => {
+                        let backlog = &mut self.queues.get_mut(&id).expect("just seen").backlog;
+                        let last = at + 1 == backlog.len();
+                        if let Some(Item::Submit { lane, payload, .. }) = backlog.get_mut(at)
+                            && !f(payload, *lane, last)
+                        {
+                            return;
+                        }
+                        turns.push_back((id, at + 1));
+                        break;
+                    }
+                    Some(Item::Run(_)) => {}
+                    Some(&Item::Signal { fence, value }) => signalled.push((fence, value)),
+                    Some(&Item::Wait { fence, value }) => {
+                        if self.resolve(fence, value).is_none() && !signalled.iter().any(|&(f, v)| f == fence && v >= value) {
+                            break;
+                        }
+                    }
+                }
+                at += 1;
+            }
+        }
+    }
+
     /// Whether `queue` has a hold, a backlog or a submission being issued.
     pub fn busy(&self, queue: QueueId) -> bool {
         self.queues.get(&queue).is_some_and(Queue::busy)

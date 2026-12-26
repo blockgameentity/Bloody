@@ -120,7 +120,13 @@ impl Shared {
             compute,
             graphics_timeline,
             compute_timeline,
-            xq: Live::new(holds, crate::queue_issue::issue_released, crate::queue_issue::tell_fence),
+            xq: {
+                let xq = Live::new(holds, crate::queue_issue::issue_released, crate::queue_issue::tell_fence);
+                if crate::ahead::depth() > 1 {
+                    xq.look_ahead_with(crate::ahead::look);
+                }
+                xq
+            },
             device,
         }
     }

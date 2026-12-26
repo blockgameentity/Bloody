@@ -152,6 +152,7 @@ pub fn supersede(old: u64, new: u64) {
     }
     map.insert(old, new);
     ENTRIES.store(map.len(), Relaxed);
+    crate::target_layout::world_changed();
 }
 
 fn forget_redirect(raw: u64) {

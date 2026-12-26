@@ -1805,28 +1805,36 @@ impl Stream {
     /// order so multiple streams can call [`Self::record_with`] in parallel
     /// without racing on global target layout state.
     pub fn plan_layouts(streams: &[Stream]) -> Vec<crate::target_layout::LayoutMap> {
+        crate::target_layout::plan_with(|snapshot| Self::plan_layouts_in(streams, snapshot, true))
+    }
+
+    /// [`Self::plan_layouts`] on top of `snapshot`. `entry`: each list takes what the ones before it left
+    /// ordered; without it the lists are recorded as the serial path records them.
+    pub(crate) fn plan_layouts_in(
+        streams: &[Stream],
+        snapshot: &mut crate::target_layout::LayoutSnapshot<'_>,
+        entry: bool,
+    ) -> Vec<crate::target_layout::LayoutMap> {
         // `VICTORY_BARRIER_ENTRY`: what each list may take as ordered already goes along.
-        let mut tail = (crate::title_barrier::entry::enabled() && crate::barrier_ranges::mode() == crate::barrier_ranges::Mode::Off)
+        let mut tail = (entry && crate::title_barrier::entry::enabled() && crate::barrier_ranges::mode() == crate::barrier_ranges::Mode::Off)
             .then(crate::title_barrier::entry::Tail::default);
-        crate::target_layout::plan_with(|snapshot| {
-            streams
-                .iter()
-                .map(|stream| {
-                    let steps = tail.as_mut().and_then(crate::title_barrier::entry::Tail::list);
-                    let (mut seed, clamp_plan) = stream.trace_layouts(snapshot, tail.as_mut());
-                    let replaced = stream.entry.is_replaced();
-                    if replaced
-                        && let Some(tail) = &mut tail
-                    {
-                        tail.forget();
-                    }
-                    // Reuse the computed clamp plan in `record_with` when this exact stream will be recorded.
-                    let saved_clamp = (!replaced).then(|| Box::new(clamp_plan));
-                    stream.entry.plan_with_clamp(steps, saved_clamp, &mut seed);
-                    seed
-                })
-                .collect()
-        })
+        streams
+            .iter()
+            .map(|stream| {
+                let steps = tail.as_mut().and_then(crate::title_barrier::entry::Tail::list);
+                let (mut seed, clamp_plan) = stream.trace_layouts(snapshot, tail.as_mut());
+                let replaced = stream.entry.is_replaced();
+                if replaced
+                    && let Some(tail) = &mut tail
+                {
+                    tail.forget();
+                }
+                // Reuse the computed clamp plan in `record_with` when this exact stream will be recorded.
+                let saved_clamp = (!replaced).then(|| Box::new(clamp_plan));
+                stream.entry.plan_with_clamp(steps, saved_clamp, &mut seed);
+                seed
+            })
+            .collect()
     }
 
     fn trace_layouts(

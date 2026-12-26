@@ -39,6 +39,8 @@ pub(in crate::device) struct Chosen {
 
 pub use caps::{Caps, CapsMask, Feature, MaskError, apply};
 pub use create::{Device, create};
+#[cfg(test)]
+pub(crate) use create::mock;
 pub use extras::{Extras, binding_report_asked};
 pub use features::{Eds3, Extensions};
 pub use queue::{

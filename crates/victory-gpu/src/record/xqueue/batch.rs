@@ -94,6 +94,7 @@ fn init_merge_max_lists(slot: &AtomicUsize) -> usize {
 /// Whether `next` may join the unissued submission `prev` (see the module doc).
 pub(super) fn mergeable(prev: &Pending, next: &Pending, max_lists: usize) -> bool {
     prev.queue_kind == next.queue_kind
+        && prev.ahead.is_none()
         && prev.writes.is_empty()
         && prev.skin.is_empty()
         && next.skin.is_empty()
@@ -113,7 +114,8 @@ pub(super) fn append_merged(prev: &mut Pending, mut next: Pending) {
 }
 
 pub(super) fn eligible(p: &Pending) -> bool {
-    p.enter_us.is_none()
+    p.ahead.is_none()
+        && p.enter_us.is_none()
         && p.writes.is_empty()
         && p.skin.is_empty()
         && p.tile_writes.is_none()
@@ -178,6 +180,7 @@ mod tests {
             skin: vec![],
             tile_writes: None,
             stamp_ticket: 0,
+            ahead: None,
         }
     }
 

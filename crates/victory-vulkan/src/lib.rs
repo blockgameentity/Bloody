@@ -173,6 +173,8 @@ mod sanitize_tests;
 #[cfg(test)]
 mod stream_opt_tests;
 #[cfg(test)]
+mod stream_plan_cost;
+#[cfg(test)]
 mod suballoc_tests;
 #[cfg(test)]
 mod swapchain_tests;

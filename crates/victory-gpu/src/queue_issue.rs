@@ -44,6 +44,8 @@ pub(crate) struct Pending {
     pub tile_writes: Option<crate::phys::vram_tiles_wait::Writes>,
     /// Newest deferred root-table stamp (`stamp_defer`) its lists need done before it is issued (`0`: none).
     pub stamp_ticket: u64,
+    /// Its lists are recorded ahead, and with that (`VICTORY_ISSUE_AHEAD`); `streams` is empty then.
+    pub ahead: Option<crate::ahead::Marked>,
 }
 
 /// `VICTORY_ISSUE_UNLOCKED` (see `unlocked`).
@@ -70,8 +72,12 @@ static COMPUTE_ORDER: LaneOrder = LaneOrder::new("compute");
 /// Records and submits `t` on its lane, after its cross-lane waits.
 pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) {
     let Ticket { queue, lane, waits, payload, epoch } = t;
-    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket } = payload;
+    let Pending { streams, queue_kind, lists, slices, enter_us, between_us, planned_us, writes, skin, tile_writes, stamp_ticket, ahead } = payload;
     let _issue = crate::critspan::ISSUE.span();
+    let (streams, recorded) = match ahead {
+        Some(ahead) => ahead.take(),
+        None => (streams, None),
+    };
     // Root tables the lists noted for the stamp pool (`VICTORY_STAMP_DEFER`): stamped before the GPU can read them.
     if stamp_ticket != 0 {
         let _join = crate::critspan::ISSUE_STAMP_JOIN.span();
@@ -171,6 +177,7 @@ pub(crate) fn issue(shared: &'static crate::record::Shared, t: Ticket<Pending>) 
     let exec_at = enter_us.map(|_| std::time::Instant::now());
     let executing = crate::counters::time(crate::counters::Stage::Execute);
     crate::phys::vram_tiles_wait::carry(tile_writes);
+    recorder.recorded_ahead(recorded);
     let executed = recorder.execute_streams_with_waits(&streams, &sems);
     crate::phys::vram_tiles_wait::carry(None);
     executing.done();

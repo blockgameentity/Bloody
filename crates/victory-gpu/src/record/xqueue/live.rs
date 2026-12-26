@@ -227,6 +227,10 @@ impl<P> State<P> {
     }
 }
 
+/// Looks at what is queued behind the submission of a queue that the worker is about to issue, under the
+/// model's lock (so it only marks), and answers what to do about it once the lock is let go (`crate::ahead`).
+pub(crate) type Look<P> = fn(&mut Model<P>, &mut Ticket<P>) -> Option<Box<dyn FnOnce()>>;
+
 /// See the module doc. `issue` runs a ticket (and must call [`Live::issued`]);
 /// `tell` tells a fence once the GPU passes a point.
 pub struct Live<P: Send + 'static> {
@@ -244,6 +248,7 @@ pub struct Live<P: Send + 'static> {
     issue: fn(Ticket<P>),
     tell: fn(FenceId, u64, Point),
     started: std::sync::Once,
+    look: std::sync::OnceLock<Look<P>>,
 }
 
 /// Waits for the model's lock are counted (`lock.xqueue.*`) and traced (`VICTORY_CRIT_PATH`).
@@ -272,7 +277,13 @@ impl<P: Send + 'static> Live<P> {
             issue,
             tell,
             started: std::sync::Once::new(),
+            look: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The worker calls `look` with every submission it is about to issue.
+    pub(crate) fn look_ahead_with(&self, look: Look<P>) {
+        let _ = self.look.set(look);
     }
 
     /// Whether `Wait`s may hold.
@@ -461,11 +472,15 @@ impl<P: Send + 'static> Live<P> {
 
     fn worker(&'static self) {
         loop {
+            let mut ahead = None;
             let next = {
                 let mut st = self.st();
                 let mut trimmed = false;
                 loop {
-                    if let Some(n) = st.model.next() {
+                    if let Some(mut n) = st.model.next() {
+                        if let (Some(look), Next::Issue(t)) = (self.look.get(), &mut n) {
+                            ahead = look(&mut st.model, t);
+                        }
                         self.publish(&mut st);
                         picked_up();
                         break n;
@@ -511,6 +526,9 @@ impl<P: Send + 'static> Live<P> {
                 }
             };
             release::WORKER_BUSY.store(true, Relaxed);
+            if let Some(begin) = ahead {
+                begin();
+            }
             match next {
                 Next::Issue(t) => (self.issue)(t),
                 Next::Tell { fence, value, point } => (self.tell)(fence, value, point),
