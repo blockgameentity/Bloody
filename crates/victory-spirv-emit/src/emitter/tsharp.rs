@@ -37,6 +37,7 @@ use victory_spirv::builder::Builder;
 use victory_spirv::module::Id;
 
 use super::memory_guard::VIEW_TAG;
+use super::trans::Glsl;
 use super::tsharp_reads::analyse;
 use super::{Emitter, IMAGE_DIM_MASK, ImageDim, ImageOp, SAMPLED_COUNT};
 use crate::Error;
@@ -44,6 +45,17 @@ use crate::Error;
 /// `VICTORY_TSHARP_FIELDS` (on unless `0`).
 pub(crate) fn tsharp_fields() -> bool {
     std::env::var_os("VICTORY_TSHARP_FIELDS").is_none_or(|v| v != "0")
+}
+
+/// `VICTORY_SAT_FORMS=1` (off, keyed): two saturating shapes NVIDIA's compiler recognises and widens to 64 bits, seven
+/// instructions each in the w2xx machine code, written so that nothing saturates:
+///
+/// - a T#'s "size minus one, 0 for 0" (here, up to four an image): `max(size, 1) - 1`, signed. The same number for every
+///   size below 2^31, which an image query's is;
+/// - a typed view's length plus its base's low two bits (`typed_format.rs`): a plain sum, as the flat guard's reach is at most
+///   `i32::MAX`.
+pub(crate) fn sat_forms() -> bool {
+    std::env::var_os("VICTORY_SAT_FORMS").is_some_and(|v| v == "1")
 }
 
 /// Words 1..=5: the ones rewritten.
@@ -105,7 +117,12 @@ impl Emitter<'_> {
         let [w, h, d, levels] = self.query_shape(b, index, dim_ok, img_dim, zero_i, true);
         let one = b.constant_u32(1);
         let zero_u = b.constant_u32(0);
+        let (glsl_set, signed) = (self.glsl_set, sat_forms());
         let minus_one = |b: &mut Builder, x: Id| {
+            if signed {
+                let some = b.ext_inst(u32_, glsl_set, Glsl::SMax as u32, &[x, one]);
+                return b.isub(u32_, some, one);
+            }
             let none = b.iequal(bool_, x, zero_u);
             let less = b.isub(u32_, x, one);
             b.select(u32_, none, zero_u, less)

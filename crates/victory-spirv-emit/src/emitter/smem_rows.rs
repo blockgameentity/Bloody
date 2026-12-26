@@ -37,6 +37,7 @@ use victory_shader::{ResourceType, RootType};
 use super::Emitter;
 use super::memory_guard::DWORD;
 use super::sampler_pick::literal_values;
+use super::wide_loads::Row;
 
 /// A constant buffer register: 16 bytes.
 const ROW: u32 = 16;
@@ -60,6 +61,17 @@ struct Granule {
 impl Granule {
     fn new(kind: ResourceType, bytes: u32) -> Granule {
         Granule { bytes, pow2: 1 << bytes.trailing_zeros(), cbuffer: kind == ResourceType::Cbv }
+    }
+
+    /// What the start of every element is a multiple of, as far as a wide load asks for it: 16 or 8 bytes.
+    fn row_align(self) -> Option<u32> {
+        match self.pow2 {
+            _ if self.cbuffer => Some(ROW),
+            _ if !super::wide_loads::structs() => None,
+            ROW.. => Some(ROW),
+            8 => Some(8),
+            _ => None,
+        }
     }
 
     /// Per dword of an `n`-dword load, the first dword of the load in the same granule. `residue`: the
@@ -113,14 +125,26 @@ impl Emitter<'_> {
         Some(Granule::leaders(modulus, residue, n))
     }
 
-    /// Where in its row this `n`-dword load of a constant buffer starts, when that is known and the load is worth
-    /// widening (`wide_loads.rs`).
-    pub(super) fn smem_row(&mut self, inst: &Inst, table: Address, at: Option<u32>, n: u8) -> Option<u32> {
+    /// Where in its row this `n`-dword load of a constant buffer (`VICTORY_WIDE_STRUCTS`: or of a structured one)
+    /// starts, when that is known and the load is worth widening (`wide_loads.rs`).
+    pub(super) fn smem_row(&mut self, inst: &Inst, table: Address, at: Option<u32>, n: u8) -> Option<Row> {
         if n == 1 || !self.view_direct() || !self.offsets_unclamped() || !super::wide_loads::enabled() {
             return None;
         }
-        let granule = self.view_granule(table).filter(|g| g.cbuffer)?;
-        self.phase_in(inst, granule, at).map(|(_, residue)| residue)
+        let granule = self.view_granule(table)?;
+        let align = granule.row_align()?;
+        self.phase_in(inst, granule, at).map(|(_, residue)| Row { at: residue % align, align, indexed: false })
+    }
+
+    /// The same for a `buffer_load_dwordxN` at element `index` + `constant` of a structured buffer. The stride the
+    /// index is multiplied by is the stamped one, so the whole address is rounded down, not the base alone.
+    pub(super) fn struct_row(&self, table: Address, constant: u32, n: u8) -> Option<Row> {
+        if n == 1 || !self.view_direct() || !self.offsets_unclamped() || !super::wide_loads::enabled() {
+            return None;
+        }
+        let granule = self.view_granule(table).filter(|g| !g.cbuffer)?;
+        let align = granule.row_align()?;
+        Some(Row { at: (constant & !3) % align, align, indexed: true })
     }
 
     /// The load's offset modulo the granule, or its power of two: `(modulus, residue)`.

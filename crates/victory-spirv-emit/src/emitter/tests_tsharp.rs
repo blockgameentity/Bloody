@@ -415,3 +415,18 @@ fn numeric_const_proof_bails_conservatively() {
     let sload = super::tsharp_reads::analyse(&p).into_iter().find(|l| l.name == "s_load_dwordx8").expect("s_load_dwordx8");
     assert!(!sload.proven_numeric_const && sload.is_tsharp_with(true), "s_load_dwordx8 must stay untouched");
 }
+
+/// `VICTORY_SAT_FORMS`: size minus one, 0 for 0, without the saturating shape: the same fields.
+#[test]
+fn the_fields_are_the_same_without_the_saturating_shape() {
+    let sat = |on: bool, dim, tag, shape| {
+        // SAFETY: nextest runs each test in a process of its own.
+        unsafe { std::env::set_var("VICTORY_SAT_FORMS", if on { "1" } else { "0" }) };
+        run(true, dim, Slot::stamped(TAG, 9 | tag, shape))
+    };
+    for (dim, tag) in [(1u32, 0u32), (2, 2 << 28), (5, 3 << 28), (3, 3 << 28)] {
+        for shape in [[0; 4], [1; 4], [2, 1, 6, 1], [1000, 600, 5, 10], [16384, 16384, 2048, 15], [i32::MAX as u32; 4]] {
+            assert_eq!(sat(true, dim, tag, shape), sat(false, dim, tag, shape), "dim {dim} {shape:?}");
+        }
+    }
+}

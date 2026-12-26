@@ -309,6 +309,17 @@ impl<'a> Emitter<'a> {
         {
             self.bind_bounded_view(b, view, None);
         }
+        // `VICTORY_WIDE_STRUCTS`: dwords of one element, the element known to start on a row.
+        if let (AccessBase::Table(table), Some(_), Some(at)) = (access_base, bounded_view, rel_const)
+            && soffset_add.is_none()
+            && whole_bytes.is_none()
+            && format_span.is_none()
+        {
+            let row = self.struct_row(table, at, n);
+            if let Some(bound) = &mut self.view_bound {
+                bound.row = row;
+            }
+        }
         if let Some(sub) = sub {
             return if storing {
                 self.sub_store(b, inst, sub, (base_u64, offset), reg)

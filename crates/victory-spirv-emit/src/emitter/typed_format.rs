@@ -182,9 +182,14 @@ impl Emitter<'_> {
         let base_u64 = b.select(u64_, fits, aligned, null);
         if let Some(len) = self.bound_for(a.base_u64) {
             let extended = b.iadd(u32_, len, prefix);
-            let overflow = b.ult(bool_, extended, len);
-            let max = b.constant_u32(u32::MAX);
-            let end = b.select(u32_, overflow, max, extended);
+            // A flat guard's reach, at most `i32::MAX`, or 0: the sum never wraps (`VICTORY_SAT_FORMS`).
+            let end = if super::tsharp::sat_forms() && self.guard_flat() && !self.sparse_direct() {
+                extended
+            } else {
+                let overflow = b.ult(bool_, extended, len);
+                let max = b.constant_u32(u32::MAX);
+                b.select(u32_, overflow, max, extended)
+            };
             let zero = b.constant_u32(0);
             let len = b.select(u32_, fits, end, zero);
             self.view_bound = Some(super::view_direct::ViewBound { base: base_u64, len, row: None });

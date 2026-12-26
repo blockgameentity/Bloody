@@ -101,8 +101,8 @@ pub(crate) fn enabled() -> bool {
 pub(crate) struct ViewBound {
     pub base: Id,
     pub len: Id,
-    /// The access is into a constant buffer, and this is its offset modulo 16 (`wide_loads.rs`).
-    pub row: Option<u32>,
+    /// Where the access starts in a row the address is known to be on (`wide_loads.rs`).
+    pub row: Option<super::wide_loads::Row>,
 }
 
 /// Format code field index in `resolve_table_view{_root}`'s returned struct.
