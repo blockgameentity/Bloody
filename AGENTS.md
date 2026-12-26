@@ -878,6 +878,7 @@ It also samples `nvidia-smi dmon` once a second (`<out>/gpu-dmon.txt`) and print
 available, load <= 12, memory pressure (PSI avg10) some <= 1 % and full <= 0.5 %, IO full <= 2 %, swap in + out <= 64 MiB/s and no compiler. It prints
 why it is blocked and exits 3 after `LOAD_WAIT_MIN` (90) minutes. The plain gate lets a run start at 14 GiB, less than a load's own 17-19 GiB, and such runs
 were void with a quiet CPU (w320, w322). Limits: `LOAD_QUIET_*` (listed in `scripts/load-quiet`; a mistyped one exits 2 before any warm). Not with `--now`.
+**`--now` skips the quiet gate but not the memory** (2026-12-26): it waits for 14 GiB available too. w369 started at 12.7 GiB beside an 11 GiB analysis outside `scripts/heavy`, and the kernel ran out of memory on the whole machine: run `victory-soak --critpath` and every other analysis through `scripts/heavy` as well.
 `LOAD_VOID_OTHERS_PCT` (20) and `LOAD_VOID_RECLAIM` (5000) move the two whole-run VOID limits. Fixtures (no load, no lock): `scripts/load-quiet-test.sh`.
 **True GPU frame time:** the default `VICTORY_GPU_TIMESTAMPS=1` writes one `ALL_COMMANDS` timestamp at every pipeline bind. That is not a
 drain (corrected 2026-12-26): later commands do not wait for it, and it costs ~0-0.3 ms a frame in all (matched windows of w308/w309
