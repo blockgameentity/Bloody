@@ -32,6 +32,9 @@ use crate::skin_alloc::Writer;
 
 use super::{This, attachment, skin_inputs, texels};
 
+#[path = "graph_sample.rs"]
+mod graph_sample;
+
 /// Set in a tagged copy's `note`.
 const NOTE: u64 = 1 << 60;
 const OTHER_NOTES: u64 = 0b11 << 61;
@@ -88,6 +91,7 @@ struct Skin {
 }
 
 struct Sample {
+    graph: Vec<skin_inputs::Part>,
     skin: Option<Skin>,
     chunk: Arc<Chunk>,
     color: Option<Plane>,
@@ -101,6 +105,7 @@ struct Sample {
 
 /// A sample read back.
 struct Seen {
+    graph: Vec<u8>,
     skin: Option<(Skin, Vec<u8>, Vec<u8>)>,
     color: Option<(Plane, Vec<[f32; 4]>)>,
     depth: Option<(Plane, Vec<[f32; 4]>)>,
@@ -236,7 +241,7 @@ pub(super) fn after_draw(this: This, push: fn(This, Command)) {
         if let Some(s) = skin.as_mut() {
             s.offset += base;
         }
-        Sample { skin: skin.clone(), chunk, color, depth, first: draws == 1, draw, label, tables }
+        Sample { graph: Vec::new(), skin: skin.clone(), chunk, color, depth, first: draws == 1, draw, label, tables }
     };
     let Some((id, chunk, base)) = keep(queue, tag, sample) else { return };
     let buffer = chunk.staging().buffer();
@@ -280,8 +285,12 @@ pub(super) fn after_dispatch(this: This, push: fn(This, Command)) {
     if !enabled() || !open(&mut STATE.lock(), crate::frame::current()) {
         return;
     }
+    if let Some((hash, parts)) = skin_inputs::graph_capture(this) {
+        graph_sample::record(this, push, hash, parts);
+        return;
+    }
     let Some((writer, start)) = crate::skin_alloc::dispatched(this as usize) else { return };
-    let (Some(queue), Some((src, src_offset, room)), Some((job, job_offset, _))) =
+    let (Some(queue), Some((src, src_offset, room)), Some((job, job_offset, job_room))) =
         (crate::record::shared(), crate::resource::device_span(start), crate::resource::device_span(writer.inputs[2] + 0x30))
     else {
         return;
@@ -294,10 +303,11 @@ pub(super) fn after_dispatch(this: This, push: fn(This, Command)) {
         inputs.clear();
         tag = bytes.next_multiple_of(16);
     }
-    if positions > room || tag + 16 > CHUNK {
+    if job_room < 16 || positions > room || tag + 16 > CHUNK {
         return;
     }
     let sample = |chunk, base| Sample {
+        graph: Vec::new(),
         skin: Some(Skin { writer, start, offset: base, bytes, dispatched: true, inputs: inputs.clone() }),
         chunk,
         color: None,
@@ -363,7 +373,8 @@ pub(super) fn completed(compute: bool, done: u64) {
             let inputs = skin_inputs::file(&k.inputs, all, k.offset);
             (k, bytes, inputs)
         });
-        let seen = Seen { skin, color: s.color.map(read), depth: s.depth.map(read), first: s.first, draw: s.draw, label: s.label, tables: s.tables };
+        let graph = skin_inputs::file(&s.graph, all, 0);
+        let seen = Seen { graph, skin, color: s.color.map(read), depth: s.depth.map(read), first: s.first, draw: s.draw, label: s.label, tables: s.tables };
         st.seen.push((frame, order, seen));
     }
     // Lists recorded in the window have gone out two frames later, or never will.
@@ -379,6 +390,13 @@ pub(super) fn completed(compute: bool, done: u64) {
     for group in seen.chunk_by(|a, b| a.0 == b.0) {
         let path = dir.join(format!("coverage-f{}.txt", group[0].0));
         for (frame, order, s) in group {
+            if !s.graph.is_empty() {
+                let at = dir.join("graph");
+                let _ = std::fs::create_dir_all(&at);
+                if let Err(e) = std::fs::write(at.join(format!("f{frame}-{order}-{}.in", s.label)), &s.graph) {
+                    tracing::warn!("face graph dump: {e}");
+                }
+            }
             if let Some((k, bytes, inputs)) = &s.skin {
                 let at = dir.join("skin");
                 let _ = std::fs::create_dir_all(&at);
@@ -532,6 +550,7 @@ mod tests {
         let fmt = texels::classify(97).expect("RGBA16F");
         let p = Plane { image: 7, bits: 97, fmt, size: (2560, 1440), offset: 0, stride: 8 };
         Seen {
+            graph: Vec::new(),
             skin: None,
             color: Some((p, (0..CELLS).map(|i| [value(i); 4]).collect())),
             depth: None,

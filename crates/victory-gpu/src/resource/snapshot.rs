@@ -105,3 +105,36 @@ mod tests {
         assert!(super::imported_spans(a, a + 5 * len).is_empty(), "retired");
     }
 }
+
+/// Resolve a capture read only if the live backing still agrees with the stamped device address.
+/// Never import or touch the title pages here. A shadow may have made them inaccessible.
+pub(crate) fn stamped_span(host: u64, device: u64) -> Option<(u64, u64, u64)> {
+    use crate::phys::vram_tiles;
+    if device == 0 {
+        return None;
+    }
+    if vram_tiles::is_window_bda(device) {
+        let room = vram_tiles::device_room(host)?;
+        let (buffer, offset) = vram_tiles::sparse_place_for(host, room)?;
+        return vram_tiles::covers_view(host, device, room).then_some((buffer, offset, room));
+    }
+    if let Some((r, &(buffer, base))) = super::MIRRORS.read().get_key_value(&host) {
+        let delta = host - r.start;
+        return (base.checked_add(delta)? == device).then_some((buffer, delta, r.end - host));
+    }
+    let imports = super::IMPORTS.read();
+    let (r, &(buffer, base, offset)) = imports.get_key_value(&host)?;
+    let delta = host - r.start;
+    (base.checked_add(delta)? == device).then_some((buffer, offset.checked_add(delta)?, r.end - host))
+}
+
+#[test]
+fn capture_requires_the_stamped_backing_and_stops_at_its_end() {
+    let _serial = crate::test_serial::lock();
+    let host = 0x7b17_8000_0000;
+    super::devmem_publish(host, 0x3000, 7, 0x34560000, 0x40);
+    assert_eq!(stamped_span(host + 0x200, 0x34560200), Some((7, 0x240, 0x2e00)));
+    assert_eq!(stamped_span(host + 0x200, 0x34560000), None);
+    super::devmem_retract(host, 0x3000, true);
+    assert_eq!(stamped_span(host + 0x200, 0x34560200), None);
+}

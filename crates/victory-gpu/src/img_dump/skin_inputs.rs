@@ -7,8 +7,16 @@
 //! a run of parts: name (16 bytes, zero padded), title address (u64), length (u64), the GPU's bytes, the
 //! CPU's bytes. Names: `t0`/`t1` the root tables, `cb` the job constants, `heap.*` a resource-heap slot,
 //! `palette`, `remap`, `mesh`, `t0+<off>` and `t1+<off>` the other views, from their first byte.
+//! `gpu.<off>` parts hold only the stamped GPU view at the selected head offset.
+//! Their CPU halves are zero padding.
 
 use crate::skin_alloc::Writer;
+
+#[path = "skin_stamped.rs"]
+mod stamped;
+#[path = "face_graph.rs"]
+mod graph;
+pub(super) use graph::capture as graph_capture;
 
 /// A part this large shows every head's whole input; nothing here is larger but the mesh pool.
 const VIEW_BYTES: u64 = 64 << 10;
@@ -28,7 +36,7 @@ pub(super) struct Part {
 
 impl Part {
     pub fn len(&self) -> u64 {
-        self.cpu.len() as u64
+        if self.cpu.is_empty() { self.pieces.iter().map(|p| p.2).sum() } else { self.cpu.len() as u64 }
     }
 }
 
@@ -92,12 +100,31 @@ pub(super) fn of(writer: &Writer) -> Vec<Part> {
     }
     for (table, name, slots) in [(t0, "t0", &[0x0u64, 0xa0, 0xc0, 0x120][..]), (t1, "t1", &[0x0, 0x60, 0xa0, 0x120][..])] {
         for &slot in slots {
+            if name == "t1" && matches!(slot, 0 | 0x60) && writer.hash == "043bea6c" {
+                continue;
+            }
             if let Some((at, full)) = host(table + slot) {
                 out.extend(part(format!("{name}+{slot:x}"), at, full.min(VIEW_BYTES)));
             }
         }
     }
+    if writer.hash == "043bea6c"
+        && let Some(control) = out.iter().find(|p| p.name == "t1+120" && p.cpu.len() >= 16)
+        && let Some(table) = out.iter().find(|p| p.name == "t1")
+    {
+        let Some((start, len)) = head_record(&control.cpu) else { return out };
+        let selected = [0, 0x60].map(|slot| stamped::view(&table.cpu, slot, start, len));
+        out.extend(selected.into_iter().flatten());
+    }
     out
+}
+
+/// 043bea6c loads s[8:11] at PC 0xb0c. Both ping-pong buffers start their
+/// reads at s8, with the position array another 28 bytes on (0xb9c..0xc44).
+/// s9 and s10 are the normals offset and the entire record length.
+fn head_record(control: &[u8]) -> Option<(u64, u64)> {
+    let (start, pos_end, len, active) = (word(control, 0), word(control, 1), word(control, 2), word(control, 3));
+    (active != 0 && pos_end >= 28 && len >= pos_end).then_some((start, len.min(96 << 10)))
 }
 
 /// Lays the parts out from `from` on; the end of the last.
@@ -121,7 +148,11 @@ pub(super) fn file(parts: &[Part], all: &[u8], base: u64) -> Vec<u8> {
         out.extend(p.address.to_le_bytes());
         out.extend(p.len().to_le_bytes());
         out.extend(&all[(base + p.at) as usize..(base + p.at + p.len()) as usize]);
-        out.extend(&p.cpu);
+        if p.cpu.is_empty() {
+            out.resize(out.len() + p.len() as usize, 0);
+        } else {
+            out.extend(&p.cpu);
+        }
     }
     out
 }
@@ -129,6 +160,17 @@ pub(super) fn file(parts: &[Part], all: &[u8], base: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_varies_between_heads_of_the_same_size() {
+        for start in [0u32, 0x13984, 0x2c328, 0x84978] {
+            let b = [start, 0xd10c, 0x13984, 1].map(u32::to_le_bytes).concat();
+            assert_eq!(head_record(&b), Some((u64::from(start), 0x13984)));
+            assert_eq!(head_record(&b[..12]), None);
+        }
+        let invalid = [0u32, 0xd10c, 16, 1].map(u32::to_le_bytes).concat();
+        assert_eq!(head_record(&invalid), None);
+    }
 
     #[test]
     fn a_file_holds_what_the_gpu_and_the_cpu_had() {

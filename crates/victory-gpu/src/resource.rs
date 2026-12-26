@@ -357,7 +357,7 @@ mod overlay;
 pub(crate) mod title_stamp;
 #[path = "resource/import_heal.rs"]
 mod import_heal;
-pub(crate) use snapshot::{ImportRange, import_ranges, imported_spans, read_mirror};
+pub(crate) use snapshot::{ImportRange, import_ranges, imported_spans, read_mirror, stamped_span};
 
 #[cfg(test)]
 mod translation_tests {
