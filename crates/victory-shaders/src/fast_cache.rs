@@ -78,7 +78,7 @@ const PROBE_VARS: &[&str] = &[
     "VICTORY_LDS_BARRIER_UNIFORM",
     "VICTORY_LDS_TILE_LOOP", // Synchronize split-wave tile production and reuse in uniform loops.
     "VICTORY_LANE_EXACT_WAVES",
-    // `1`: the exact plan enters a region skipped by a far jump too (`victory_shader::structure::far_skip`).
+    // Default on, `0` off: the exact plan enters a region skipped by a far jump too (`victory_shader::structure::far_skip`).
     "VICTORY_LANE_EXACT_FAR",
     "VICTORY_CLASS_CONST",
     "VICTORY_READFIRST_PURE",

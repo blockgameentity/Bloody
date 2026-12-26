@@ -220,7 +220,7 @@ const KEYED: &[&str] = &[
     "VICTORY_LDS_BARRIER_UNIFORM",
     "VICTORY_LDS_TILE_LOOP", // Synchronize split-wave tile production and reuse in uniform loops.
     "VICTORY_LANE_EXACT_WAVES",
-    // `1`: the exact plan enters a region skipped by a far jump too (`victory_shader::structure::far_skip`).
+    // Default on, `0` off: the exact plan enters a region skipped by a far jump too (`victory_shader::structure::far_skip`).
     "VICTORY_LANE_EXACT_FAR",
     // `0`: a mesh position that is not finite is exported as is, not as NaN (`emitter/mesh_cull.rs`); `w`: also `|w|` < eps.
     "VICTORY_MESH_CULL",

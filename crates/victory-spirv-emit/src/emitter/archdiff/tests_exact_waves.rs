@@ -202,3 +202,51 @@ fn the_far_skip_shadow_writers_get_their_exchanges() {
         assert!(on.0 > off.0, "{}: {off:?} -> {on:?}", e.hash);
     }
 }
+
+/// Which programs of the archive have a far skip at all: 12, all compute. The two shadow writers above
+/// change with the switch; the modules of the other ten (sun-shadow ray traces, `ScreenProbes_ActivateProbes*`)
+/// are the same bytes with it on and off at host wave 32 (`switch_census`, 2026-12-26, 46 minutes). A new hash
+/// here needs that census.
+#[test]
+#[ignore = "needs shaders.rpf (ARCHDIFF_ARCHIVE); raises every program of the archive"]
+fn twelve_programs_have_a_far_skip() {
+    use rayon::prelude::*;
+    let data = super::archive::open().expect("shaders.rpf");
+    // SAFETY: nextest runs each test in its own process; nothing else runs yet.
+    unsafe { std::env::set_var("VICTORY_LANE_EXACT_FAR", "1") };
+    let mut found = Vec::new();
+    for stage in ["cs", "ms", "ps"] {
+        // SAFETY: as above; no thread of the pool is at work between the stages.
+        unsafe { std::env::set_var("ARCHDIFF_STAGE", stage) };
+        let programs = super::archive::compute(&data, "", usize::MAX);
+        let refused = std::sync::atomic::AtomicUsize::new(0);
+        let of_stage: Vec<String> = programs
+            .par_iter()
+            .filter(|e| {
+                // Quick: a far jump needs an s_setpc_b64.
+                let code = &e.program.patched_code();
+                let Ok(list) = victory_shader::gfx10::decode(code) else { return false };
+                if !list.iter().any(|i| i.name() == Some("s_setpc_b64")) {
+                    return false;
+                }
+                let Ok(p) = victory_shader::ir::build(code, e.program.wave64, e.program.vgprs) else {
+                    refused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                };
+                (0..p.blocks.len()).any(|b| victory_shader::structure::far_skip(&p, b))
+            })
+            .map(|e| format!("{} {}", e.hash, e.name))
+            .collect();
+        println!("{stage}: {} programs, {} with s_setpc_b64 not raised, far skips: {of_stage:#?}", programs.len(), refused.into_inner());
+        found.extend(of_stage);
+    }
+    let mut hashes: Vec<&str> = found.iter().map(|f| &f[..16]).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    let known = [
+        "01fbb3f4b811bd5a", "02765e480405d562", "219a73b6ce4f6867", "761c7957143f6f0b", "80bde45d873a79e8",
+        "829515e749b6503e", "8475309fd8526dfe", "9165341cb537f107", "99cd92ef58f6455d", "9a3f5047a15d35db",
+        "e11d3e414f4b6a6b", "f9d436d77e220f3f",
+    ];
+    assert_eq!(hashes, known);
+}

@@ -185,10 +185,10 @@ pub fn mask_skip(p: &Program, b: usize) -> bool {
             .any(|k| k.offset > from && k.offset < to && matches!(k.exit, Exit::End | Exit::Indirect))
 }
 
-/// `VICTORY_LANE_EXACT_FAR=1` (keyed; off by default until measured): [`far_skip`] regions are
+/// `VICTORY_LANE_EXACT_FAR` (keyed; default on since 2026-12-26, `=0` off): [`far_skip`] regions are
 /// entered by every lane of the exact plan, as [`mask_skip`] ones are.
 fn far_skips() -> bool {
-    std::env::var_os("VICTORY_LANE_EXACT_FAR").is_some_and(|v| v == "1")
+    std::env::var_os("VICTORY_LANE_EXACT_FAR").is_none_or(|v| v != "0")
 }
 
 /// [`mask_skip`] where the skip's target is out of a branch's reach (over 128 KiB): the compiler

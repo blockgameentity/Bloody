@@ -314,9 +314,9 @@ fn a_far_skip_is_entered_by_every_lane_behind_its_switch() {
     };
     assert_eq!(p.blocks[1].exit, Exit::Jump(3));
     // SAFETY: nextest runs each test in its own process; this one is single-threaded.
-    unsafe { std::env::remove_var("VICTORY_LANE_EXACT_FAR") };
+    unsafe { std::env::set_var("VICTORY_LANE_EXACT_FAR", "0") };
     assert_eq!(entered(), (false, false), "off: each lane takes the branch on its own");
     // SAFETY: as above.
-    unsafe { std::env::set_var("VICTORY_LANE_EXACT_FAR", "1") };
+    unsafe { std::env::remove_var("VICTORY_LANE_EXACT_FAR") };
     assert_eq!(entered(), (true, true), "entered by all, the write under its lane guard");
 }
