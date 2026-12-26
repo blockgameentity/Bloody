@@ -40,7 +40,8 @@ enum Phase {
 
 struct Book {
     phase: Phase,
-    range: (u64, u64),
+    /// The ranges on their way.
+    ranges: Vec<(u64, u64)>,
     /// Submissions past the seal and not issued yet, by number.
     issuing: Vec<u64>,
     next: u64,
@@ -63,14 +64,14 @@ static TOO_LATE: AtomicU64 = AtomicU64::new(0);
 
 impl Gate {
     const fn new() -> Gate {
-        Gate { book: Mutex::new(Book { phase: Phase::Open, range: (0, 0), issuing: Vec::new(), next: 0, before: 0 }), changed: Condvar::new() }
+        Gate { book: Mutex::new(Book { phase: Phase::Open, ranges: Vec::new(), issuing: Vec::new(), next: 0, before: 0 }), changed: Condvar::new() }
     }
 
     fn enter(&self, names: impl Fn(u64, u64) -> bool, hold: Duration, late: Duration) -> u64 {
         let mut b = self.book.lock();
         let began = Instant::now();
         let mut waited = false;
-        while matches!(b.phase, Phase::Closed | Phase::Committed) && names(b.range.0, b.range.1) {
+        while matches!(b.phase, Phase::Closed | Phase::Committed) && b.ranges.iter().any(|r| names(r.0, r.1)) {
             waited = true;
             let limit = if b.phase == Phase::Closed { hold } else { late };
             if !self.changed.wait_until(&mut b, began + limit).timed_out() {
@@ -106,10 +107,10 @@ impl Gate {
         }
     }
 
-    fn close(&self, start: u64, end: u64) {
+    fn close(&self, ranges: &[(u64, u64)]) {
         let mut b = self.book.lock();
-        debug_assert_eq!(b.phase, Phase::Open, "one creation at a time");
-        (b.phase, b.range) = (Phase::Closed, (start, end));
+        debug_assert_eq!(b.phase, Phase::Open, "one move at a time");
+        (b.phase, b.ranges) = (Phase::Closed, ranges.to_vec());
         b.before = b.next;
     }
 
@@ -124,6 +125,10 @@ impl Gate {
             }
         }
         b.phase == Phase::Closed && !b.issuing.iter().any(|i| *i <= before)
+    }
+
+    fn holds(&self) -> bool {
+        self.book.lock().phase == Phase::Closed
     }
 
     fn commit(&self) -> bool {
@@ -155,13 +160,13 @@ pub(crate) fn enter(names: impl Fn(u64, u64) -> bool) -> Issuing {
     Issuing(GATE.enter(names, HOLD, LATE))
 }
 
-/// The range is sealed until this is dropped.
+/// The ranges are sealed until this is dropped.
 pub(super) struct Sealed(());
 
-/// Seals `[start, end)`; the shadow worker makes one shadow at a time.
-pub(super) fn close(start: u64, end: u64) -> Sealed {
+/// Seals every `[start, end)` of `ranges`; the shadow worker makes one move at a time.
+pub(super) fn close(ranges: &[(u64, u64)]) -> Sealed {
     CLOSED.fetch_add(1, Relaxed);
-    GATE.close(start, end);
+    GATE.close(ranges);
     Sealed(())
 }
 
@@ -171,6 +176,11 @@ pub(super) fn drained() -> bool {
 }
 
 impl Sealed {
+    /// Whether no submission gave up waiting so far.
+    pub(super) fn holds(&self) -> bool {
+        GATE.holds()
+    }
+
     /// `false`: a submission went on meanwhile, the copy may miss its bytes.
     pub(super) fn commit(&self) -> bool {
         GATE.commit()

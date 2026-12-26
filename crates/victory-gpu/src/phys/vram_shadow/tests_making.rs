@@ -1,0 +1,163 @@
+//! Several ranges through one move, beside submissions that write them. The members are stand-ins; the seal and the order of steps are the real ones.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+
+use super::*;
+
+/// A range of one word: its host copy, its copy in VRAM, and whether lists are turned to the latter.
+struct Word {
+    at: u64,
+    gate: Mutex<State>,
+    host: AtomicU64,
+    vram: AtomicU64,
+    known: AtomicBool,
+    aborted: AtomicBool,
+    fails: bool,
+    made: AtomicBool,
+}
+
+const LEN: u64 = 0x1000;
+
+impl Word {
+    fn new(i: u64) -> Word {
+        Word { at: 0x6c00_0000_0000 + i * 0x10_0000, gate: Mutex::new(State::Creating), host: 100.into(), vram: 0.into(), known: false.into(), aborted: false.into(), fails: false, made: false.into() }
+    }
+
+    fn write(&self) {
+        let at = self.at + 64;
+        let _issuing = seal::enter(|s, e| s <= at && at < e);
+        // The repair at issue: to the shadow if its address is known.
+        let to = if self.known.load(SeqCst) { &self.vram } else { &self.host };
+        std::thread::yield_now();
+        to.fetch_add(1, SeqCst);
+    }
+
+    /// What the title finds in the range now.
+    fn truth(&self) -> u64 {
+        if *self.gate.lock() == State::Live { self.vram.load(SeqCst) } else { self.host.load(SeqCst) }
+    }
+}
+
+impl Member for Word {
+    fn gate(&self) -> &Mutex<State> {
+        &self.gate
+    }
+
+    fn range(&self) -> (u64, u64) {
+        (self.at, self.at + LEN)
+    }
+
+    fn aborted(&self) -> bool {
+        self.aborted.load(SeqCst)
+    }
+
+    fn fill(&self) -> Result<(), Why> {
+        assert!(self.gate.try_lock().is_none(), "a loader must wait from here on");
+        if self.fails {
+            return Err(Why::Slow);
+        }
+        self.vram.store(self.host.load(SeqCst), SeqCst);
+        std::thread::sleep(Duration::from_micros(200));
+        Ok(())
+    }
+
+    fn go_live(&self) -> Result<(), Why> {
+        assert!(self.gate.try_lock().is_none());
+        if self.aborted() { Err(Why::Aborted) } else { Ok(()) }
+    }
+
+    fn give_up(&self, gate: &mut State, why: Why) -> Why {
+        *gate = State::Gone;
+        why
+    }
+
+    fn publish(&self) {
+        assert!(self.gate.try_lock().is_some(), "no gate is held while the import table is waited for");
+        self.known.store(true, SeqCst);
+    }
+
+    fn made(&self) {
+        self.made.store(true, SeqCst);
+    }
+}
+
+/// The GPU wait: the backlog, the seal, the lanes. The gates are open meanwhile.
+fn idle(gates: &mut [MutexGuard<'_, State>], seal: &mut dyn FnMut() -> bool) -> bool {
+    std::thread::sleep(Duration::from_millis(1));
+    super::super::gpu_wait::tests::with_open(gates, seal) && {
+        std::thread::sleep(Duration::from_millis(1));
+        true
+    }
+}
+
+/// `words` moved beside four threads that write them; every write must be in the copy that counts afterwards.
+fn beside_writers(words: &[Word], sealed: bool) -> (Settled, bool) {
+    let (stop, written) = (AtomicBool::new(false), words.iter().map(|_| AtomicU64::new(100)).collect::<Vec<_>>());
+    let done = std::thread::scope(|s| {
+        for t in 0..4usize {
+            let (stop, written) = (&stop, &written);
+            s.spawn(move || {
+                let mut i = t;
+                while !stop.load(SeqCst) {
+                    i = (i * 5 + 3) % words.len();
+                    words[i].write();
+                    written[i].fetch_add(1, SeqCst);
+                    i += t;
+                }
+            });
+        }
+        let done = settle(words, sealed, idle);
+        std::thread::sleep(Duration::from_millis(1));
+        stop.store(true, SeqCst);
+        done
+    });
+    let whole = words.iter().zip(&written).all(|(w, n)| w.truth() == n.load(SeqCst));
+    (done, whole)
+}
+
+#[test]
+fn no_write_is_lost_while_several_ranges_move_behind_one_wait() {
+    let _serial = crate::test_serial::lock();
+    for round in 0..20 {
+        let mut words: Vec<Word> = (0..7).map(Word::new).collect();
+        words[2].fails = true;
+        words[4].aborted = AtomicBool::new(true);
+        let (done, whole) = beside_writers(&words, true);
+        assert!(!done.broke && whole, "round {round}");
+        for (i, (w, r)) in words.iter().zip(&done.results).enumerate() {
+            let made = i != 2 && i != 4;
+            assert_eq!((r.is_ok(), w.known.load(SeqCst), w.made.load(SeqCst)), (made, made, made), "member {i}");
+        }
+        assert!(matches!((&done.results[2], &done.results[4]), (Err(Why::Slow), Err(Why::Aborted))));
+    }
+    // The model sees the hole that the seal closes.
+    assert!((0..40).any(|_| !beside_writers(&(0..7).map(Word::new).collect::<Vec<_>>(), false).1));
+}
+
+#[test]
+fn a_broken_seal_leaves_every_member_where_it_was() {
+    let _serial = crate::test_serial::lock();
+    let words: Vec<Word> = (0..3).map(Word::new).collect();
+    let done = std::thread::scope(|s| {
+        settle(&words, true, |gates, seal| {
+            let ok = idle(gates, seal);
+            // The GPU waits for a point that only the held submission makes.
+            s.spawn(|| words[1].write()).join().unwrap();
+            ok
+        })
+    });
+    assert!(done.broke && done.results.iter().all(|r| matches!(r, Err(Why::Aborted))));
+    assert_eq!(words.iter().map(Word::truth).collect::<Vec<_>>(), [100, 101, 100]);
+    assert!(words.iter().all(|w| !w.known.load(SeqCst) && *w.gate.lock() == State::Gone));
+}
+
+#[test]
+fn a_gpu_that_does_not_idle_gives_all_back() {
+    let words: Vec<Word> = (0..3).map(Word::new).collect();
+    let done = settle(&words, false, |_, seal| {
+        assert!(seal());
+        false
+    });
+    assert!(!done.broke && done.results.iter().all(|r| matches!(r, Err(Why::Device(_)))));
+    assert!(words.iter().all(|w| *w.gate.lock() == State::Gone));
+}

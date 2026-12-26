@@ -81,9 +81,17 @@ fn ungated() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_UNGATED_WAIT").map_or(true, |v| v.trim() != "0"))
 }
 
-/// [`idle`] for a creation, with its gate open meanwhile. `false`: not idle in time. The caller looks at `Life` again after it, as it did.
-pub(super) fn idle_ungated(gate: &mut MutexGuard<'_, State>, seal: impl FnOnce() -> bool) -> bool {
-    timed(0, || wait_open(gate, ungated(), || idle_after(seal)))
+/// [`idle`] for one move, with the gates of its members open meanwhile. `false`: not idle in time. The caller looks at each `Life` again after it.
+pub(super) fn idle_ungated(gates: &mut [MutexGuard<'_, State>], seal: &mut dyn FnMut() -> bool) -> bool {
+    timed(0, || wait_all_open(gates, ungated(), &mut || idle_after(&mut *seal)))
+}
+
+/// [`wait_open`] over several gates. Nobody else holds two of them, so the order they are taken in again does not matter.
+fn wait_all_open(gates: &mut [MutexGuard<'_, State>], open: bool, wait: &mut dyn FnMut() -> bool) -> bool {
+    match gates.split_first_mut() {
+        Some((gate, rest)) => wait_open(gate, open, || wait_all_open(rest, open, wait)),
+        None => wait(),
+    }
 }
 
 /// `wait` with `gate` open (`open`) or held. The state is the creator's own: nobody else moves a shadow out of `Creating`.
@@ -103,9 +111,14 @@ pub(super) fn counts(out: &mut Vec<(String, u64)>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use parking_lot::Mutex;
+
+    /// `wait` with every gate open.
+    pub(in super::super) fn with_open(gates: &mut [MutexGuard<'_, State>], wait: &mut dyn FnMut() -> bool) -> bool {
+        wait_all_open(gates, true, wait)
+    }
 
     /// What a loader thread that asks during the wait finds, and whether it had to wait for the creation.
     fn loader_during_wait(open: bool) -> Option<State> {

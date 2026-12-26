@@ -13,21 +13,21 @@
 use std::any::Any;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::Mutex;
-use victory_devmem::park::Fault;
 
-use super::coherence::{Cause, State, may_create, poison_bytes, readback_bytes};
+use super::coherence::{Cause, State, may_create};
 use super::edge::{self, Outcome};
 use super::device::{Buf, Seg, put_bytes, read_seg, segments, with_bytes};
-use super::home::{Life, finish_aborted};
+use super::home::Life;
 use super::large_move::Step;
+use super::making::{bail, settle};
 use super::plan::Plan;
 use super::watch::{self, Phase};
 use super::{gpu_wait, standing};
 use super::{
-    C_BACKING_UPLOADS, C_BYTES_UP, C_CREATED, C_EDGE_CHECKS, C_FAILED, C_REFUSED, C_REFUSED_CPU, C_SMALL_CREATED, MIN_PAGES, NEXT_ID, PUBLISHED, REG,
+    C_BACKING_UPLOADS, C_BYTES_UP, C_EDGE_CHECKS, C_REFUSED, C_REFUSED_CPU, MIN_PAGES, NEXT_ID, PUBLISHED, REG,
     budget, max_bytes, min_bytes, publish, register_counters, ripe,
 };
 use crate::phys::vram_host::protect;
@@ -118,29 +118,8 @@ pub(super) fn write_host(segs: &[Seg], off: u64, bytes: &[u8]) -> Option<()> {
 
 // ---- creation ----
 
-fn refuse(why: Why) -> Result<(), Why> {
+fn refuse(why: Why) -> Result<Arc<Shadow>, Why> {
     C_REFUSED.fetch_add(1, Relaxed);
-    Err(why)
-}
-
-/// How long the copy into VRAM may take (`VICTORY_VRAM_SHADOW_FILL_MS`, default 4000): the gate is held, and
-/// a touch no longer waits for it, but a creation that cannot finish is not worth the GPU idle waits it costs.
-fn fill_limit() -> Duration {
-    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    Duration::from_millis(*V.get_or_init(|| std::env::var("VICTORY_VRAM_SHADOW_FILL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4000)))
-}
-
-/// The creation was overtaken (or failed) with the pages trapped: opens them, leaves the books, returns `why`.
-fn bail(sh: &Arc<Shadow>, gate: &mut State, why: Why) -> Result<(), Why> {
-    *gate = State::Gone;
-    finish_aborted(sh);
-    if matches!(why, Why::Slow | Why::Device(_)) {
-        C_FAILED.fetch_add(1, Relaxed);
-    }
-    if matches!(why, Why::Slow) {
-        // A copy that cannot finish in time will not next time either; a GPU that was busy may be idle then.
-        REG.lock().banned.add(sh.plan.start, sh.plan.end, super::bans::Kind::Hard, super::bans::now_ms());
-    }
     Err(why)
 }
 
@@ -185,7 +164,9 @@ pub(super) fn obstructed(start: u64, len: u64, wide: bool) -> bool {
     banned || full || !PUBLISHED.load().overlapping(start, len).is_empty() || standing::would_block(&plan) || super::screen::would_ban(start, len, plan.is_small()) || super::tiled::stays(&plan)
 }
 
-pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
+/// The first half of a creation: every check, the buffer, the books, and the pages trapped. The bytes are where they were; `settle` moves them.
+/// The gate is open in between: whoever takes it finds `Creating` and goes on, as during the GPU wait (`gpu_wait.rs`).
+pub(super) fn prepare(start: u64, len: u64, by: By) -> Result<Arc<Shadow>, Why> {
     register_counters();
     let plan = plan_for(start, len, by).map_err(Why::Plan)?;
     {
@@ -252,152 +233,27 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
     mark.phase(Phase::Protect);
     let (lo, n) = plan.interior();
     if n > 0 && let Err(e) = sh.hold.arm(|| protect(&[(lo, n)])) {
-        return bail(&sh, &mut gate, Why::Device(e));
+        return Err(bail(&sh, &mut gate, Why::Device(e)));
     }
     // From here a CPU touch of a trapped page aborts the creation (`home.rs`): every step looks.
     if sh.life.is_aborted() {
-        return bail(&sh, &mut gate, Why::Aborted);
+        return Err(bail(&sh, &mut gate, Why::Aborted));
     }
-    mark.phase(Phase::GpuWait);
-    // Until this is dropped no list that names the range is issued (`seal.rs`).
-    let mut seal = None;
-    let watched = plan.is_small() || super::counters::watches_medium(len);
-    let sealed = super::large_move::sealed(start, len) || watched && super::counters::enabled() && super::wide::sealed(by == By::Wide || super::args::inside(start, len) && !super::wide::gave_up(start));
-    let idle = gpu_wait::idle_ungated(&mut gate, || {
-        if !sealed {
-            return true;
-        }
-        seal = Some(super::seal::close(plan.start, plan.end));
-        super::seal::drained()
-    });
-    if seal.is_some() && !idle {
-        super::wide::broke(start);
-        return bail(&sh, &mut gate, Why::Aborted);
-    }
-    if !idle {
-        // The GPU did not finish what was issued: its bytes are not the range's truth to copy. Give the range back.
-        tracing::warn!(start = format_args!("{start:#x}"), len, "VICTORY_VRAM_SHADOW: the GPU did not idle in time; no shadow for this range");
-        return bail(&sh, &mut gate, Why::Device("the GPU did not idle in time".into()));
-    }
-    if sh.life.is_aborted() {
-        return bail(&sh, &mut gate, Why::Aborted);
-    }
-    mark.phase(Phase::Fill);
-    if let Err(why) = fill_copy(&sh) {
-        return bail(&sh, &mut gate, why);
-    }
-    if seal.as_ref().is_some_and(|s| !s.commit()) {
-        super::wide::broke(start);
-        return bail(&sh, &mut gate, Why::Aborted);
-    }
-    // The poison goes over the edges' host copy before the shadow is live and is taken back if a touch wins
-    // the race for the state (the host bytes must be exactly the title's when a creation is overtaken).
-    let edges = match fill_edges(&sh) {
-        Ok(e) => e,
-        Err(e) => return bail(&sh, &mut gate, Why::Device(e)),
-    };
-    if !sh.life.go_live() {
-        restore_edges(&sh, &edges);
-        return bail(&sh, &mut gate, Why::Aborted);
-    }
-    *sh.edges.lock() = edges.iter().map(|e| (e.off, e.expect.clone())).collect();
-    *gate = State::Live;
     drop(gate);
-    drop(mark);
-    // The window goes in without the gate held: the import table may be busy with a parked thread.
-    let publishing = watch::enter("create", Phase::ImportsWait, start, len);
-    crate::resource::devmem_publish(start, len, sh.buf.buffer, sh.buf.first(), sh.buf.lead);
-    drop(publishing);
-    drop(seal);
-    // Gone meanwhile (a fault right after the pages were trapped, a demotion that retracted before the window
-    // was in): the window must not outlive it. The state is read without the gate (it may be held for a readback).
-    if !sh.life.is_live() {
-        crate::resource::devmem_retract_for(start, len, retract_limit());
-    }
-    C_CREATED.fetch_add(1, Relaxed);
-    super::named::made(start, len);
-    crate::phys::vram_tiles::written::ring::note_shadow(start, len);
-    if plan.is_small() {
-        C_SMALL_CREATED.fetch_add(1, Relaxed);
-    }
-    let n_created = C_CREATED.load(Relaxed);
-    if n_created <= 32 {
-        tracing::info!(
-            start = format_args!("{start:#x}"),
-            len,
-            lead = sh.buf.lead,
-            device = format_args!("{:#x}", sh.buf.first()),
-            segs = sh.segs.len(),
-            edges = ?plan.edges(),
-            "VICTORY_VRAM_SHADOW: a GPU-written range is served from VRAM"
-        );
-    }
-    Ok(())
+    Ok(sh)
 }
 
-/// The range's bytes into VRAM, piece by piece; stops at a touch (`Aborted`) or past [`fill_limit`] (`Slow`).
-fn fill_copy(sh: &Shadow) -> Result<(), Why> {
-    let began = Instant::now();
-    for s in &sh.segs {
-        let mut done = 0;
-        while done < s.len {
-            if sh.life.is_aborted() {
-                return Err(Why::Aborted);
-            }
-            if began.elapsed() > fill_limit() {
-                tracing::warn!(start = format_args!("{:#x}", sh.plan.start), len = sh.plan.len(), "VICTORY_VRAM_SHADOW: the copy into VRAM is too slow; no shadow for this range");
-                return Err(Why::Slow);
-            }
-            let n = PIECE.min(s.len - done);
-            with_bytes(&s.held, s.at + done, n, |b| sh.buf.upload(s.off + done, b)).ok_or_else(|| Why::Device("map_view".into()))?.map_err(Why::Device)?;
-            C_BYTES_UP.fetch_add(n, Relaxed);
-            done += n;
-        }
+/// Makes the shadow, by itself.
+pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
+    let sh = prepare(start, len, by)?;
+    let watched = sh.plan.is_small() || super::counters::watches_medium(len);
+    // Until the window is in, no list that names the range is issued (`seal.rs`).
+    let sealed = super::large_move::sealed(start, len) || watched && super::counters::enabled() && super::wide::sealed(by == By::Wide || super::args::inside(start, len) && !super::wide::gave_up(start));
+    let mut done = settle(&[sh], sealed, gpu_wait::idle_ungated);
+    if done.broke {
+        super::wide::broke(start);
     }
-    Ok(())
-}
-
-/// One edge: where it is in the range, the bytes the host holds after the poison, and the bytes it held before.
-pub(super) struct Edge {
-    pub(super) off: u64,
-    /// What the host holds now (poison; a small shadow keeps the host's own bytes).
-    pub(super) expect: Vec<u8>,
-    orig: Vec<u8>,
-    poisoned: bool,
-}
-
-/// The poison over the host copy of the range's edges (a small shadow: its host bytes are the baseline).
-fn fill_edges(sh: &Shadow) -> Result<Vec<Edge>, String> {
-    if sh.plan.is_small() {
-        // Nothing is poisoned: the host bytes stay readable and are the baseline of the tick's compare.
-        let b = read_host(&sh.segs, 0, sh.plan.len()).ok_or("host bytes")?;
-        return Ok(vec![Edge { off: 0, expect: b.clone(), orig: b, poisoned: false }]);
-    }
-    // A named buffer keeps its own bytes there (`named.rs`).
-    let kept = super::named::holds(sh.plan.start, sh.plan.len());
-    let mut out = Vec::new();
-    for (at, n) in sh.plan.edges() {
-        let off = at - sh.plan.start;
-        let orig = read_host(&sh.segs, off, n).ok_or("edge bytes")?;
-        if kept {
-            out.push(Edge { off, expect: orig.clone(), orig, poisoned: false });
-            continue;
-        }
-        let poison = poison_bytes(n as usize);
-        write_host(&sh.segs, off, &poison).ok_or("poison")?;
-        out.push(Edge { off, expect: poison, orig, poisoned: true });
-    }
-    Ok(out)
-}
-
-/// A creation lost the race for the state after its poison went in: the title's edge bytes back, except the
-/// ones the CPU wrote since (they differ from the poison).
-fn restore_edges(sh: &Shadow, edges: &[Edge]) {
-    for e in edges.iter().filter(|e| e.poisoned) {
-        let Some(now) = read_host(&sh.segs, e.off, e.expect.len() as u64) else { continue };
-        let bytes = readback_bytes(&e.orig, true, &[(0, e.expect.as_slice(), now.as_slice())]);
-        let _ = write_host(&sh.segs, e.off, &bytes);
-    }
+    done.results.pop().expect("one member")
 }
 
 /// Drops a shadow that never went live from the books.
