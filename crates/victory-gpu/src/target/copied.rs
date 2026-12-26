@@ -15,6 +15,7 @@ use std::sync::atomic::Ordering;
 use victory_vulkan::view_shape::ViewShape;
 
 use super::{Plane, TARGETS, This, UPLOADED};
+use crate::pipeline::placed_volatile;
 use crate::resource::ResourceDesc;
 
 /// What a copy needs of one side's image.
@@ -65,7 +66,13 @@ pub(crate) fn destination_key(
         return Some(key);
     }
     if addr >= 0x10000 && crate::resource::at_title_address(resource) {
-        super::sampled_placed_view(device, addr, desc, 0, Plane::Default, 0, ViewShape::PLAIN)?;
+        let seen = placed_volatile::seen(addr);
+        let mut uploaded = false;
+        super::sampled_placed_view(device, addr, desc, 0, Plane::Default, 0, ViewShape::PLAIN, &mut uploaded)?;
+        if uploaded {
+            // The copy goes into a new image: a record of the one before must not call it rewritten.
+            placed_volatile::forget(addr, seen);
+        }
         return has_key(addr as usize).then_some(addr as usize);
     }
     super::sampled_view(device, resource, 0, Plane::Default, 0, ViewShape::PLAIN)?;

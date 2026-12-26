@@ -225,7 +225,9 @@ static PLACED_POST: victory_vulkan::waitstat::Stat = victory_vulkan::waitstat::S
 
 /// Returns `(view_raw, shader_read_only)` for a `View::Placed` 2D texture at
 /// `addr` whose view starts at mip `first`, creating its Vulkan image and
-/// uploading its levels through the staging ring on first use.
+/// uploading its levels through the staging ring on first use. `uploaded` is set
+/// when this call reads the title's memory into the image (not when it reuses one).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sampled_placed_view(
     device: &Device,
     addr: u64,
@@ -234,6 +236,7 @@ pub(crate) fn sampled_placed_view(
     plane: Plane,
     view_dxgi: u32,
     shape: ViewShape,
+    uploaded: &mut bool,
 ) -> Option<(u64, bool)> {
     if addr < 0x10000 {
         return None;
@@ -401,6 +404,7 @@ pub(crate) fn sampled_placed_view(
     if batching {
         super::gpu_detile::mark_pending_owner(key, image_raw);
     }
+    *uploaded = true;
     let gpu_detiled = super::gpu_detile::try_detile_layout(
         device, &tracked.image, addr, &layout, base, mip_shift, false,
     );

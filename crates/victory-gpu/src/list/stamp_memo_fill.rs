@@ -76,7 +76,7 @@ impl Fill {
             return;
         }
         // One the CPU may rewrite is checked once a frame by the full stamp, which the frame
-        // rule below keeps (`placed_volatile::rewritten` answers once a frame anyway).
+        // rule below keeps (`placed_volatile::status` answers once a frame anyway).
         self.volatile = crate::pipeline::placed_volatile::checked(addr, desc);
         self.keys = [addr as usize, crate::hazard::placed_owner(addr, desc)];
     }

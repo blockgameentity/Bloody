@@ -111,6 +111,19 @@ fn is_hash(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Whether a two-stage pair is a verified `(pixel, vertex|mesh)` pair in reversed order.
+pub(super) fn is_reversed_pair(first: &str, second: &str) -> bool {
+    first == "pixel" && matches!(second, "vertex" | "mesh")
+}
+
+/// Canonicalizes only verified two-stage `(pixel, vertex|mesh)` pairs to `(vertex|mesh, pixel)`.
+/// All other stage counts and stage combinations keep their original order.
+pub(super) fn canonicalize_pair<T>(shaders: &mut [T], stage: impl Fn(&T) -> &str) {
+    if shaders.len() == 2 && is_reversed_pair(stage(&shaders[0]), stage(&shaders[1])) {
+        shaders.swap(0, 1);
+    }
+}
+
 /// The entry in `line`, wherever the marker sits in it (a log line has a
 /// time stamp, a level and a target before it, and maybe colour codes after).
 pub fn parse_line(line: &str) -> Option<Entry> {
@@ -164,6 +177,7 @@ pub fn parse_line(line: &str) -> Option<Entry> {
                 let (_, hash) = shaders.iter_mut().find(|(stage, _)| stage == "pixel")?;
                 *hash = quad_name(hash, bits);
             }
+            canonicalize_pair(&mut shaders, |(stage, _)| stage.as_str());
             (!shaders.is_empty() && f.next().is_none()).then_some(Entry::Graphics {
                 color,
                 depth,
@@ -249,12 +263,14 @@ impl Entry {
         let name = |s: &Shader| {
             s.quad_pixels().map_or_else(|| s.hash().to_owned(), |bits| quad_name(s.source_hash(), bits))
         };
+        let mut shaders_named: Vec<(String, String)> = shaders.iter().map(|s| (s.stage.to_owned(), name(s))).collect();
+        canonicalize_pair(&mut shaders_named, |(stage, _)| stage.as_str());
         let entry = Entry::Graphics {
             color: color.to_vec(),
             depth,
             topology,
             elements: elements.to_vec(),
-            shaders: shaders.iter().map(|s| (s.stage.to_owned(), name(s))).collect(),
+            shaders: shaders_named,
             dual,
         };
         if super::quad_mask::any_twin(shaders) {
@@ -393,5 +409,57 @@ mod tests {
         let h = hashes(&parse_text(&text));
         assert_eq!(h.len(), 3);
         assert!(h.contains("aaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn parse_text_canonicalizes_and_dedups_only_two_stage_mesh_or_vertex_pixel_pairs() {
+        let _serial = crate::test_serial::lock();
+        let ms_fwd = "hot-pipeline|g|43,37,37,37,83,37|130|4|-|mesh:fcdf658700000000,pixel:39d834b100000000";
+        let ms_rev = "hot-pipeline|g|43,37,37,37,83,37|130|4|-|pixel:39d834b100000000,mesh:fcdf658700000000";
+        let vs_fwd = "hot-pipeline|g||124|4|-|vertex:6346548b5a3ac1a9,pixel:3e5e04aa56f3ceac";
+        let vs_rev = "hot-pipeline|g||124|4|-|pixel:3e5e04aa56f3ceac,vertex:6346548b5a3ac1a9";
+        let ms_dual = format!("{ms_rev}|dual");
+        let ms_quad = format!("{ms_rev}|quad:5");
+        let ms_dual_quad = format!("{ms_rev}|dual|quad:5");
+        let ms_dual_quad_fwd = format!("{ms_fwd}|dual|quad:5");
+        let three_rev = "hot-pipeline|g|97|130|4|-|pixel:39d834b100000000,mesh:fcdf658700000000,amplification:aaaaaaaaaaaaaaaa";
+        let hull_rev = "hot-pipeline|g|97|130|4|-|pixel:39d834b100000000,hull:fcdf658700000000";
+        let text = [
+            ms_rev,
+            ms_fwd,
+            vs_rev,
+            vs_fwd,
+            &ms_dual,
+            &ms_quad,
+            &ms_dual_quad,
+            &ms_dual_quad_fwd,
+            three_rev,
+            hull_rev,
+        ]
+        .join("\n");
+        let parsed: Vec<String> = parse_text(&text).into_iter().map(|e| e.format()).collect();
+        assert_eq!(
+            parsed,
+            vec![
+                ms_fwd.to_owned(),
+                vs_fwd.to_owned(),
+                format!("{ms_fwd}|dual"),
+                format!("{ms_fwd}|quad:5"),
+                format!("{ms_fwd}|dual|quad:5"),
+                three_rev.to_owned(),
+                hull_rev.to_owned(),
+            ]
+        );
+        let vs = super::super::shader("vertex", b"hot canon vs");
+        let ps = super::super::shader("pixel", b"hot canon ps");
+        let ms = super::super::shader("mesh", b"hot canon ms");
+        assert_eq!(
+            Entry::graphics(&[ps.clone(), vs.clone()], &[97], None, 4, &[], false),
+            Entry::graphics(&[vs, ps.clone()], &[97], None, 4, &[], false),
+        );
+        assert_eq!(
+            Entry::graphics(&[ps.clone(), ms.clone()], &[97], None, 4, &[], true),
+            Entry::graphics(&[ms, ps], &[97], None, 4, &[], true),
+        );
     }
 }

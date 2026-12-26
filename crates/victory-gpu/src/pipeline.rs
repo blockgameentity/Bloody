@@ -557,7 +557,7 @@ fn resolve_input_elements(
 }
 
 fn hand_out_with_elements(
-    shaders: Vec<Arc<Shader>>,
+    mut shaders: Vec<Arc<Shader>>,
     input_elements: Vec<(u32, u32, u32)>,
     blend: Option<u32>,
     depth: Option<[u32; 3]>,
@@ -567,6 +567,7 @@ fn hand_out_with_elements(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    hot_pipelines::canonicalize_pair(&mut shaders, |s| s.stage);
     tracing::trace!(?shaders, "pipeline state");
     let input_elements = resolve_input_elements(&shaders, input_elements);
     let pipeline = Box::new(Pipeline {
@@ -897,7 +898,12 @@ pub(crate) extern "win64" fn create_stream(
                     stream_writes = unsafe { stream_state::writes(data) };
                 }
                 10 => stream_raster = Some(unsafe { raster_mode::stream(data) }),
-                11 | 21 => stream_depth = Some(unsafe { stream_state::depth_stencil(data) }),
+                11 | 21 => {
+                    stream_depth = Some(unsafe { stream_state::depth_stencil(data) });
+                    if kind == 21 {
+                        unsafe { depth_census::stream_depth1(data) };
+                    }
+                }
                 _ => {}
             }
         }
@@ -967,6 +973,7 @@ pub(crate) fn tests_graphics_pipeline(stages: &[&'static str], seed: u8) -> This
 }
 pub(crate) mod dynamic;
 pub(crate) mod raster_mode;
+pub(crate) mod depth_census;
 pub(crate) mod dual_source;
 mod dual_source_spirv;
 pub(crate) mod quad_mask;
@@ -1168,5 +1175,38 @@ mod tests {
         let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p);
         assert_eq!(hr, S_OK);
         assert_eq!(shaders(p), [("mesh", ms.to_vec()), ("pixel", ps.to_vec())]);
+    }
+
+    #[test]
+    fn pipelines_canonicalize_only_reversed_mesh_or_vertex_pixel_pairs() {
+        let _serial = crate::test_serial::lock();
+        let (ms, vs, ps, amp) = ([1u8; 4], [2u8; 4], [3u8; 4], [4u8; 4]);
+        let mut p = std::ptr::null();
+        assert_eq!(
+            hand_out(vec![shader("pixel", &ps), shader("mesh", &ms)], &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        assert_eq!(shaders(p), [("mesh", ms.to_vec()), ("pixel", ps.to_vec())]);
+
+        let mut v = std::ptr::null();
+        assert_eq!(
+            hand_out(vec![shader("pixel", &ps), shader("vertex", &vs)], &PIPELINE_IIDS[0], &mut v),
+            S_OK
+        );
+        assert_eq!(shaders(v), [("vertex", vs.to_vec()), ("pixel", ps.to_vec())]);
+
+        let mut three = std::ptr::null();
+        assert_eq!(
+            hand_out(
+                vec![shader("pixel", &ps), shader("mesh", &ms), shader("amplification", &amp)],
+                &PIPELINE_IIDS[0],
+                &mut three
+            ),
+            S_OK
+        );
+        assert_eq!(
+            shaders(three),
+            [("pixel", ps.to_vec()), ("mesh", ms.to_vec()), ("amplification", amp.to_vec())]
+        );
     }
 }

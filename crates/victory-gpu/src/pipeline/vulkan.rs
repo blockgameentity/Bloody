@@ -1038,6 +1038,13 @@ pub(super) fn key_with_vertex(
     graphics_key(shaders, color, depth, topology, draw.int_inputs, draw.elements.len(), super::dual_source::wanted(draw))
 }
 
+fn canonical_pair<'a>(shaders: &'a [Arc<Shader>]) -> Option<[&'a Arc<Shader>; 2]> {
+    match shaders {
+        [a, b] if super::hot_pipelines::is_reversed_pair(a.stage, b.stage) => Some([b, a]),
+        _ => None,
+    }
+}
+
 fn graphics_key(
     shaders: &[Arc<Shader>], color: &[i32], depth: Option<i32>, topology: u32,
     int_inputs: u32, element_count: usize, dual: bool,
@@ -1053,17 +1060,25 @@ fn graphics_key(
         *len = end;
         true
     };
+    let push_shader = |buf: &mut [u8; 512], len: &mut usize, shader: &Shader| -> bool {
+        push_bytes(buf, len, shader.stage.as_bytes())
+            && push_bytes(buf, len, &[0])
+            && push_bytes(buf, len, shader.hash().as_bytes())
+            && push_bytes(buf, len, &[0])
+    };
     let ok = (|| -> bool {
         if !push_bytes(&mut buf, &mut len, &(shaders.len() as u32).to_le_bytes()) {
             return false;
         }
-        for shader in shaders {
-            if !push_bytes(&mut buf, &mut len, shader.stage.as_bytes())
-                || !push_bytes(&mut buf, &mut len, &[0])
-                || !push_bytes(&mut buf, &mut len, shader.hash().as_bytes())
-                || !push_bytes(&mut buf, &mut len, &[0])
-            {
+        if let Some([first, second]) = canonical_pair(shaders) {
+            if !push_shader(&mut buf, &mut len, first) || !push_shader(&mut buf, &mut len, second) {
                 return false;
+            }
+        } else {
+            for shader in shaders {
+                if !push_shader(&mut buf, &mut len, shader) {
+                    return false;
+                }
             }
         }
         if !push_bytes(&mut buf, &mut len, &(color.len() as u32).to_le_bytes()) {
@@ -1115,11 +1130,19 @@ fn graphics_key_stream(
     // A count before each list, a tag before each option: no two inputs
     // stream the same bytes.
     word(&mut h, shaders.len() as u32);
-    for shader in shaders {
+    let mut push_shader = |shader: &Shader| {
         h.update(shader.stage.as_bytes());
         h.update(&[0]);
         h.update(shader.hash().as_bytes());
         h.update(&[0]);
+    };
+    if let Some([first, second]) = canonical_pair(shaders) {
+        push_shader(first);
+        push_shader(second);
+    } else {
+        for shader in shaders {
+            push_shader(shader);
+        }
     }
     word(&mut h, color.len() as u32);
     for &bits in color {
@@ -1273,6 +1296,62 @@ mod tests {
         assert_eq!(
             graphics_key(&many, &colors, Some(40), 4, 0, 0, true),
             graphics_key_stream(&many, &colors, Some(40), 4, 0, 0, true),
+        );
+    }
+
+    #[test]
+    fn graphics_key_canonicalizes_only_two_stage_mesh_or_vertex_pixel_pairs() {
+        let _serial = crate::test_serial::lock();
+        let vs = super::super::shader("vertex", b"vs-canon");
+        let ms = super::super::shader("mesh", b"ms-canon");
+        let ps = super::super::shader("pixel", b"ps-canon");
+        let amp = super::super::shader("amplification", b"amp-canon");
+        let hull = super::super::shader("hull", b"hull-canon");
+        let twin = super::super::quad_mask::twin_of(&ps, 0b0101);
+        let colors = [43, 37, 37, 37, 83, 37];
+
+        for dual in [false, true] {
+            for depth in [None, Some(130)] {
+                let fwd_v = [vs.clone(), ps.clone()];
+                let rev_v = [ps.clone(), vs.clone()];
+                assert_eq!(
+                    graphics_key(&fwd_v, &colors, depth, 4, 0, 0, dual),
+                    graphics_key(&rev_v, &colors, depth, 4, 0, 0, dual),
+                );
+                assert_eq!(
+                    graphics_key_stream(&fwd_v, &colors, depth, 4, 0, 0, dual),
+                    graphics_key_stream(&rev_v, &colors, depth, 4, 0, 0, dual),
+                );
+
+                let fwd_m = [ms.clone(), ps.clone()];
+                let rev_m = [ps.clone(), ms.clone()];
+                assert_eq!(
+                    graphics_key(&fwd_m, &colors, depth, 4, 0, 0, dual),
+                    graphics_key(&rev_m, &colors, depth, 4, 0, 0, dual),
+                );
+                assert_eq!(
+                    graphics_key_stream(&fwd_m, &colors, depth, 4, 0, 0, dual),
+                    graphics_key_stream(&rev_m, &colors, depth, 4, 0, 0, dual),
+                );
+            }
+        }
+        // Distinct dual/quad variants stay distinct after canonicalization.
+        assert_ne!(
+            graphics_key(&[ps.clone(), ms.clone()], &colors, Some(130), 4, 0, 0, false),
+            graphics_key(&[ms.clone(), ps.clone()], &colors, Some(130), 4, 0, 0, true),
+        );
+        assert_ne!(
+            graphics_key(&[ps.clone(), ms.clone()], &colors, Some(130), 4, 0, 0, false),
+            graphics_key(&[twin, ms.clone()], &colors, Some(130), 4, 0, 0, false),
+        );
+        // Non-(mesh|vertex, pixel) pairs and 3-stage pipelines keep their order.
+        assert_ne!(
+            graphics_key(&[ps.clone(), hull.clone()], &colors, Some(130), 4, 0, 0, false),
+            graphics_key(&[hull, ps.clone()], &colors, Some(130), 4, 0, 0, false),
+        );
+        assert_ne!(
+            graphics_key(&[ps.clone(), ms.clone(), amp.clone()], &colors, Some(130), 4, 0, 0, false),
+            graphics_key(&[amp, ms, ps], &colors, Some(130), 4, 0, 0, false),
         );
     }
 

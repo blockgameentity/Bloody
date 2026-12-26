@@ -11,6 +11,7 @@ use smallvec::SmallVec;
 use super::vulkan::BOUND;
 
 use crate::target::Plane;
+use super::placed_volatile::Status;
 use super::textures_lookup_stats::{HITS, MISS_ABSENT, MISS_DESC, MISS_EVICTED, MISS_OWNER, MISS_PENDING, MISS_REWRITTEN, MISS_STALE, MISS_VIEW, cache_miss, pending_done};
 use victory_vulkan::view_shape::ViewShape;
 
@@ -260,7 +261,7 @@ pub(crate) fn placed_texture_cached(
     view_dxgi: u32,
     shape: ViewShape,
 ) -> Option<u32> {
-    placed_texture_lookup(addr, desc, first, plane, view_dxgi, shape, false)
+    placed_texture_lookup(addr, desc, first, plane, view_dxgi, shape, false, None)
 }
 
 /// [`placed_texture_cached`] for a stamp on a job thread: an image pending in another thread's
@@ -274,9 +275,10 @@ pub(crate) fn placed_texture_cached_job(
     view_dxgi: u32,
     shape: ViewShape,
 ) -> Option<u32> {
-    placed_texture_lookup(addr, desc, first, plane, view_dxgi, shape, true)
+    placed_texture_lookup(addr, desc, first, plane, view_dxgi, shape, true, None)
 }
 
+/// `compared`: `placed_volatile::compare` ran for this lookup already, and its answer.
 #[allow(clippy::too_many_arguments)]
 fn placed_texture_lookup(
     addr: u64,
@@ -286,6 +288,7 @@ fn placed_texture_lookup(
     view_dxgi: u32,
     shape: ViewShape,
     job: bool,
+    compared: Option<bool>,
 ) -> Option<u32> {
     if addr < 0x10000 {
         return None;
@@ -305,12 +308,19 @@ fn placed_texture_lookup(
     let (owner, written) =
         if desc_matches && !stale { crate::hazard::placed_owner_written(addr, desc) } else { (addr as usize, false) };
     let pending_remake = desc_matches && !stale && crate::target::is_remake_pending(addr as usize);
-    let dirty_volatile = desc_matches
-        && !stale
-        && !pending_remake
-        && owner == addr as usize
-        && !written
-        && super::placed_volatile::rewritten(addr, desc);
+    let mut dirty_volatile = false;
+    if desc_matches && !stale && !pending_remake && owner == addr as usize && !written {
+        dirty_volatile = match super::placed_volatile::status(addr, desc) {
+            Status::Dirty => true,
+            Status::Due(due) if compared.is_none() => {
+                // Not under the shard lock: it hashes the texture. Then look again.
+                drop(map);
+                let rewritten = super::placed_volatile::compare(addr, desc, due);
+                return placed_texture_lookup(addr, desc, first, plane, view_dxgi, shape, job, Some(rewritten));
+            }
+            Status::Same | Status::Due(_) => compared == Some(true),
+        };
+    }
     if desc_matches && (stale || dirty_volatile || pending_remake) && crate::target::remake_in_place_enabled() {
         // The image and Set 1 slots stay; `make_placed_texture` writes the
         // image again in place and, when it cannot, retires it then.
@@ -322,6 +332,7 @@ fn placed_texture_lookup(
     }
     if !desc_matches || stale || dirty_volatile || pending_remake {
         let sentinel = entries.first().map(|e| (e.3.slot, e.3.owner, e.3.view));
+        let seen = super::placed_volatile::seen(addr);
         drop(map);
         let removed = {
             let mut write = placed_slots(addr).write();
@@ -332,7 +343,7 @@ fn placed_texture_lookup(
         };
         if removed {
             cache_miss(if !desc_matches { &MISS_DESC } else if stale || pending_remake { &MISS_STALE } else { &MISS_REWRITTEN });
-            super::placed_volatile::forget(addr);
+            super::placed_volatile::forget(addr, seen);
             crate::hazard::retiring(addr as usize, if desc_matches { crate::hazard::Reason::Stale } else { crate::hazard::Reason::DescChanged });
             crate::target::retire(addr as usize);
             // Retiring set every Set 1 slot of the old image to the stand-in: the texture's
@@ -441,6 +452,7 @@ pub(crate) fn make_placed_texture(
     let Some(recorder) = crate::record::shared() else {
         return 0;
     };
+    let before = super::placed_volatile::before(addr, desc);
     // A stale or volatile texture whose image is written again (`VICTORY_REMAKE_IN_PLACE=1`):
     // its slots are still the cached ones.
     if crate::target::take_remake_pending(addr as usize) {
@@ -448,7 +460,7 @@ pub(crate) fn make_placed_texture(
         if in_batch { crate::target::gpu_detile::mark_pending_owner(addr as usize, 0); }
         let remade = crate::target::remake_in_place(recorder.device(), addr as usize, addr, desc, 0, 0, true);
         if remade {
-            super::placed_volatile::made(addr, desc);
+            super::placed_volatile::made(addr, desc, &before, true);
             let slot_now = placed_slots(addr).read().as_ref().and_then(|m| m.get(&addr)).and_then(|entries| {
                 entries.iter().find(|&&(f, p, v, _, _)| f == first && p == plane && v == view_key).map(|e| e.3).filter(|b| b.current(addr as usize)).map(|b| b.slot)
             });
@@ -459,7 +471,7 @@ pub(crate) fn make_placed_texture(
             }
         } else {
             if in_batch { crate::target::gpu_detile::unmark_pending_owner(addr as usize, 0); }
-            super::placed_volatile::forget(addr);
+            super::placed_volatile::forget(addr, before.seen);
             if let Some(m) = placed_slots(addr).write().as_mut() {
                 m.remove(&addr);
             }
@@ -469,8 +481,14 @@ pub(crate) fn make_placed_texture(
         }
     }
     let view_timer = crate::counters::time(crate::counters::Stage::PlacedView);
-    let view_made = crate::target::sampled_placed_view(recorder.device(), addr, desc, first, plane, cache_dxgi, shape);
+    let mut uploaded = false;
+    let view_made =
+        crate::target::sampled_placed_view(recorder.device(), addr, desc, first, plane, cache_dxgi, shape, &mut uploaded);
     view_timer.done();
+    // Before the ways out below: the image stays and a later bind reuses it.
+    if uploaded || view_made.is_some() {
+        super::placed_volatile::made(addr, desc, &before, uploaded);
+    }
     let Some((view_raw, shader_read_only)) = view_made else { return 0; };
     crate::counters::PLACED_RING.bind();
     let Some(slot) = reserve_placed_slot() else { return 0; };
@@ -498,7 +516,6 @@ pub(crate) fn make_placed_texture(
             entries.push((first, plane, view_key, binding, *desc));
         }
     }
-    super::placed_volatile::made(addr, desc);
     if said_bind() {
         tracing::info!(addr = format_args!("{addr:#x}"), slot, "bound placed title texture into Descriptor Set 1 via hostImageCopy");
     }
@@ -534,104 +551,4 @@ pub(crate) fn test_seed_placed_slot(addr: u64, desc: &crate::resource::ResourceD
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn placed_cache_rejects_another_live_alias_and_recycled_slots() {
-        let _serial = crate::test_serial::lock();
-        let slot = PLACED_BASE + 12;
-        let binding = PlacedBinding { slot, owner: 111, view: 222 };
-        record_slot_view(slot, 222);
-        assert!(binding.current(111));
-        assert!(!binding.current(333));
-        record_slot_view(slot, 444);
-        assert!(!binding.current(111));
-        clear_sampled_slot_if(slot, 444);
-        assert!(!binding.current(111));
-    }
-
-    #[test]
-    fn clear_sampled_slot_if_only_clears_matching_view_raw() {
-        let _serial = crate::test_serial::lock();
-        let slot = PLACED_BASE + 7;
-        record_slot_view(slot, 0x1111_2222);
-        clear_sampled_slot_if(slot, 0x9999_0000);
-        assert_eq!(slot_views()[slot as usize].load(Ordering::Acquire), 0x1111_2222);
-        clear_sampled_slot_if(slot, 0x1111_2222);
-        assert_eq!(slot_views()[slot as usize].load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn placed_slots_hold_multiple_first_views_and_forget_clears_them() {
-        let _serial = crate::test_serial::lock();
-        let addr = 0x4000_0000u64;
-        let desc = crate::resource::ResourceDesc::sampled(71, 256, 256);
-        {
-            let mut guard = placed_slots(addr).write();
-            let entries = guard.get_or_insert_with(FxHashMap::default).entry(addr).or_default();
-            entries.push((0, Plane::Default, 0, PlacedBinding { slot: PLACED_BASE + 1, owner: addr as usize, view: 0 }, desc));
-            entries.push((2, Plane::Default, 0, PlacedBinding { slot: PLACED_BASE + 2, owner: addr as usize, view: 0 }, desc));
-        }
-        let guard = placed_slots(addr).read();
-        let entries = guard.as_ref().unwrap().get(&addr).unwrap();
-        assert_eq!(entries.len(), 2);
-        drop(guard);
-
-        forget_texture_slots(addr as usize);
-        assert!(placed_slots(addr).read().as_ref().is_none_or(|m| !m.contains_key(&addr)));
-    }
-
-    #[test]
-    fn sampled_slots_separate_planes_and_view_formats_for_same_resource() {
-        let _serial = crate::test_serial::lock();
-        let res = 0x5555_0000usize;
-        {
-            let mut guard = SLOTS.write();
-            let entries = guard.get_or_insert_with(FxHashMap::default).entry(res).or_default();
-            entries.push((Plane::Depth, 0, 11, None));
-            entries.push((Plane::Stencil, 0, 12, None));
-            entries.push((Plane::Default, 42, 13, None));
-            entries.push((Plane::Default, 41, 14, None));
-        }
-        {
-            let guard = SLOTS.read();
-            let entries = guard.as_ref().unwrap().get(&res).unwrap();
-            assert_eq!(entries.iter().find(|e| e.0 == Plane::Depth).map(|e| e.2), Some(11));
-            assert_eq!(entries.iter().find(|e| e.0 == Plane::Stencil).map(|e| e.2), Some(12));
-            assert_eq!(entries.iter().find(|e| e.0 == Plane::Default && e.1 == 42).map(|e| e.2), Some(13));
-            assert_eq!(entries.iter().find(|e| e.0 == Plane::Default && e.1 == 41).map(|e| e.2), Some(14));
-        }
-        forget_texture_slots(res);
-        assert!(SLOTS.read().as_ref().is_none_or(|m| !m.contains_key(&res)));
-    }
-
-    #[test]
-    fn placed_cache_concurrent_hits_and_sharded_counters_agree() {
-        let _serial = crate::test_serial::lock();
-        let addr = 0x6000_0000u64;
-        let slot = PLACED_BASE + 33;
-        let desc = crate::resource::ResourceDesc::sampled(71, 128, 128);
-        record_slot_view(slot, 0xABCD_EF01);
-        test_seed_placed_slot(addr, &desc, 0, 0, slot);
-        let hits_before = HITS.get();
-        let absent_before = MISS_ABSENT.get();
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                std::thread::spawn(move || {
-                    for _ in 0..64 {
-                        assert_eq!(placed_texture_cached(addr, &desc, 0, Plane::Default, 0, ViewShape::PLAIN), Some(slot));
-                    }
-                    assert_eq!(placed_texture_cached(addr + 0x10000, &desc, 0, Plane::Default, 0, ViewShape::PLAIN), None);
-                })
-            })
-            .collect();
-        for t in threads {
-            t.join().unwrap();
-        }
-        assert_eq!(HITS.get() - hits_before, 4 * 64);
-        assert_eq!(MISS_ABSENT.get() - absent_before, 4);
-        forget_texture_slots(addr as usize);
-        clear_sampled_slot_if(slot, 0xABCD_EF01);
-    }
-}
+mod tests;

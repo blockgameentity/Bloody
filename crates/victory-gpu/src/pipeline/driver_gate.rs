@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
+mod relief;
+
 /// The gate's state, driven by explicit instants so tests can step it.
 #[derive(Default, Debug)]
 pub(crate) struct Storm {
@@ -198,12 +200,10 @@ fn storm_cheap() -> usize {
     *N.get_or_init(|| env_u64("VICTORY_DRIVER_STORM_CHEAP").unwrap_or(2) as usize)
 }
 
-/// Bytes asked of `memory.reclaim` when the cgroup is short of room.
-const RECLAIM_BYTES: u64 = 2 << 30;
-
 /// A cold build about to enter the driver with the cgroup within `VICTORY_RELIEVE_HEADROOM_MIB` (3072) of
 /// its limit first asks the kernel to shed file cache (b15: the driver's allocations failed at 23.9-24.5 of
-/// 24.6 GiB). One look per 100 ms (`pagecache::memcg` reads three small files), one reclaim per 500 ms.
+/// 24.6 GiB). One look per 100 ms (`pagecache::memcg` reads three small files), one reclaim per 500 ms
+/// (`relief`: how much is asked).
 fn relieve() {
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
     {
@@ -214,8 +214,11 @@ fn relieve() {
         *last = Some(Instant::now());
     }
     let floor = env_u64("VICTORY_RELIEVE_HEADROOM_MIB").unwrap_or(3072) << 20;
-    if floor > 0 && victory_core::pagecache::memcg().is_some_and(|m| m.headroom() < floor) {
-        victory_core::pagecache::reclaim(RECLAIM_BYTES);
+    if floor > 0
+        && let Some(m) = victory_core::pagecache::memcg()
+        && m.headroom() < floor
+    {
+        relief::shed(Some(m));
     }
 }
 
@@ -307,7 +310,7 @@ pub(crate) fn refused_unknown() {
         ONCE.call_once(|| crate::counters::register_provider(fields));
         let n = STORMS.fetch_add(1, Relaxed) + 1;
         // The cgroup near its limit is the candidate cause: ask the kernel to shed file cache now.
-        let reclaimed = victory_core::pagecache::reclaim(RECLAIM_BYTES);
+        let reclaimed = relief::shed(None);
         tracing::warn!(
             storm = n,
             inflight,

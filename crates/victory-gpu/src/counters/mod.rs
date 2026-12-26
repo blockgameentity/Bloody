@@ -106,7 +106,7 @@ pub enum Stage {
     SlotBind,
     /// ... `note_bound_slot` (the owning target's slot list, under `TARGETS`).
     NoteBound,
-    /// ... the `PLACED_SLOTS` entry insert and `placed_volatile::made`.
+    /// ... the `PLACED_SLOTS` entry insert.
     PlacedMap,
     /// `list::stamp_cbv`: a constant buffer view stamped the lean way (otherwise in `stamp`).
     StampCbv,
@@ -379,6 +379,7 @@ pub fn fields() -> Vec<(String, u64)> {
     out.extend(victory_vulkan::pipeline_live::counts());
     out.extend(crate::pipeline::superseded_counts());
     out.extend(crate::pipeline::raster_mode::counts());
+    out.extend(crate::pipeline::depth_census::counts());
     out.extend(crate::pipeline::part_evict_counts());
     for (name, n) in victory_vulkan::sparse_window::counts() {
         out.push((format!("sparse.{name}"), n));

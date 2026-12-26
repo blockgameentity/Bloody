@@ -14,6 +14,20 @@
 //! unlike the one its image was made from makes the hit stale, and the image is
 //! made again from the memory as it is now. Textures the GPU writes are never
 //! checked (their memory is not what they show).
+//!
+//! `VICTORY_PLACED_VOLATILE_ORDERED=1` (off, runtime, no warm) closes three gaps in which
+//! a rewrite went unseen; the default is the old order:
+//!
+//! * the hash is taken before the upload reads the memory ([`before`]), not after the
+//!   image is made: a rewrite in between then costs one remake too many instead of
+//!   leaving the image stale. A reused image keeps the hash it was uploaded with;
+//! * a record carries an id, and [`forget`] removes only the record its caller saw;
+//! * a frame counts as checked once the comparison is done, not when it starts. A second
+//!   thread that asks meanwhile hashes too (nobody waits), and a texture whose memory
+//!   could not be read is asked about again. A rewritten one stays `dirty` until its
+//!   image is made again, so every thread gets the same answer.
+//!
+//! A rewrite that puts the old bytes back before the next check cannot be seen by a hash.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -26,12 +40,161 @@ use crate::resource::ResourceDesc;
 /// Placed textures made again because the CPU rewrote them.
 static REMADE: AtomicU64 = AtomicU64::new(0);
 
-/// Number of entries currently tracked in `SEEN` (lets `rewritten`/`forget` skip
+/// Number of entries currently tracked in `SEEN` (lets `status`/`forget` skip
 /// locking completely when empty).
 static SEEN_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// `addr -> (hash of the bytes the image was made from, frame last checked)`.
-static SEEN: RwLock<Option<FxHashMap<u64, (u64, u64)>>> = RwLock::new(None);
+static SEEN: RwLock<Book> = RwLock::new(Book::new());
+
+/// What one image was made from.
+#[derive(Clone, Copy, Debug)]
+struct Record {
+    /// Hash of the bytes the image was made from.
+    hash: u64,
+    /// The frame last checked.
+    checked: u64,
+    /// Never used twice, so a record made again is not taken for the one before it.
+    id: u64,
+    /// Known not to show its memory (ordered rules only).
+    dirty: bool,
+}
+
+/// A comparison to make: the record it is for and the frame it began in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Due {
+    id: u64,
+    frame: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Status {
+    /// Not tracked, or compared this frame and equal.
+    Same,
+    /// The CPU rewrote it: the image has to be made again.
+    Dirty,
+    /// Not compared this frame yet: [`compare`], with no lock held.
+    Due(Due),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Outcome {
+    Same,
+    Rewritten,
+    /// Another thread found it rewritten first.
+    Known,
+}
+
+/// The records by address. Pure: hashes and frames come from the caller, so the tests can
+/// put any other step between two of one thread's. `ordered` picks the rules (module docs).
+struct Book {
+    map: Option<FxHashMap<u64, Record>>,
+    next: u64,
+}
+
+impl Book {
+    const fn new() -> Book {
+        Book { map: None, next: 1 }
+    }
+
+    fn get(&self, addr: u64) -> Option<&Record> {
+        self.map.as_ref()?.get(&addr)
+    }
+
+    fn get_mut(&mut self, addr: u64) -> Option<&mut Record> {
+        self.map.as_mut()?.get_mut(&addr)
+    }
+
+    fn status(&self, addr: u64, frame: u64) -> Status {
+        match self.get(addr) {
+            None => Status::Same,
+            Some(r) if r.dirty => Status::Dirty,
+            Some(r) if r.checked == frame => Status::Same,
+            Some(r) => Status::Due(Due { id: r.id, frame }),
+        }
+    }
+
+    /// The old order: the frame is marked checked before the comparison. Whether this caller got it.
+    fn claim(&mut self, addr: u64, frame: u64) -> bool {
+        match self.get_mut(addr) {
+            Some(r) if r.checked != frame => {
+                r.checked = frame;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The comparison `due` asked for: the memory hashes to `now`.
+    fn publish(&mut self, ordered: bool, addr: u64, due: Due, now: u64) -> Outcome {
+        let Some(r) = self.get_mut(addr) else { return Outcome::Same };
+        if !ordered {
+            if r.hash == now {
+                return Outcome::Same;
+            }
+            r.hash = now;
+            return Outcome::Rewritten;
+        }
+        // Made again meanwhile: `now` says nothing about the new image.
+        if r.id != due.id {
+            return Outcome::Same;
+        }
+        if r.dirty {
+            return Outcome::Known;
+        }
+        if r.hash == now {
+            r.checked = r.checked.max(due.frame);
+            return Outcome::Same;
+        }
+        r.dirty = true;
+        Outcome::Rewritten
+    }
+
+    /// An image for `addr` is there, `hash` taken in `frame` when the record's id was `seen`.
+    /// `uploaded`: this caller filled it (else it was there already). Whether the address is new.
+    fn commit(&mut self, ordered: bool, addr: u64, seen: Option<u64>, hash: u64, frame: u64, uploaded: bool) -> bool {
+        let mut dirty = false;
+        if ordered && let Some(r) = self.get(addr) {
+            if !uploaded {
+                return false;
+            }
+            // Another thread uploaded since `seen` was read. Which upload the image shows is
+            // not known, so different bytes mean: make it again.
+            if Some(r.id) != seen {
+                dirty = r.dirty || r.hash != hash;
+            }
+        }
+        let id = self.next;
+        self.next += 1;
+        self.map.get_or_insert_with(FxHashMap::default).insert(addr, Record { hash, checked: frame, id, dirty }).is_none()
+    }
+
+    /// Whether a record was removed.
+    fn forget(&mut self, ordered: bool, addr: u64, seen: Option<u64>) -> bool {
+        let Some(r) = self.get(addr) else { return false };
+        if ordered && Some(r.id) != seen {
+            return false;
+        }
+        self.map.as_mut().is_some_and(|m| m.remove(&addr).is_some())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `Some(on)` overrides the switch on this thread.
+    pub(super) static TEST_ORDERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Tests: runs once in [`compare`], between its hash and its verdict.
+    pub(super) static TEST_HASHED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `VICTORY_PLACED_VOLATILE_ORDERED=1` (module docs).
+fn ordered() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ORDERED.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_VOLATILE_ORDERED").is_some_and(|v| v == "1"))
+}
 
 /// The largest texture checked, in bytes (`0` = off).
 fn limit() -> u64 {
@@ -69,112 +232,93 @@ fn hash(bytes: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(bytes)
 }
 
-/// Notes the bytes an image for the placed texture at `addr` was just made from.
-pub(super) fn made(addr: u64, desc: &ResourceDesc) {
-    let Some(bytes) = span(addr, desc) else { return };
-    let h = hash(bytes);
-    let mut guard = SEEN.write();
-    let map = guard.get_or_insert_with(FxHashMap::default);
-    if map.insert(addr, (h, crate::frame::current())).is_none() {
+/// The id of `addr`'s record, for [`forget`]. Read it before dropping the image it is for.
+pub(crate) fn seen(addr: u64) -> Option<u64> {
+    if SEEN_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    SEEN.read().get(addr).map(|r| r.id)
+}
+
+/// The placed texture at `addr` as it was before an upload read it.
+pub(super) struct Before {
+    pub(super) seen: Option<u64>,
+    /// Hash and the frame it was begun in; `None` when it is not checked (or under the old order).
+    bytes: Option<(u64, u64)>,
+}
+
+fn hashed(addr: u64, desc: &ResourceDesc) -> Option<(u64, u64)> {
+    let frame = crate::frame::current();
+    span(addr, desc).map(|bytes| (hash(bytes), frame))
+}
+
+/// Call before anything reads the texture's memory, with no lock held.
+pub(super) fn before(addr: u64, desc: &ResourceDesc) -> Before {
+    let seen = seen(addr);
+    Before { seen, bytes: if ordered() { hashed(addr, desc) } else { None } }
+}
+
+/// Notes that the placed texture at `addr` has an image. `uploaded`: it was filled since `before`.
+pub(super) fn made(addr: u64, desc: &ResourceDesc, before: &Before, uploaded: bool) {
+    let ordered = ordered();
+    let bytes = if ordered { before.bytes } else { hashed(addr, desc) };
+    let Some((hash, frame)) = bytes else {
+        // The old hash is not this image's.
+        if ordered && uploaded {
+            forget(addr, before.seen);
+        }
+        return;
+    };
+    let mut book = SEEN.write();
+    if book.commit(ordered, addr, before.seen, hash, frame, uploaded) {
         SEEN_COUNT.fetch_add(1, Ordering::Release);
     }
 }
 
-/// Whether the CPU rewrote the placed texture at `addr` since its image was made.
-/// Checked at most once a frame per texture.
-pub(super) fn rewritten(addr: u64, desc: &ResourceDesc) -> bool {
-    if SEEN_COUNT.load(Ordering::Acquire) == 0 {
-        return false;
+/// Whether the CPU rewrote the placed texture at `addr` since its image was made, as far as is known this frame.
+pub(super) fn status(addr: u64, desc: &ResourceDesc) -> Status {
+    if SEEN_COUNT.load(Ordering::Acquire) == 0 || desc.gpu_writable() {
+        return Status::Same;
     }
     let frame = crate::frame::current();
-    // Shared read fast-path: hits for already-checked or untracked addresses never
-    // serialize the 64 cache-line-aligned `placed_slots` shards behind a write lock.
-    {
-        let seen = SEEN.read();
-        match seen.as_ref().and_then(|s| s.get(&addr)) {
-            None => return false,
-            Some(&(_, checked)) if checked == frame => return false,
-            Some(_) => {}
-        }
+    let status = SEEN.read().status(addr, frame);
+    if matches!(status, Status::Due(_)) && !ordered() && !SEEN.write().claim(addr, frame) {
+        return Status::Same;
     }
-    {
-        let mut seen = SEEN.write();
-        match seen.as_mut().and_then(|s| s.get_mut(&addr)) {
-            None => return false,
-            Some((_, checked)) if *checked == frame => return false,
-            Some((_, checked)) => *checked = frame,
-        }
-    }
-    let Some(bytes) = span(addr, desc) else { return false };
-    let now = hash(bytes);
-    {
-        let seen = SEEN.read();
-        match seen.as_ref().and_then(|s| s.get(&addr)) {
-            None => return false,
-            Some(&(then, _)) if then == now => return false,
-            Some(_) => {}
-        }
-    }
-    let mut seen = SEEN.write();
-    let Some((then, _)) = seen.as_mut().and_then(|s| s.get_mut(&addr)) else { return false };
-    if *then == now {
-        return false;
-    }
-    *then = now;
-    let n = REMADE.fetch_add(1, Ordering::Relaxed) + 1;
-    if n <= 4 || n.is_power_of_two() {
-        tracing::info!(remade = n, addr = format_args!("{addr:#x}"), "a placed texture the CPU rewrote is made again from its memory");
-    }
-    true
+    status
 }
 
-/// Forgets `addr` (its image was retired for another reason).
-pub(super) fn forget(addr: u64) {
+/// Hashes the memory for a [`Status::Due`]. The verdict is in the next [`status`]; under the old
+/// order nothing keeps it, so `true` = rewritten and the caller has to remember it.
+/// Hold no lock: this reads up to `VICTORY_PLACED_VOLATILE_KIB`.
+pub(super) fn compare(addr: u64, desc: &ResourceDesc, due: Due) -> bool {
+    let Some(bytes) = span(addr, desc) else { return false };
+    let now = hash(bytes);
+    #[cfg(test)]
+    if let Some(step) = TEST_HASHED.with(|t| t.borrow_mut().take()) {
+        step();
+    }
+    let ordered = ordered();
+    let outcome = SEEN.write().publish(ordered, addr, due, now);
+    if outcome == Outcome::Rewritten {
+        let n = REMADE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::info!(remade = n, addr = format_args!("{addr:#x}"), "a placed texture the CPU rewrote is made again from its memory");
+        }
+    }
+    !ordered && outcome == Outcome::Rewritten
+}
+
+/// Forgets `addr`'s record (its image was retired for another reason) if it is still the one `seen`.
+pub(crate) fn forget(addr: u64, seen: Option<u64>) {
     if SEEN_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
-    if SEEN.read().as_ref().is_some_and(|s| s.contains_key(&addr))
-        && let Some(seen) = SEEN.write().as_mut()
-        && seen.remove(&addr).is_some()
-    {
+    let mut book = SEEN.write();
+    if book.forget(ordered(), addr, seen) {
         SEEN_COUNT.fetch_sub(1, Ordering::Release);
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_same_bytes_hash_alike_and_a_rewrite_does_not() {
-        let a = vec![0u8; 4096];
-        let mut b = a.clone();
-        assert_eq!(hash(&a), hash(&b));
-        b[4000] = 1;
-        assert_ne!(hash(&a), hash(&b));
-    }
-
-    #[test]
-    fn seen_count_stays_in_sync_across_forget() {
-        let _serial = crate::test_serial::lock();
-        let before = SEEN_COUNT.load(Ordering::Acquire);
-        let addr = 0xDEAD_BEEF_0000u64;
-        {
-            let mut guard = SEEN.write();
-            let map = guard.get_or_insert_with(FxHashMap::default);
-            if map.insert(addr, (1, 0)).is_none() {
-                SEEN_COUNT.fetch_add(1, Ordering::Release);
-            }
-            // Overwrite must not double-count.
-            if map.insert(addr, (2, 1)).is_none() {
-                SEEN_COUNT.fetch_add(1, Ordering::Release);
-            }
-        }
-        assert_eq!(SEEN_COUNT.load(Ordering::Acquire), before + 1);
-        forget(addr);
-        assert_eq!(SEEN_COUNT.load(Ordering::Acquire), before);
-        // Forgetting again is a no-op.
-        forget(addr);
-        assert_eq!(SEEN_COUNT.load(Ordering::Acquire), before);
-    }
-}
+mod tests;

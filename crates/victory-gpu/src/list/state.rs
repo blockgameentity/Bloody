@@ -302,6 +302,13 @@ pub(super) extern "win64" fn heaps(this: This, count: u32, heaps: *const This) {
     }
     // SAFETY: the title passes `count` heap pointers.
     let slice = unsafe { std::slice::from_raw_parts(heaps, count as usize) };
+    if super::roots::sampler_heap::enabled() {
+        // The call replaces the whole set: without a sampler heap in it, none is bound.
+        let heap = super::roots::sampler_heap::named(slice);
+        if !super::defer::take(this, || super::defer::Op::SamplerHeap(heap)) {
+            super::roots::sampler_heap::set(this, heap);
+        }
+    }
     let Some((start, heap_count, step)) = slice.iter().find_map(|h| crate::descriptor::view_heap_of(*h)) else {
         return;
     };
@@ -658,7 +665,10 @@ pub(super) extern "win64" fn stencil_ref(this: This, reference: u32) {
         list.stream_mut().push(victory_vulkan::stream::Command::SetStencilReference(reference));
     }
 }
-pub(super) use super::ignored_state as depth_bounds;
+/// `OMSetDepthBounds`: counted (`pipeline::depth_census`), not applied.
+pub(super) extern "win64" fn depth_bounds(_: This, min: f32, max: f32) {
+    crate::pipeline::depth_census::bounds(min, max);
+}
 /// `IASetPrimitiveTopology`: the console's topology.
 ///
 /// Title-wide state, kept in `crate::pipeline::topology`; a pipeline is built

@@ -53,8 +53,13 @@ pub(crate) fn counts() -> Vec<(String, u64)> {
 
 /// `PA_SU_SC_MODE_CNTL` of a native description.
 pub(super) fn described(blocks: &[Block], read: &dyn Fn(usize, &mut [u8]) -> bool) -> Option<u32> {
-    let (words, tail_end) = state_words(blocks, read)?;
+    let Some((words, tail_end)) = state_words(blocks, read) else {
+        super::depth_census::no_state_block();
+        return None;
+    };
     let word = at(&words, tail_end);
+    let depth = super::description::depth_stencil(blocks, read).map(|[control, ..]| control);
+    super::depth_census::native(&words, tail_end, depth, word);
     match word {
         Some(w) => SEEN[(w & 3) as usize].fetch_add(1, Relaxed),
         None => {
@@ -80,8 +85,9 @@ fn at(words: &[u32], tail_end: usize) -> Option<u32> {
 ///
 /// `data` must point at a whole `D3D12_RASTERIZER_DESC`.
 pub(super) unsafe fn stream(data: *const u8) -> u32 {
-    // SAFETY: the caller vouches for the description; these are its first three words.
-    let [_, cull, ccw] = unsafe { data.cast::<[u32; 3]>().read_unaligned() };
+    // SAFETY: the caller vouches for the description; these are its first six words.
+    let [_, cull, ccw, bias, clamp, slope] = unsafe { data.cast::<[u32; 6]>().read_unaligned() };
+    super::depth_census::stream_raster(bias, clamp, slope);
     victory_vulkan::raster_mode::from_d3d12(cull, ccw != 0)
 }
 

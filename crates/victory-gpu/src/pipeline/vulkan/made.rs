@@ -89,7 +89,10 @@ impl Slot {
 
     #[inline]
     fn touch_frame(&self) {
-        self.ever_bound.store(true, Ordering::Relaxed);
+        // A load first (as `compute_slot::Slot`): the flag shares a line with what every binding thread reads.
+        if !self.ever_bound.load(Ordering::Relaxed) {
+            self.ever_bound.store(true, Ordering::Relaxed);
+        }
         let now = crate::frame::current();
         if self.last_used_frame.load(Ordering::Relaxed) != now {
             self.last_used_frame.store(now, Ordering::Relaxed);
@@ -447,6 +450,7 @@ pub(super) fn settle(slot: &Arc<Slot>, topology: u32, made: Option<Built>) -> (O
                         "state=dynamic link=optimized".to_owned(),
                         std::mem::take(&mut linked.stages),
                     );
+                    victory_vulkan::repeat_probe::draws::same_program(fast.handle(), better.handle());
                     let better = Arc::new(better);
                     let _ = slot.better.set(Arc::clone(&better));
                     super::superseded::fast_link_replaced(&fast, &better);
@@ -666,6 +670,10 @@ pub(super) fn made_ok(
         "state=dynamic".to_owned(),
         dump_stages,
     );
+    if victory_vulkan::repeat_probe::draws::enabled() {
+        let keeps = shaders.iter().all(|s| victory_shader::effects::keeps_memory(s.container()));
+        victory_vulkan::repeat_probe::draws::program(pipeline.handle(), keeps);
+    }
     if let Some(queue) = crate::record::shared() {
         let label: Vec<String> = shaders.iter().map(|s| crate::pipeline::compute::labelled(s)).collect();
         victory_vulkan::shader_stats::log(queue.device(), pipeline.handle(), &label.join("+"));

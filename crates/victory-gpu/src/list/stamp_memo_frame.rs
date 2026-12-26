@@ -3,7 +3,7 @@
 //!
 //! A texture the CPU may rewrite in place, and every sampled texture of a resource object, goes the whole way at the
 //! first stamp of a frame: the residency touch, the stale mark, the rewritten check. Those checks are the process's,
-//! not the thread's (`placed_volatile::rewritten` answers once a frame whoever asks), and the thread that ran them has
+//! not the thread's (`placed_volatile::status` answers once a frame whoever asks), and the thread that ran them has
 //! put its answer, with the frame, in the shared level. w238: `stamp_memo.miss_frame` 2.03M, ~2.6 us each, on five
 //! job threads that bind the same materials.
 //!

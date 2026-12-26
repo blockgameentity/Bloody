@@ -25,11 +25,11 @@ use super::Shader;
 use super::draw_state::State;
 
 /// Every lookup of a pipeline by key, hit or miss.
-static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+static LOOKUPS: crate::sharded::Sharded = crate::sharded::Sharded::new();
 
 /// A bind asked for a pipeline.
 pub(super) fn lookup() {
-    LOOKUPS.fetch_add(1, Ordering::Relaxed);
+    LOOKUPS.add(1);
 }
 
 #[derive(Default)]
@@ -102,7 +102,7 @@ pub(super) fn miss(
 /// The totals as a flat JSON object. Field names are what the harness prints.
 fn json(s: &Seen) -> String {
     let (made, refused) = super::vulkan::counts();
-    let lookups = LOOKUPS.load(Ordering::Relaxed);
+    let lookups = LOOKUPS.get();
     let mut fields: Vec<(String, u64)> = [
         ("lookups", lookups),
         ("hits", lookups.saturating_sub(s.keys)),
