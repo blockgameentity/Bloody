@@ -42,7 +42,11 @@ fn fnv(state: &mut u64, bytes: &[u8]) {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    // At run time, never `env!`: cargo and sccache reuse a build script another checkout compiled, and `env!` then names that
+    // checkout. On 2026-12-26 the fingerprint stood still from 11:11 to 15:00 that way and loads replayed old translations.
+    let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it"));
+    println!("cargo:rustc-env=VICTORY_TRANSLATOR_FROM={}", here.display());
+    let crates = here.join("..");
     let mut state = 0xcbf2_9ce4_8422_2325u64;
     for name in ["victory-shader", "victory-spirv", "victory-spirv-emit"] {
         let crate_dir = crates.join(name);

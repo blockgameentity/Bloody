@@ -198,6 +198,9 @@ enum Command {
         /// and exit: static, no device, no archive.
         #[arg(long)]
         translator_id: bool,
+        /// Print the folder whose sources that id was taken from, and exit.
+        #[arg(long)]
+        translator_from: bool,
         /// Print every environment switch a cached translation is keyed by, one per
         /// line, and exit: static, no device, no archive.
         #[arg(long)]
@@ -385,6 +388,7 @@ fn main() -> Result<()> {
             warm,
             warm_pipelines,
             translator_id,
+            translator_from,
             key_vars,
         } => {
             if key_vars {
@@ -394,6 +398,10 @@ fn main() -> Result<()> {
                 for v in all {
                     println!("{v}");
                 }
+                return Ok(());
+            }
+            if translator_from {
+                println!("{}", victory_shaders::fast_cache::TRANSLATOR_FROM);
                 return Ok(());
             }
             if translator_id {

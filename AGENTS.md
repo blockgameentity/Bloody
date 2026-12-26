@@ -201,6 +201,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
   - **Cache folder:** the device's SPIR-V feature bits and the interlock bit are part of the SPIR-V cache folder name
     (`-sf<hex>`, `-il`). A new driver or GPU means a cold warm.
   - **Warming:**
+    - **Loads w340 to w353 (2026-12-26, 11:11 to 15:00) ran shaders translated by the 10:43 emitter:** the translator id was taken from another
+      checkout's sources (a build script reused with its `env!` path), so no emitter change after `34e513ad5` was live in them. Fixed; `scripts/warmd` now
+      refuses a binary whose id is not from its own checkout (`victory translate --translator-from`; `WARMD_ANY_SOURCE=1` = go on).
     - **The driver's own disk cache is off for a run with the binary store (2026-12-26, `VICTORY_DRIVER_DISK_CACHE=1` = old).** With it on, every stored
       pipeline carried a 2 MiB dictionary, on disk and in host memory (~5 GiB a load). The driver also trains one inside a process after 300-400 compiles: the store
       refuses such entries and the offline warm goes on in a fresh process (`round N done`). `docs/status/driver-dictionary-2026-12-26.md`.

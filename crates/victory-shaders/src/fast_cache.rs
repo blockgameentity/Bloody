@@ -14,6 +14,8 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 /// The translator build (`build.rs`: a hash of the translator crates' sources).
 pub const TRANSLATOR_HASH: &str = env!("VICTORY_TRANSLATOR_HASH");
+/// The folder whose sources [`TRANSLATOR_HASH`] was taken from (`scripts/warmd` refuses another checkout's).
+pub const TRANSLATOR_FROM: &str = env!("VICTORY_TRANSLATOR_FROM");
 
 /// Debug probes that make one-off modules (painted colours, stamps): the cache is bypassed
 /// while any is set, so a probe run never fills the disk with modules nobody reuses.
