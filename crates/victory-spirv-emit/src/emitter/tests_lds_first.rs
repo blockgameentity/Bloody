@@ -52,14 +52,19 @@ fn phases_behind_an_exchanged_first_lane_read_are_ordered() {
     assert_eq!(on, vec![64; 64]);
 }
 
-/// In a divergent arm there is no exchange: each half has a word of its own.
+/// `s_cbranch_vccz` asks the console wave. The exact plan, which the lane read brings, exchanges that
+/// answer, so the arm is the whole workgroup's (lanes 0..6 alone hold the bit) and its phases are ordered.
 #[test]
-fn a_first_lane_read_in_a_divergent_arm_stays_tainted() {
+fn a_first_lane_read_behind_a_wave_test_is_the_whole_groups() {
     let arm = behind(&[V_READFIRSTLANE_S2_V0]);
     // `v_cmp_gt_u32 vcc, 7, v0`.
     let mut w = vec![0x7D88_0000 | (128 + 7), S_CBRANCH_VCCZ | arm.len() as u32];
     w.extend(arm);
-    assert!(!lds_block_uniform(&whole(&w)));
+    let p = whole(&w);
+    assert!(lds_block_uniform(&p));
+    let (on, notes) = sums(&p, true, 32);
+    assert!(missed(&notes).is_empty(), "{notes:?}");
+    assert_eq!(on, vec![64; 64]);
 }
 
 /// The read of a `v_mov` copy is no exchange, it is the SGPR: here a clock, each half's own.

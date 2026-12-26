@@ -415,18 +415,21 @@ const V_ADD_V8_5_V0: u32 = 0x4A10_0085;
 const V_ADD_V3_S2_V3: u32 = 0x4A06_0602;
 
 /// [`shared_join`] with the lane read in block 7 and the LDS read in block 8: the uniform block between the
-/// two phases, which groups 1 and 3 may skip, has no LDS access and so no barrier of the LDS plan.
-fn lane_read_between_phases() -> NativeProgram {
+/// two phases, which groups 1 and 3 may skip. The test in block 2 is the wave's (the lane read brings the
+/// exact plan): no lane holds the bit, so all of group 0 writes. Without `phases`, moves stand in for the
+/// LDS accesses: the same graph, and no barrier of the LDS plan.
+fn lane_read_between(phases: bool) -> NativeProgram {
+    let lds = |access: [u32; 2]| if phases { access } else { [V_MOV_V5_0; 2] };
     let mut w = vec![V_MOV_V1_0, V_MOV_V2_1, V_ADD_V8_5_V0, group_is(3), S_CBRANCH_SCC1 | 9]; // 0
     w.extend([group_is(1), S_CBRANCH_SCC1 | 9]); // 1
-    w.extend([V_CMP_GT_VCC_V0 | (128 + 32), S_CBRANCH_VCCZ | 2]); // 2
+    w.extend([V_CMP_GT_VCC_V0 | 128, S_CBRANCH_VCCZ | 2]); // 2
     w.extend([V_MOV_V5_0, S_BRANCH | 7]); // 3
-    w.extend(DS_WRITE_V1_V2); // 4
+    w.extend(lds(DS_WRITE_V1_V2)); // 4
     w.push(S_BRANCH | 4);
     w.extend([V_MOV_V5_0, S_BRANCH | 2]); // 5
     w.extend([V_MOV_V5_0, S_BRANCH | 1]); // 6
     w.push(V_READFIRSTLANE_S2_V8); // 7
-    w.extend(DS_READ_V3_V1); // 8
+    w.extend(lds(DS_READ_V3_V1)); // 8
     w.extend([V_ADD_V3_S2_V3, S_ENDPGM]);
     program(&w, [64, 1, 1])
 }
@@ -447,7 +450,7 @@ fn held(p: &NativeProgram) -> (ir::Program, Structured, Vec<bool>, Vec<bool>) {
 #[test]
 fn a_block_with_a_lane_exchange_is_not_copied() {
     use super::structure::{EARLY_JOIN, EARLY_JOIN_SPLIT, SINK_FIRST};
-    let (ir, st, held, emits) = held(&lane_read_between_phases());
+    let (ir, st, held, emits) = held(&lane_read_between(false));
     assert_eq!(ir.blocks.len(), 9);
     assert!(!emits.get(7).copied().unwrap_or(false), "no barrier of the LDS plan: {emits:?}");
     assert!(held[7], "{held:?}");
@@ -464,11 +467,13 @@ fn a_block_with_a_lane_exchange_is_not_copied() {
 /// Run: both halves take the first lane's word and read what the upper half wrote.
 #[test]
 fn a_lane_exchange_between_two_phases_is_met_by_every_lane() {
-    let p = lane_read_between_phases();
+    let p = lane_read_between(true);
     for group_x in 0..4 {
         let (v3, notes) = sums_in(&p, true, 32, group_x);
-        assert!(notes.is_empty(), "group {group_x}: {notes:?}");
+        assert!(missed(&notes).is_empty(), "group {group_x}: {notes:?}");
         if group_x == 0 {
+            // (The other groups read an LDS word nobody wrote.)
+            assert!(notes.is_empty(), "{notes:?}");
             assert_eq!(v3, vec![6; 64]);
         }
     }

@@ -80,10 +80,10 @@ fn a_barrier_in_an_open_pass_is_not_dropped_as_covered_by_a_later_one() {
     kept_only_by_the_tracker(&t);
 }
 
-/// What the tracker put in front of the pass is in the ledger, so a barrier in the pass with no compute
-/// work since does not end it.
+/// What the tracker puts in front of a pass splits no pass the widened stream keeps whole. (Both split this
+/// one: the first barrier is dropped as covered by the second, which then has compute work to order.)
 #[test]
-fn an_ordered_record_does_not_end_the_pass() {
+fn an_ordered_record_ends_no_pass_of_its_own() {
     let mut t = title();
     t.dispatch(&[], &[0], false, None);
     compute_to_compute(&mut t);
@@ -93,12 +93,12 @@ fn an_ordered_record_does_not_end_the_pass() {
     t.draw(ATTACHMENT, &[], &[], Some(0), false);
     t.push(Command::EndRendering);
     assert_eq!(lost(&t, EXACT), Vec::<String>::new());
-    let live = record(&t.commands, EXACT, usize::MAX);
-    let at = |id: usize| {
-        live.issued.items.iter().position(|i| matches!(i, super::hb::Item::Work(w) if *w == id)).unwrap()
+    let shape = |exact: bool| -> Vec<Option<usize>> {
+        let live = record(&t.commands, Rules { exact, ..EXACT }, usize::MAX);
+        let work = |i: &super::hb::Item| if let super::hb::Item::Work(w) = i { Some(*w) } else { None };
+        live.issued.items.iter().map(work).collect()
     };
-    let draws: Vec<usize> = (0..t.commands.len()).filter(|&i| crate::stream_opt::is_draw(&t.commands[i])).collect();
-    assert_eq!(at(draws[0]) + 1, at(draws[1]));
+    assert_eq!(shape(true), shape(false));
 }
 
 #[test]

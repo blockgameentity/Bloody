@@ -146,7 +146,8 @@ fn far_skip_program(test: u32) -> NativeProgram {
 
 #[test]
 fn a_wave_count_behind_a_far_skip_is_the_console_waves() {
-    let v3 = std::collections::BTreeSet::from([victory_shader::ir::Reg::V(3)]);
+    // The count and what it decides (a lane that never writes v3 is not compared, so v3 alone shows no miss).
+    let v3 = std::collections::BTreeSet::from([victory_shader::ir::Reg::S(2), victory_shader::ir::Reg::V(3)]);
     let far = |on: bool| {
         // SAFETY: nextest runs each test in its own process; these tests are single-threaded.
         unsafe { std::env::set_var("VICTORY_LANE_EXACT_FAR", if on { "1" } else { "0" }) }
