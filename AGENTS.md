@@ -153,7 +153,7 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       `map_readback.{map_buffer,copied,written}`. The water's CPU views do not use `Map` and still read old memory.
     - `VICTORY_DEPTH_BIAS` (default on 2026-12-26, CPU-proved only; `=0` = old): the depth bias, clamp and slope of stream pipelines, read and dropped
       before (~8,600 pipelines a run, shadow casters by their values). Dynamic state: no key and no translation moves, but every graphics pipeline
-      needs **one warm** (`warm-state-4`); the switch itself needs none. Read `depth_bias.*` and the `depth bias: constant=...` log lines (first 32); a
+      needs **one warm** (`warm-state-5`); the switch itself needs none. Read `depth_bias.*` and the `depth bias: constant=...` log lines (first 32); a
       frame dump's `depth:` tag ends in `bias=constant/clamp/slope`.
     - `VICTORY_FORMAT_STAND_IN=1` (**off**, not run yet, no warm): a B5G5R5A1 / B4G4R4A4 / R9G9B9E5 texture with unordered access is made as RGBA8 /
       RGBA16F where the device cannot store to it. The title has one such full-screen target (86); without the switch its compute writes are lost.
@@ -428,7 +428,7 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   Depth-only mesh draws are probed too (2026-12-26, never run on a device; `VICTORY_REPEAT_PROBE_DRAWS=<n>`, default the same n, `=0` none): mesh / raster / miss / doubled per pipeline.
   Take an odd n, or the same draw of a pipeline is sampled every frame. Which depth and stencil states may be repeated, and why: `repeat_probe/draws.rs`.
   `scripts/gpu-counters/run` = hardware counters; sampling needs root and has never been run.
-- **What a draw's time follows (2026-12-26, never run on a device): `VICTORY_DRAW_STATS=<n>`** (off; runtime, no warm; needs `VICTORY_GPU_TIMESTAMPS=1`) puts pipeline
+- **What a draw's time follows (2026-12-26): `VICTORY_DRAW_STATS=<n>`** (off; **needs its own warm**: the query features are in the driver's pipeline keys, w337 found 33 of 937 parts; run `scripts/load --warm <name> VICTORY_GPU_TIMESTAMPS=1 VICTORY_DRAW_STATS=31`) puts pipeline
   statistics queries around the draws of one frame in n. `<out>/draw-stats.tsv`, and in `report.txt` the `draw stats` table: the 30 dearest draw pipelines of the steady window with ms/frame,
   ns per fragment, ns per mesh workgroup, us per draw and frag/px (fragments per pixel of the whole target: the least the overdraw can be). `--rereport` prints it again from the file (second half of the run).
   Off together with `VICTORY_REPEAT_PROBE`, `VICTORY_GPU_MARKS=kinds` and `VICTORY_GPU_TS_HOT`; not with `--repeat` (one file per out dir). The queries may slow the measured frames: no speed claims from such a load.

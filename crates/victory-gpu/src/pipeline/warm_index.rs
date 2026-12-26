@@ -71,6 +71,11 @@ pub fn salt_of(wave: u32, get: impl Fn(&str) -> Option<String>) -> String {
     if victory_vulkan::wg_fold::target_from(get("VICTORY_WG_FOLD").as_deref()).is_some() {
         s.push_str(" VICTORY_WG_FOLD_PUSH=1");
     }
+    // The device gets the statistics query features, and with them the driver gives every pipeline another key: w337
+    // found 33 of 937 parts in a store warmed without the switch.
+    if get("VICTORY_DRAW_STATS").is_some_and(|v| v.trim().parse::<u64>().is_ok_and(|n| n > 0)) {
+        s.push_str(" VICTORY_DRAW_STATS=1");
+    }
     for name in SALT_VARS {
         let value = get(name).unwrap_or_default();
         // Only whether a dump directory is set changes the flags, not its path.
@@ -353,6 +358,10 @@ mod tests {
         let fold = |value: &str| salt_of(32, |k| (k == "VICTORY_WG_FOLD").then(|| value.into()));
         assert_eq!(plain, fold("1"), "default is on");
         assert_ne!(plain, fold("0"), "turning wg_fold off drops the offset-128 push range from Layout::new");
+        let draws = |value: &str| salt_of(32, |k| (k == "VICTORY_DRAW_STATS").then(|| value.into()));
+        assert_eq!(plain, draws("0"), "off keeps every key");
+        assert_ne!(plain, draws("31"), "the query features are in the driver's key");
+        assert_eq!(draws("31"), draws("7"), "how often is not a pipeline property");
         let stats = salt_of(32, |k| (k == "VICTORY_SHADER_STATS").then(|| "1".into()));
         assert_ne!(plain, stats, "capture-statistics flag is in the driver's key");
         let d1 = salt_of(32, |k| (k == "VICTORY_SASS_DUMP").then(|| "/tmp/a".into()));

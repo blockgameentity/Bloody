@@ -375,7 +375,8 @@ fn warmd_signs_the_state_version_and_the_layout_switches() {
     let named: Vec<&str> = named.split_whitespace().collect();
     let fold = ["VICTORY_WG_FOLD", "VICTORY_WG_FOLD_MAX_KIB", "VICTORY_WG_FOLD_SUBGROUP"];
     assert_eq!(named[0], "VICTORY_QUAD_MASK_DYNAMIC");
-    assert_eq!(named[1..], fold);
+    assert_eq!(named[1..4], fold);
+    assert_eq!(named[4..], ["VICTORY_DRAW_STATS"]);
     assert!(named.iter().all(|v| PIPELINE_VARS.contains(v)), "an A/B side splits its warm by the same switches");
     assert!(warmd.lines().any(|l| l.trim_start().starts_with("sig=") && l.contains("$sv") && l.contains("$keyed")));
 }

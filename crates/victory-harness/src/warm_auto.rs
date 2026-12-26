@@ -200,7 +200,7 @@ pub fn hashes_of_token(t: &str) -> Vec<String> {
 /// Switches that change what a warm builds without being in a translation key:
 /// how pipelines are made, which programs exist, and where the compiled code
 /// is kept (`VICTORY_PIPELINE_STORE`: a binary-store side warms its own store).
-const PIPELINE_VARS: [&str; 11] = [
+const PIPELINE_VARS: [&str; 12] = [
     // One quad-mask twin a program, and a push range in every pipeline's layout.
     "VICTORY_QUAD_MASK_DYNAMIC",
     // A foldable compute pipeline also builds its folded sibling (`victory_vulkan::wg_fold`); the size cap
@@ -208,6 +208,8 @@ const PIPELINE_VARS: [&str; 11] = [
     "VICTORY_WG_FOLD",
     "VICTORY_WG_FOLD_MAX_KIB",
     "VICTORY_WG_FOLD_SUBGROUP",
+    // The device gets the statistics query features, which are in the driver's pipeline keys.
+    "VICTORY_DRAW_STATS",
     "VICTORY_GPL",
     "VICTORY_GPL_RELINK",
     "VICTORY_HOST_MAX_WAVE",
