@@ -175,7 +175,7 @@ mod read_probe_tests;
 mod xor_tests;
 pub(crate) use storage::{storage_placed_view, storage_read_view, storage_view};
 pub(crate) mod warm_list;
-pub(crate) use level::{Level, refresh as refresh_level};
+pub(crate) use level::{Level, refresh as refresh_level, refresh_rect};
 use made::{linear_mip0, span, track_writable_phys};
 pub(crate) use made::{
     memory_changed, memory_changed_kind, missed, missed_count, note_bound_slot,
@@ -540,29 +540,6 @@ pub(crate) fn has(resource: This) -> bool {
 pub(crate) fn counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     (COUNTS[0].load(Relaxed), COUNTS[1].load(Relaxed))
-}
-
-/// After a copy wrote texels `(x, y, width, height)` of mip 0 into a
-/// texture's memory at `mip0`, copies that rectangle into its image, if the
-/// image exists and was filled from memory ([`UPLOADED`]). An image made
-/// later reads the memory whole, so it needs nothing. Keys are tried in
-/// order (the resource, then its address for a placed view).
-///
-/// # Safety
-///
-/// `mip0` must be readable for the image's whole mip 0.
-pub(crate) unsafe fn refresh(
-    device: &Device,
-    keys: &[usize],
-    mip0: *const u8,
-    rect: (u32, u32, u32, u32),
-) -> Option<Result<(), String>> {
-    let key = keys.iter().copied().find(|&k| UPLOADED.contains(k))?;
-    let image = TARGETS.with_ref(key, |target| {
-        (target.mip_shift == 0).then(|| std::sync::Arc::clone(&target.image))
-    })??;
-    // SAFETY: the caller vouches for `mip0`.
-    Some(unsafe { victory_vulkan::upload::refresh_region(device, &image, mip0, rect) })
 }
 
 /// Whether the image kept for `resource` was made from title memory (a

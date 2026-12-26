@@ -69,3 +69,39 @@ pub(crate) fn refresh(
         Err(why) => Level::Refused(why),
     }
 }
+
+/// Copies the texels `(x, y, width, height)` of `mip0` (all of mip 0 of `desc` as packed rows; only the
+/// rectangle is read) into the image kept under the first of `keys` that has one made from memory, if its
+/// mip 0 has `desc`'s size.
+///
+/// # Safety
+///
+/// `mip0` must be readable for the whole of mip 0 of `desc`.
+pub(crate) unsafe fn refresh_rect(
+    device: &Device,
+    keys: &[usize],
+    desc: &ResourceDesc,
+    mip0: *const u8,
+    rect: (u32, u32, u32, u32),
+) -> Level {
+    use victory_vulkan::upload::byte_size;
+    let Some(key) = keys.iter().copied().find(|&k| UPLOADED.contains(k)) else {
+        return Level::NoImage;
+    };
+    let Some(image) = TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image)) else {
+        return Level::NoImage;
+    };
+    let have = image.description();
+    let bytes = byte_size(have.format, have.width, have.height);
+    let same = desc.vulkan_image().is_ok_and(|w| {
+        (w.width, w.height) == (have.width, have.height) && byte_size(w.format, w.width, w.height) == bytes
+    });
+    let Some(bytes) = bytes.filter(|_| same) else {
+        return Level::NoImage;
+    };
+    // SAFETY: the image's mip 0 takes as many bytes as `desc`'s, which the caller vouches for.
+    match unsafe { victory_vulkan::upload::refresh_region(device, &image, mip0, rect) } {
+        Ok(()) => Level::Done(bytes),
+        Err(why) => Level::Refused(why),
+    }
+}
