@@ -242,6 +242,11 @@ fn buffer_of_slot(slot_addr: u64) -> Result<([u32; 3], crate::descriptor::View, 
     Ok((words, view, target, bytes, stride))
 }
 
+/// The title memory of the buffer that the descriptor at `slot_addr` views.
+pub(in crate::list) fn buffer_range(slot_addr: u64) -> Option<(u64, u32)> {
+    buffer_of_slot(slot_addr).ok().map(|(_, _, at, len, _)| (at, len))
+}
+
 /// The buffer ranges a write through the descriptor at `slot_addr` can reach: the view's window, and its append counter's
 /// buffer. Nothing for a slot that holds no unordered buffer view: an image is no title memory.
 pub(crate) fn uav_ranges(slot_addr: u64) -> smallvec::SmallVec<[(u64, u64); 2]> {

@@ -484,6 +484,9 @@ impl Wants {
     }
 }
 
+#[path = "tex_lazy_first.rs"]
+pub(super) mod first;
+
 static STATE: Mutex<Option<Wants>> = Mutex::new(None);
 static WAKE: Condvar = Condvar::new();
 static STARTED: std::sync::Once = std::sync::Once::new();

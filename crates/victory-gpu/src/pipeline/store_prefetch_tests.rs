@@ -244,3 +244,12 @@ fn max_entries_defaults_to_1024_and_allows_override() {
     assert_eq!(max_entries_from(Some("0")), 0);
     assert_eq!(max_entries_from(Some(" 3000 ")), 3000);
 }
+
+#[test]
+fn the_pipelines_of_bakes_come_first_waited_for_before_or_not() {
+    let hot = format!("{A}\n{B}\n{C}\n{COMPUTE}\n");
+    let bake = |h: &str| h == "6666666666666666" || h == "3333333333333333" || h == "7777777777777777";
+    let mut entries = plan_scope(&format!("{A}\n{C}\n"), &hot, 100, false, |_| false);
+    assert_eq!(bakes_first(&mut entries, &hot, bake), 2);
+    assert_eq!(tokens(&entries), [B, C, A], "B was never waited for; C is there once; a compute entry is no prefetch");
+}

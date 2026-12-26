@@ -42,6 +42,8 @@ pub(crate) struct Compute {
     pub(crate) hint: Option<crate::dispatch_hint::Bound>,
     /// Whether the program updates memory with atomics (`taint::accumulates`), read when first needed.
     accumulates: OnceLock<bool>,
+    /// Its name if it is part of a bake (`list::bake`).
+    pub(crate) bake: Option<&'static str>,
     /// `(skipped, why)` by whether ray tracing is on (the movie policy only names pixel programs).
     skip: [OnceLock<(bool, Option<&'static str>)>; 2],
     /// The count of binds left out by policy, made at the first one.
@@ -91,6 +93,8 @@ pub(crate) struct Graphics {
     writes_fallback: Arc<[u8]>,
     /// Shared mesh shader hash if present, so `mesh_probe` avoids scanning and `to_string()`.
     pub(crate) mesh_hash: Option<Arc<str>>,
+    /// Its name if it is part of a bake (`list::bake`).
+    pub(crate) bake: Option<&'static str>,
     /// `(skipped, why)` by whether `settled_movie::skip_all_movies()` is enabled.
     skip: [OnceLock<(bool, Option<&'static str>)>; 2],
     /// The host pipelines it was bound as (`VICTORY_BIND_KEY_CACHE=1`).
@@ -204,6 +208,7 @@ fn build(p: &Pipeline) -> Option<Facts> {
     let shader = Arc::clone(p.shaders.iter().find(|s| s.stage == "compute")?);
     let hash: Arc<str> = shader.hash().into();
     Some(Facts::Compute(Compute {
+        bake: crate::list::bake::among(std::iter::once(shader.hash())),
         slot: compute::slot_handle(&shader),
         hint: crate::dispatch_hint::bind_parts(&hash, shader.container()),
         hash,
@@ -237,6 +242,7 @@ fn build_graphics(p: &Pipeline) -> Graphics {
         int_inputs,
         writes_resolved,
         writes_fallback,
+        bake: crate::list::bake::among(p.shaders.iter().map(|s| s.hash())),
         mesh_hash,
         skip: Default::default(),
         keys: Default::default(),

@@ -9,6 +9,19 @@ use super::made::Slot;
 impl Slot {
     /// Waits for a started make up to `limit`, in the warm book or not; whether it ended. `false`: the caller waits as for any draw.
     pub(super) fn wait_once(&self, hash: &str, limit: Duration) -> bool {
+        self.wait_started(|| bind_wait::wait_drawn(hash, limit, &self.bind_waited, || self.ended()))
+    }
+
+    /// [`Slot::wait_once`] for a bake known by name (`bind_wait::drawn_once`), in whatever pass and however its bind waited.
+    pub(super) fn wait_baked(&self, hash: &str, limit: Duration) -> bool {
+        self.wait_started(|| bind_wait::wait_baked(hash, limit, || self.ended()))
+    }
+
+    fn ended(&self) -> bool {
+        self.is_finished() || !self.started.load(Ordering::Acquire)
+    }
+
+    fn wait_started(&self, wait: impl FnOnce() -> bool) -> bool {
         if !self.started.load(Ordering::Acquire) {
             return false;
         }
@@ -16,7 +29,7 @@ impl Slot {
         self.blocked.fetch_max(async_queue::MAX_URGENCY, Ordering::Relaxed);
         let _budget = crate::counters::time(crate::counters::Stage::PipeWait);
         // A refusal that is asked again later is "not started": nothing to wait for now.
-        bind_wait::wait_drawn(hash, limit, &self.bind_waited, || self.is_finished() || !self.started.load(Ordering::Acquire));
+        wait();
         self.is_finished()
     }
 }
@@ -40,6 +53,22 @@ mod tests {
         // Not in the warm book (`known`), and longer than the 50 ms of a frame.
         assert!(slot.wait_once("aa", Duration::from_secs(20)));
         assert!(slot.blocked.load(Ordering::Relaxed) >= async_queue::MAX_URGENCY);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_bake_is_waited_for_after_its_bind_gave_up() {
+        let _serial = crate::test_serial::lock();
+        let slot = Arc::new(Slot::default());
+        slot.started.store(true, Ordering::Release);
+        slot.bind_waited.store(true, Ordering::Release);
+        let made = Arc::clone(&slot);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            made.set_refused_if_empty();
+        });
+        assert!(!slot.wait_once("aa", Duration::from_secs(20)), "lost before");
+        assert!(slot.wait_baked("aa", Duration::from_secs(20)));
         worker.join().unwrap();
     }
 

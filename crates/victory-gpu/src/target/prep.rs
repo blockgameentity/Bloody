@@ -370,6 +370,25 @@ pub(super) fn settle(key: usize) -> bool {
     true
 }
 
+/// The textures other threads are making now (`list::bake`).
+pub(crate) fn makers() -> Vec<usize> {
+    if CLAIMS.n.load(Relaxed) == 0 {
+        return Vec::new();
+    }
+    let me = std::thread::current().id();
+    CLAIMS.state.lock().held.iter().filter(|(_, h)| matches!(h, Hold::Making(t) if *t != me)).map(|(k, _)| *k).collect()
+}
+
+/// Whether one of `keys` is still being made.
+pub(crate) fn still_making(keys: &[usize]) -> bool {
+    keys.iter().any(|&k| CLAIMS.held_by_other(k))
+}
+
+#[cfg(test)]
+pub(crate) fn test_claim(key: usize) -> impl Drop {
+    CLAIMS.try_claim(key).expect("free")
+}
+
 /// Whether nothing about `key` is in flight: no other maker, nothing to check.
 pub(super) fn quiet(key: usize) -> bool {
     !claims_on() || (!CLAIMS.held_by_other(key) && !is_prepared(key))

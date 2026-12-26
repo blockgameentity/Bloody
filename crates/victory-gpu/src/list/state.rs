@@ -225,6 +225,7 @@ pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
 /// command (if any) so callers can emit it under the same stream lock.
 pub(super) fn flush_roots_cmd(this: This, compute: bool) -> Option<victory_vulkan::stream::Command> {
     crate::gpu_writes::uses::work(this as usize, compute);
+    super::bake::work(this, compute);
     let offset = super::roots::flush_if_dirty(this, compute)?;
     let bind = if compute {
         crate::pipeline::compute::sets_command(offset)

@@ -43,6 +43,7 @@ pub(super) extern "win64" fn set_pipeline(this: This, pipeline: This) {
         // on a Vulkan target, and a bisect with it measured nothing.
         let skip_why = crate::pipeline::skip_reason(pipeline);
         let skipped = skip_why.is_some();
+        bake::bound(this, crate::pipeline::compute::is_compute(&shaders), bake::among(shaders.iter().map(|s| s.hash())));
         crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
         crate::settled_movie::note_bind_for_movie(shaders.iter().map(|s| (s.stage, s.hash())));
         // `VICTORY_LOOP_LIMIT_COUNT=1`: name every bound program's bucket for `loop limit hit: <hash> <name> N`.
@@ -141,6 +142,7 @@ pub(super) extern "win64" fn set_pipeline(this: This, pipeline: This) {
 fn graphics_bind(this: This, pipeline: This, gfx: &crate::pipeline::bind_facts::Graphics) {
     let (shaders, screen_bits) = gfx.shaders_and_screen_bits();
     let (skipped, skip_why) = gfx.skipped(pipeline);
+    bake::bound(this, false, gfx.bake);
     if crate::screen::log_enabled() {
         crate::screen::note_bind(shaders.iter().map(|s| (s.stage, s.hash())));
     } else {

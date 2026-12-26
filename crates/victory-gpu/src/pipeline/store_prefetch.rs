@@ -227,6 +227,18 @@ pub(super) fn prioritize_core(entries: &mut [Entry], hot: &str) {
     });
 }
 
+/// Puts the pipelines of `hot` that `bake` names at the front: draws the title makes once (`list::bake`) must not meet a pipeline that is
+/// not made, whether an earlier run waited for them or not. How many there are.
+fn bakes_first(entries: &mut Vec<Entry>, hot: &str, bake: impl Fn(&str) -> bool) -> usize {
+    let mut front: Vec<Entry> = parse_text(hot).into_iter().filter(|e| can_prefetch(e) && e.hashes().into_iter().any(&bake)).collect();
+    let n = front.len();
+    let known: FxHashSet<String> = front.iter().map(Entry::format).collect();
+    entries.retain(|e| !known.contains(&e.format()));
+    front.append(entries);
+    *entries = front;
+    n
+}
+
 /// The 16-hex hash of a container, as `Shader::hash`.
 #[cfg_attr(not(test), allow(dead_code))]
 fn hash16(bytes: &[u8]) -> String {
@@ -418,6 +430,13 @@ fn run(archive: &std::path::Path) {
         entries.retain(|e| !is_depth_only(e));
     }
     prioritize_core(&mut entries, &hot_text);
+    // The name table loads on a thread of its own.
+    let named = Instant::now() + Duration::from_secs(10);
+    while !victory_shaders::names::loaded() && Instant::now() < named {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let bakes = bakes_first(&mut entries, &hot_text, |h| super::bind_wait::drawn_once(std::iter::once(h)));
+    tracing::info!(bakes, entries = entries.len(), "store prefetch: the pipelines of bakes come first");
     drop(hot_text);
     PLANNED.store(entries.len() as u64, Relaxed);
     if entries.is_empty() {

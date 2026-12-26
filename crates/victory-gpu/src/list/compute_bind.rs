@@ -24,6 +24,7 @@ fn command_of(f: &Compute, skipped: bool) -> Option<Command> {
 /// Binds `pipeline` (facts `f`) on list `this`.
 pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
     let (skipped, why) = f.skipped(pipeline);
+    super::bake::bound(this, true, f.bake);
     let _ab = crate::ab::list_scope(this as usize);
     let command = command_of(f, skipped);
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);

@@ -501,6 +501,7 @@ fn submit_to_vulkan(queue_id: usize, queue_kind: u32, lists: &[This]) {
     // between its `Reset` and now. A list that set none has none (D3D12: a
     // fresh list has no pipeline): its draws are refused at recording and
     // counted (`inject::edges`), never run under another list's pipeline.
+    crate::list::bake::before_submit(lists);
     let mut streams = prepare::inject(streams, lists);
     crate::list::map_readback::append(&mut streams);
     drop(inject_span);

@@ -36,6 +36,8 @@ pub(super) mod heap_stamp;
 pub(crate) use heap_stamp::uav_ranges;
 #[path = "heap_sweep.rs"]
 mod heap_sweep;
+#[path = "heap_settle.rs"]
+pub(crate) mod settle;
 
 use heap_stamp::{commit_slice, stamp_jobs_into};
 #[cfg(test)]
@@ -861,6 +863,7 @@ fn ensure_imported(start: u64, count: u32, step: u64, epoch: u64) -> Option<u64>
 }
 
 fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
+    let _running = settle::running();
     heap_stamp::flush_urgent();
     let mut serial = Some(PUBLISH_LOCK.lock(&PUBLISH));
     if allow_cached {

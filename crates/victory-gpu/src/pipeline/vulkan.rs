@@ -530,7 +530,7 @@ fn bind_or_queue_plain(
             // composite, so its dropped draws weigh like a present pass.
             super::async_queue::note_blocked(&slot.blocked, post_or_present || lighting_or_sky);
             // A draw the title makes once: lost now is lost for good. Without target formats it is not the draw's own pipeline.
-            let once = !color.is_empty() && super::bind_wait::drawn_once(shaders.iter().map(|s| s.hash()));
+            let once = (!color.is_empty() || depth.is_some()) && super::bind_wait::drawn_once(shaders.iter().map(|s| s.hash()));
             if first {
                 let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                 // In the warm book: a cache hit another lane may borrow (`lane_borrow`).
@@ -776,6 +776,9 @@ fn bind_in_inner(
     let wait = wait || sync.is_some();
     let hold = |slot: &Slot| match sync {
         Some(limit) => slot.wait_for(limit),
+        // A bake by its name: its scratch target may be one that every frame draws, and its bind may have used the slot's one wait up.
+        None if super::bind_wait::drawn_once(shaders.iter().map(|s| s.hash()))
+            && slot.wait_baked(shaders.last().map_or("", |s| s.hash()), super::bind_wait::limit()) => {}
         None if once && slot.wait_once(shaders.last().map_or("", |s| s.hash()), super::bind_wait::limit()) => {}
         None => slot.wait(),
     };

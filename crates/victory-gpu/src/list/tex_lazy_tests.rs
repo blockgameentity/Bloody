@@ -257,3 +257,26 @@ fn with_dedup_disabled_allows_concurrent_duplicate_addr() {
     assert_eq!(batch.len(), 2, "legacy mode (dedup=false) pops both");
     assert!(w.making_addrs.is_empty());
 }
+
+#[test]
+fn what_a_bake_waits_for_is_made_before_newer_wants() {
+    let _serial = crate::test_serial::lock();
+    let mut w = Wants::new(8);
+    let now = Instant::now();
+    let mut dropped = vec![];
+    for i in 1..=4u64 {
+        w.owe(i * 32, want(i), now, &mut dropped);
+    }
+    let bake = [32, 64, 999];
+    assert_eq!(w.first(&bake), 2, "999 is owed nothing");
+    let (a, wa) = w.take().unwrap();
+    let (b, wb) = w.take().unwrap();
+    assert_eq!((a, b), (64, 32));
+    assert_eq!(w.left(&bake), 2, "being made is not made");
+    w.finish(a, &wa, true, now);
+    w.finish(b, &wb, false, now);
+    assert_eq!(w.left(&bake), 0, "a refused one is not waited for");
+    assert_eq!(w.queued(), 2);
+    let rest: Vec<u64> = std::iter::from_fn(|| w.take().map(|t| t.0)).collect();
+    assert_eq!(rest, [128, 96], "each once");
+}

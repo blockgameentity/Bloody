@@ -20,16 +20,11 @@ const MOST_MS: u64 = 2_000;
 const BUDGET: Duration = Duration::from_secs(4);
 const POLL: Duration = Duration::from_micros(200);
 
-/// Whether a draw with these programs is one the title makes once: `*_BakeDecorations*` paints badges, name plates and tattoos into
-/// a character's textures (w290: five late pipelines of it, 1-14 ms each, one bind each). Such a graphics bind waits as a compute
-/// bind does.
+/// Whether a draw with these programs is one the title makes once: `*_BakeDecorations*` and `PS_DecorationBlend_*` paint badges, name plates
+/// and tattoos into a character's textures (w290: five late pipelines of it, 1-14 ms each, one bind each). Such a graphics bind waits as a
+/// compute bind does, and its submission waits again ([`wait_baked`]).
 pub(super) fn drawn_once<'a>(hashes: impl Iterator<Item = &'a str>) -> bool {
-    let mut hashes = hashes;
-    hashes.any(|h| victory_shaders::names::short_ref(h).is_some_and(named_once))
-}
-
-fn named_once(name: &str) -> bool {
-    name.contains("BakeDecorations")
+    crate::list::bake::among(hashes).is_some()
 }
 
 /// The switch.
@@ -70,9 +65,11 @@ impl Tally {
 static TALLY: Tally = Tally::new();
 /// Of submissions for draws made once: a cold cache's graphics compiles do not use the compute binds' budget up.
 static DRAWN: Tally = Tally::new();
+/// Of submissions for the bakes known by name: neither a bind that waited in vain nor the other draws' waits end theirs.
+static BAKED: Tally = Tally::new();
 
 fn fields(out: &mut Vec<(String, u64)>) {
-    for (of, t) in [("compute_bind_wait", &TALLY), ("once_draw_wait", &DRAWN)] {
+    for (of, t) in [("compute_bind_wait", &TALLY), ("once_draw_wait", &DRAWN), ("bake_draw_wait", &BAKED)] {
         for (name, v) in [("made", &t.made), ("made_us", &t.made_us), ("late", &t.late), ("late_us", &t.late_us), ("longest_us", &t.longest_us)] {
             out.push((format!("{of}.{name}"), v.load(Relaxed)));
         }
@@ -87,6 +84,11 @@ pub(super) fn wait(hash: &str, limit: Duration, late: &AtomicBool, ready: impl F
 /// [`wait`] of a submission, for a draw made once (`once_draw`).
 pub(super) fn wait_drawn(hash: &str, limit: Duration, late: &AtomicBool, ready: impl Fn() -> bool) -> bool {
     wait_in(&DRAWN, hash, limit, late, ready)
+}
+
+/// [`wait`] of a submission, for a bake: whatever its bind waited before.
+pub(super) fn wait_baked(hash: &str, limit: Duration, ready: impl Fn() -> bool) -> bool {
+    wait_in(&BAKED, hash, limit, &AtomicBool::new(false), ready)
 }
 
 fn wait_in(tally: &Tally, hash: &str, limit: Duration, late: &AtomicBool, ready: impl Fn() -> bool) -> bool {
@@ -126,9 +128,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_bakes_are_draws_made_once() {
-        assert!(named_once("PS_BakeDecorations_0000") && named_once("MSNC_VS_BakeDecorations"));
-        assert!(!named_once("PS_DecorationBlend_0011") && !named_once("PS_DeferredTextured"));
+    fn a_bake_waits_at_its_submission_although_its_bind_waited_in_vain() {
+        let _serial = crate::test_serial::lock();
+        let (late, calls) = (AtomicBool::new(true), AtomicU64::new(0));
+        let comes = || calls.fetch_add(1, Relaxed) >= 3;
+        DRAWN.late_us.store(BUDGET.as_micros() as u64, Relaxed);
+        assert!(!wait_drawn("aa", Duration::from_secs(5), &late, comes), "the old wait answers at once");
+        assert!(wait_baked("aa", Duration::from_secs(5), comes));
+        DRAWN.late_us.store(0, Relaxed);
     }
 
     #[test]
