@@ -56,7 +56,7 @@ pub fn classify(program: &NativeProgram, p: &Program, st: &Structured) -> Barrie
     let succ: Vec<Vec<usize>> = p.blocks.iter().map(|b| b.exit.successors()).collect();
     let ipdom = immediate_post_dominators(n, &succ);
     // No skip counts as the wave's test: that would take programs off the machine, which closing is not about.
-    let closed: Option<&[bool]> = if closed_for_s_barrier() { Some(&[]) } else { None };
+    let closed = closed_for_s_barrier().then(Exchanged::default);
     let ctrl = divergent_control(program, p, st, &succ, &ipdom, closed);
     if barriers.iter().any(|&b| ctrl[b]) {
         return BarrierFlow::Divergent;
@@ -97,15 +97,26 @@ pub(super) fn workgroup_uniform_blocks(program: &NativeProgram, p: &Program, st:
     uniform_with(program, p, st, None)
 }
 
-/// [`workgroup_uniform_blocks`] with control dependence closed over nested branches: a block behind a
-/// uniform branch *inside* a divergent arm is reached by that arm's lanes only. `waves[b]`: the skip at
-/// block `b` is the console wave's test, exchanged by both host halves, and the wave is the workgroup, so
-/// it goes one way for all (`lds_no_skip::wave_sites`).
-pub(super) fn workgroup_uniform_closed(program: &NativeProgram, p: &Program, st: &Structured, waves: &[bool]) -> Vec<bool> {
-    uniform_with(program, p, st, Some(waves))
+/// What the exact plan exchanges between the halves of a wave that is the whole workgroup, by block:
+/// one answer for every invocation. Empty: nothing known.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Exchanged<'a> {
+    /// The skip at the block's end is the console wave's test (`lds_no_skip::wave_sites`).
+    pub(super) waves: &'a [bool],
+    /// `v_readfirstlane_b32`s in the block are exchanged (`lds_no_skip::exact_points`).
+    pub(super) reads: &'a [bool],
 }
 
-fn uniform_with(program: &NativeProgram, p: &Program, st: &Structured, closed: Option<&[bool]>) -> Vec<bool> {
+/// [`workgroup_uniform_blocks`] with control dependence closed over nested branches: a block behind a
+/// uniform branch *inside* a divergent arm is reached by that arm's lanes only. `known`: the answers both
+/// host halves share.
+pub(super) fn workgroup_uniform_closed(
+    program: &NativeProgram, p: &Program, st: &Structured, known: Exchanged<'_>,
+) -> Vec<bool> {
+    uniform_with(program, p, st, Some(known))
+}
+
+fn uniform_with(program: &NativeProgram, p: &Program, st: &Structured, closed: Option<Exchanged<'_>>) -> Vec<bool> {
     let n = p.blocks.len();
     if st.exits.len() != n || st.exits.iter().any(|e| matches!(e, LaneExit::Indirect)) {
         return vec![false; n];
@@ -220,7 +231,7 @@ fn divergent_control(
     st: &Structured,
     succ: &[Vec<usize>],
     ipdom: &[usize],
-    closed: Option<&[bool]>,
+    closed: Option<Exchanged<'_>>,
 ) -> Vec<bool> {
     let n = p.blocks.len();
     let max = p
@@ -272,7 +283,7 @@ fn divergent_control(
         let mut moved = true;
         while moved {
             moved = false;
-            for blk in &p.blocks {
+            for (b, blk) in p.blocks.iter().enumerate() {
                 for phi in &blk.phis {
                     let by_edge = blk.preds.iter().any(|&q| ctrl[q] || divergent[q]);
                     let hot = by_edge || phi.args.iter().any(|a| tainted[a.0 as usize]);
@@ -281,11 +292,14 @@ fn divergent_control(
                         moved = true;
                     }
                 }
-                for inst in &blk.insts {
+                // Where the plan exchanges a first-lane read, both halves hold the wave's word.
+                let point = !ctrl[b] && closed.is_some_and(|k| k.reads.get(b).copied().unwrap_or(false));
+                for (k, inst) in blk.insts.iter().enumerate() {
                     let name = inst.name();
                     let scalar = name.starts_with("s_")
                         && !matches!(name, "s_memtime" | "s_memrealtime" | "s_getreg_b32");
                     let hot = match &uniform {
+                        _ if point && super::lds_no_skip::exchanged_first(&blk.insts, k, &tainted) => false,
                         Some(u) if !name.starts_with("s_") => u.vector_hot(inst, &tainted),
                         _ => !scalar || inst.reads.iter().any(|r| tainted[r.1.0 as usize]),
                     };
@@ -309,7 +323,7 @@ fn divergent_control(
                         .get(v)
                         .is_none_or(|inst| lane_bit_tainted(inst, &tainted, uniform.is_some())),
                     // The one answer of a wave test every invocation took part in.
-                    Atom::WaveNone(x) if closed.is_some_and(|w| w.get(*x as usize).copied().unwrap_or(false)) => {
+                    Atom::WaveNone(x) if closed.is_some_and(|k| k.waves.get(*x as usize).copied().unwrap_or(false)) => {
                         ctrl[*x as usize]
                     }
                     _ => true,

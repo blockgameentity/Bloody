@@ -140,7 +140,7 @@ fn a_half_with_no_lane_arrives_at_the_barriers() {
 }
 
 /// One block of LDS phases with no branch of its own.
-fn straight() -> Vec<u32> {
+pub(super) fn straight() -> Vec<u32> {
     [DS_WRITE_V1_V2, DS_ADD_V1_V4, DS_READ_V3_V1].concat()
 }
 
@@ -274,7 +274,7 @@ fn uniform_in_divergent() -> NativeProgram {
 }
 
 /// The IR and the final structure, with the switch on, on a 32-lane host.
-fn planned(p: &NativeProgram) -> (ir::Program, Structured) {
+pub(super) fn planned(p: &NativeProgram) -> (ir::Program, Structured) {
     victory_shader::emit::set_host_max_wave(32);
     set(true);
     let ir = victory_shader::spill::build(p).expect("ir");

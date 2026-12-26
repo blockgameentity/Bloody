@@ -23,11 +23,12 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
-use victory_shader::ir::Program;
+use victory_shader::gfx10::{Fields, Operand};
+use victory_shader::ir::{Inst, Program};
 use victory_shader::native::{HwStage, NativeProgram, StageIo};
 use victory_shader::structure::{self, Structured};
 
-use super::barrier_flow::workgroup_uniform_closed;
+use super::barrier_flow::{Exchanged, workgroup_uniform_closed};
 use super::lane_rendezvous::is_collective_kind;
 use super::lane_xchg::LaneXchg;
 use super::lds_barrier::{LdsAccess, blocks_in_cycles, lds_access};
@@ -47,22 +48,52 @@ fn one_split_wave(program: &NativeProgram, p: &Program) -> bool {
         && cs.threads.iter().map(|t| (*t).max(1)).product::<u32>() == wave::CONSOLE_WAVE
 }
 
-/// Per block: its skip is the wave's test and the emitter exchanges the halves' ballots there
-/// (`wave_none_at`: the exact plan, at one of its uniform points), so every invocation has one answer.
-fn wave_sites(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
+/// Per block: the emitter exchanges the halves' words there (`Emitter::guarded`: `site_ok`, in structured
+/// flow), and the wave is the workgroup, so every invocation has one answer.
+fn exact_points(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
     let n = p.blocks.len();
-    if st.wave_skips.is_empty() || !one_split_wave(program, p) {
+    if !one_split_wave(program, p) {
         return vec![false; n];
     }
     let plan = LaneXchg::analyze(program, p, st, wave::host_lanes());
-    (0..n)
-        .map(|b| plan.exact && st.wave_skips.contains_key(&b) && plan.uniform.get(b).copied().unwrap_or(false))
-        .collect()
+    (0..n).map(|b| plan.exact && plan.uniform.get(b).copied().unwrap_or(false)).collect()
+}
+
+/// Per block: its skip is the wave's test and the emitter exchanges the halves' ballots there
+/// (`wave_none_at`: the exact plan, at one of its uniform points), so every invocation has one answer.
+fn wave_sites(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
+    if st.wave_skips.is_empty() {
+        return vec![false; p.blocks.len()];
+    }
+    tests_at(st, &exact_points(program, p, st))
+}
+
+fn tests_at(st: &Structured, points: &[bool]) -> Vec<bool> {
+    points.iter().enumerate().map(|(b, &at)| at && st.wave_skips.contains_key(&b)).collect()
+}
+
+/// Whether instruction `k` of a block at an exact point is a `v_readfirstlane_b32` whose word is the same in
+/// every invocation, as `Emitter::first_lane` makes it. Not a lane-free chain's (each invocation returns its
+/// own shadow); a read of a `v_mov` copy returns the SGPR, which must be untainted itself.
+pub(super) fn exchanged_first(block: &[Inst], k: usize, tainted: &[bool]) -> bool {
+    let inst = &block[k];
+    let Fields::Valu(v) = &inst.fields else { return false };
+    if inst.name() != "v_readfirstlane_b32" || inst.lane_free || !matches!(v.src[0], Operand::Vector { .. }) {
+        return false;
+    }
+    match super::readfirst_mov::copy_of(block, k) {
+        Some(copy) => {
+            !copy.reads[..copy.src_reads.min(copy.reads.len())].iter().any(|r| tainted[r.1.0 as usize])
+        }
+        None => true,
+    }
 }
 
 /// Blocks every invocation of the workgroup reaches or none does.
 pub(super) fn uniform_blocks(program: &NativeProgram, p: &Program, st: &Structured) -> Vec<bool> {
-    workgroup_uniform_closed(program, p, st, &wave_sites(program, p, st))
+    let reads = exact_points(program, p, st);
+    let waves = tests_at(st, &reads);
+    workgroup_uniform_closed(program, p, st, Exchanged { waves: &waves, reads: &reads })
 }
 
 /// Blocks the structured form must emit once: those that may get a barrier of the LDS plan, and those where

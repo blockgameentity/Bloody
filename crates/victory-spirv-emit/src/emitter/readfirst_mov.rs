@@ -75,6 +75,15 @@ fn mov_source(block: &[Inst], k: usize, vreg: Reg) -> Option<(usize, Operand)> {
     None
 }
 
+/// The `v_mov_b32` whose scalar source answers the first-lane read at `k` ([`Emitter::readfirst_of_mov`]).
+pub(super) fn copy_of(block: &[Inst], k: usize) -> Option<&Inst> {
+    if !enabled() {
+        return None;
+    }
+    let vreg = block[k].reads.iter().map(|(r, _)| *r).find(|r| matches!(r, Reg::V(_)))?;
+    mov_source(block, k, vreg).map(|(j, _)| &block[j])
+}
+
 impl Emitter<'_> {
     /// `v_readfirstlane_b32` of a VGPR the instruction before it copied from an SGPR: that SGPR's
     /// word (see the module comment), or `None` when the read is any other shape.

@@ -407,6 +407,8 @@ mod tests_barrier_no_skip;
 #[cfg(test)]
 mod tests_lds_barrier;
 #[cfg(test)]
+mod tests_lds_first;
+#[cfg(test)]
 mod tests_lds_guard;
 #[cfg(test)]
 mod tests_lds_no_skip;
