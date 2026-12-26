@@ -8,6 +8,8 @@
 //! * `ARCHDIFF_SLOT3D=<hex byte offset>,...`: 32-byte descriptors, by offset in their table window, whose
 //!   stamped form carries the 3D dimension tag. The translation reads a load through the alias the
 //!   tag names; the default tag (2D) makes it skip a 3D load, whatever `ARCHDIFF_TEXEL3D` says.
+//! * `ARCHDIFF_SLOT2DA=<hex byte offset>,...`: the same for the 2D-array tag (a layered `image_store`: under the
+//!   default tag the translation writes every layer's texel to layer 0, as it would to a plain 2D image).
 //! * `ARCHDIFF_CB=<table sgpr>:<descriptor hex offset>:<byte hex offset>:<v,v,..>[;...]`: words of the
 //!   buffer the 16-byte descriptor at `<descriptor offset>` of the table in `<table sgpr>` names,
 //!   from `<byte offset>` on (floats or `0x` bits). Both sides read the same bytes.
@@ -114,15 +116,20 @@ pub(super) fn texel3d() -> Option<[f32; 4]> {
     Some(out)
 }
 
-/// The stamped slot word of the descriptor at window offset `rel - 24`, when `ARCHDIFF_SLOT3D` names it.
+/// The stamped slot word of the descriptor at window offset `rel - 24`, when `ARCHDIFF_SLOT3D` or
+/// `ARCHDIFF_SLOT2DA` names it.
 pub(super) fn stamped_slot_word(rel: u64) -> Option<u32> {
-    let list = std::env::var("ARCHDIFF_SLOT3D").ok()?;
-    let hit = list
-        .split(',')
-        .filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
-        .any(|d| d + 24 == rel);
+    let named = |var: &str| {
+        std::env::var(var).is_ok_and(|list| {
+            list.split(',')
+                .filter_map(|x| u64::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
+                .any(|d| d + 24 == rel)
+        })
+    };
     // Slot 4, as every stamp here, with the dimension tag.
-    hit.then(|| 4 | ImageDim::ThreeD.encoded_bits())
+    [("ARCHDIFF_SLOT3D", ImageDim::ThreeD), ("ARCHDIFF_SLOT2DA", ImageDim::TwoDArray)]
+        .into_iter()
+        .find_map(|(var, dim)| named(var).then(|| 4 | dim.encoded_bits()))
 }
 
 /// Applies `ARCHDIFF_CB` for the table windows `(address, size, param)` and the SGPR file `sgpr`

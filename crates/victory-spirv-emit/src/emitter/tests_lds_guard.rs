@@ -1,4 +1,4 @@
-//! `VICTORY_LDS_NO_SKIP`: LDS phases under one lane guard of a straight-line block
+//! LDS phases under one lane guard of the entry block, with and without `VICTORY_LDS_NO_SKIP`
 //! (`lds_barrier_splits_guard`). The guard is closed, the barrier emitted, the guard opened again.
 //! `sr_denoising:CS_TemporalResolve1_Alpha` (d2c255927b75aa6f), block 0.
 
@@ -41,17 +41,16 @@ fn whole(body: &[u32]) -> NativeProgram {
     program(&w, [64, 1, 1])
 }
 
-/// Two barriers with the switch, none without; every lane of the group meets both (24 of them are outside
+/// Two barriers, whatever the switch; every lane of the group meets both (24 of them are outside
 /// the guard), and lanes 0..40 read the OR of all 40 ids.
 fn ordered_by_two_barriers(p: &NativeProgram) {
     victory_shader::emit::set_host_max_wave(32);
-    assert_eq!(count(&module(p, false), Op::ControlBarrier), 0, "today's module");
-    assert_eq!(count(&module(p, true), Op::ControlBarrier), 2);
-    let (off, _) = sums(p, false, 32);
-    assert!(off[..40].iter().any(|&v| v != 63), "the race this is about: {off:?}");
-    let (on, notes) = sums(p, true, 32);
-    assert!(missed(&notes).is_empty(), "{notes:?}");
-    assert_eq!(on[..40], [63; 40]);
+    for switch in [false, true] {
+        assert_eq!(count(&module(p, switch), Op::ControlBarrier), 2, "switch {switch}");
+        let (sums, notes) = sums(p, switch, 32);
+        assert!(missed(&notes).is_empty(), "{notes:?}");
+        assert_eq!(sums[..40], [63; 40], "switch {switch}");
+    }
 }
 
 #[test]

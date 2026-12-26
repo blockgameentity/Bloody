@@ -405,11 +405,12 @@ impl<'a> Emitter<'a> {
     }
 
     /// Whether the open lane guard has to be closed before `inst`, which runs under the same guard: a
-    /// barrier is due between them (`VICTORY_LDS_NO_SKIP`; without it the phases of one guard race).
+    /// barrier is due between them, or the phases of one guard race. In the entry block, which every
+    /// invocation runs; elsewhere with `VICTORY_LDS_NO_SKIP`, whose stricter plan proves the block.
     /// `CS_TemporalResolve1_Alpha` (d2c255927b75aa6f): lane 0's `ds_write`, then a `ds_or` that finds
     /// its guard open.
     pub(crate) fn lds_barrier_splits_guard(&self, block: usize, inst: &Inst) -> bool {
-        self.lds_barrier_due(block, inst) && super::lds_no_skip::enabled()
+        self.lds_barrier_due(block, inst) && (block == 0 || super::lds_no_skip::enabled())
     }
 
     /// Whether `inst` starts a new LDS phase in a block where a barrier may stand.

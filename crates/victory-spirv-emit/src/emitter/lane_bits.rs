@@ -17,6 +17,9 @@
 //! result cannot be tested against zero. Those write the diagram's bit after their own word. All
 //! others are untouched. `s_mov_b32` of one half of a wave64 EXEC changes only that half's lanes.
 //!
+//! Not covered: arithmetic on constants alone (`s_not_b64` of a literal). Neither EXEC nor a compare is in it,
+//! so it may as well be data, and the word stays.
+//!
 //! `VICTORY_MASK_LANE_BITS=0` (keyed) = the words as they fall.
 
 use victory_shader::gfx10::{Fields, NULL, Operand};
@@ -82,6 +85,80 @@ fn wrong(f: &str, a: Kind, c: Kind) -> bool {
         // The two sides must agree.
         "xor" => (a | c) != BIT && (a | c) != FULL,
         _ => (a | c) != FULL,
+    }
+}
+
+/// Which wave64 register pairs are one mask, so that a test of the low register against zero says
+/// the same as the console's 64 bits.
+struct Pairs<'a> {
+    defs: HashMap<Value, &'a Inst>,
+    phis: HashMap<Value, (usize, &'a [Value])>,
+    inputs: HashMap<Value, Reg>,
+    words: &'a HashMap<Value, u32>,
+    known: HashMap<(Value, Value), bool>,
+}
+
+impl<'a> Pairs<'a> {
+    fn new(ir: &'a Program, words: &'a HashMap<Value, u32>) -> Self {
+        let mut pairs = Pairs {
+            defs: HashMap::default(),
+            phis: HashMap::default(),
+            inputs: ir.inputs.iter().map(|&(r, v)| (v, r)).collect(),
+            words,
+            known: HashMap::default(),
+        };
+        for (n, block) in ir.blocks.iter().enumerate() {
+            pairs.phis.extend(block.phis.iter().map(|p| (p.value, (n, p.args.as_slice()))));
+            for inst in &block.insts {
+                pairs.defs.extend(inst.writes.iter().map(|w| (w.1, inst)));
+            }
+        }
+        pairs
+    }
+
+    /// The value an `s_mov_b32` of a register copies, back to where it was made.
+    fn origin(&self, mut v: Value) -> Value {
+        while let Some(inst) = self.defs.get(&v).filter(|i| i.name() == "s_mov_b32")
+            && let Fields::Sop { src, .. } = &inst.fields
+            && let Some(from) = src.first().and_then(code_of).and_then(|c| inst.read(Reg::S(c)))
+        {
+            v = from;
+        }
+        v
+    }
+
+    /// Whether `low` and `high` are the two dwords of one mask: one instruction's, the program's
+    /// inputs, equal constants, or joins of such pairs. `s2 = -1, s3 = 0` is none: its low dword
+    /// says "every lane".
+    fn whole(&mut self, low: Value, high: Value) -> bool {
+        let key = (self.origin(low), self.origin(high));
+        if let Some(&known) = self.known.get(&key) {
+            return known;
+        }
+        // Around a loop the pair is what its other edges make it.
+        self.known.insert(key, true);
+        let whole = match (self.words.get(&key.0), self.words.get(&key.1)) {
+            (Some(l), Some(h)) => l == h,
+            (Some(_), None) | (None, Some(_)) => false,
+            _ => match (self.phis.get(&key.0).copied(), self.phis.get(&key.1).copied()) {
+                (Some((a, l)), Some((b, h))) => a == b && l.iter().zip(h).all(|(&l, &h)| self.whole(l, h)),
+                (None, None) => match (self.defs.get(&key.0), self.defs.get(&key.1)) {
+                    (Some(a), Some(b)) => std::ptr::eq(*a, *b),
+                    (None, None) => matches!(
+                        (self.inputs.get(&key.0), self.inputs.get(&key.1)),
+                        (Some(Reg::S(l)), Some(Reg::S(h))) if *h == *l + 1
+                    ),
+                    _ => false,
+                },
+                _ => false,
+            },
+        };
+        if !whole {
+            // What was held whole on the word of this pair is asked again.
+            self.known.retain(|_, held| !*held);
+        }
+        self.known.insert(key, whole);
+        whole
     }
 }
 
@@ -174,6 +251,20 @@ impl LaneBits {
             u32::MAX => FULL,
             _ => WORD,
         };
+        // What an operand's bits are to the lanes. In wave64 a literal has no high dword, an inline
+        // integer extends its sign and an inline float is the high dword of a double.
+        let of_constant = |op: &Operand| match *op {
+            Operand::Literal(w) if ir.wave64 => Some(if w == 0 { 0 } else { WORD }),
+            Operand::Const(c) if ir.wave64 => Some(match c {
+                128 => 0,
+                193 => FULL,
+                _ => WORD,
+            }),
+            Operand::Literal(w) => Some(of_word(w)),
+            Operand::Const(c) => Some(of_word(super::operands::const_value(c) as u32)),
+            _ => None,
+        };
+        let mut pairs = Pairs::new(ir, words);
         let halves = insts().any(|i| half_write(i, ir.wave64).is_some());
         let mut fix = HashMap::default();
         for &(_, v) in &ir.inputs {
@@ -193,12 +284,17 @@ impl LaneBits {
                     grow(&mut kinds, phi.value, k);
                 }
                 for inst in &block.insts {
-                    let kind = |op: &Operand| match *op {
-                        Operand::Literal(w) => of_word(w),
-                        Operand::Const(c) => of_word(super::operands::const_value(c) as u32),
-                        _ => code_of(op)
-                            .and_then(|c| inst.read(Reg::S(c)))
-                            .map_or(BIT, |v| kinds.get(&v).copied().unwrap_or(BIT)),
+                    let mut kind = |op: &Operand| {
+                        if let Some(k) = of_constant(op) {
+                            return k;
+                        }
+                        let Some(low) = code_of(op).and_then(|c| inst.read(Reg::S(c))) else { return BIT };
+                        // EXEC written half by half holds the lane's bit (`lane_bits_before`).
+                        let high = code_of(op).filter(|&c| ir.wave64 && c != EXEC).and_then(|c| inst.read(Reg::S(c + 1)));
+                        if high.is_some_and(|high| !pairs.whole(low, high)) {
+                            return WORD;
+                        }
+                        kinds.get(&low).copied().unwrap_or(BIT)
                     };
                     let (Fields::Sop { dst, src, .. }, Some((f, form))) = (&inst.fields, mask_op(inst.name(), ir.wave64))
                     else {
@@ -212,8 +308,8 @@ impl LaneBits {
                     };
                     let exec = Operand::Scalar { code: EXEC, dwords: 1 };
                     let second = if form.is_empty() { src.get(1).copied() } else { Some(exec) };
-                    let Some(a) = src.first().map(&kind) else { continue };
-                    let c = second.as_ref().map_or(0, &kind);
+                    let Some(a) = src.first().map(&mut kind) else { continue };
+                    let c = second.as_ref().map_or(0, &mut kind);
                     let was = kind(&exec);
                     // The result: EXEC for the forms that write it, the destination otherwise.
                     let into = if form.is_empty() { dst.as_ref().and_then(code_of) } else { Some(EXEC) };

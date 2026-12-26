@@ -165,6 +165,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       uniform SCC test gets one fused header. Four archive programs change (`CS_ReconstructRaymarch{ClassifiedNoAlpha,
       ClassifiedFull,_Low,_High}`) and all leave the per-lane state machine: `8e2d5008` 23.6k -> 18.0k lines, hot loop
       21.4k -> 2.5k lines and 285 -> 15 global loads per trip (static, `scripts/kernel-static`).
+    - No switch (2026-12-26, CPU-proved only, needs a warm): an LDS barrier due under an open lane guard of the entry block is emitted (d2c25592: `ds_write`, then
+      `ds_or` raced between the halves); in other blocks still only with `VICTORY_LDS_NO_SKIP=1`. And `VICTORY_MASK_LANE_BITS` (default on) handles EXEC halves written from
+      registers and 64-bit constants whose dwords differ.
     - `VICTORY_LANE_EXACT_WAVES`: the exact plan for k x 64-thread groups (tiled shadow writers).
     - `VICTORY_LDS_BARRIER_UNIFORM`.
     - `VICTORY_INTERP_F16`: `v_interp_p2_f16` writes an f16 into op_sel[3]'s half.

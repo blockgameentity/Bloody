@@ -97,3 +97,76 @@ fn masks_made_from_exec_are_lane_bits() {
         }
     }
 }
+
+/// `s_mov_b32 exec_lo, lo; s_mov_b32 exec_hi, hi` from SGPRs, or in the other order.
+fn exec_from(lo: u32, hi: u32, high_first: bool) -> Vec<u32> {
+    let mut words = vec![sop1(3, EXEC, lo), sop1(3, EXEC + 1, hi)];
+    if high_first {
+        words.reverse();
+    }
+    words
+}
+
+/// EXEC written half by half from registers, then an instruction under it (v8 = 7 where on,
+/// 0 elsewhere) and its bit in a select. The old EXEC has other lanes in both halves.
+#[test]
+fn exec_halves_from_registers_guard_their_own_lanes() {
+    // s[10:11] = lanes 20.. of each wave, s[6:7] = lanes 0..40, EXEC = lanes 0..10 and 32..50.
+    let masks = || [vop1(1, 8, 128), vec![CMP, sop1(4, 10, VCC)], vop3(0xc4, 6, [128 + 40, V0, 0]), exec(0x3FF, 0x3_FFFF)].concat();
+    let copy = || vec![sop1(3, 12, 10), sop1(3, 13, 11)];
+    for high_first in [false, true] {
+        for (name, words) in [
+            ("one mask", exec_from(10, 11, high_first)),
+            ("copied mask", [copy(), exec_from(12, 13, high_first)].concat()),
+            ("two masks", exec_from(10, 7, high_first)),
+            ("low a constant", exec_from(ONES, 11, high_first)),
+            ("high a constant", exec_from(10, 128, high_first)),
+        ] {
+            eprintln!("{name}, high first {high_first}");
+            let guarded = [masks(), words.clone(), vop1(1, 8, 128 + 7), vec![sop1(4, EXEC, ONES)], vop1(1, 9, V0 + 8)].concat();
+            let selected = [masks(), words, vec![sop1(4, 2, EXEC)], select()].concat();
+            // A register counts in the lanes of its last write: the guarded one is copied under a whole EXEC.
+            for (words, reg) in [(guarded, 9), (selected, 8)] {
+                let p = program(words, true);
+                for host in [32, 64] {
+                    compare(&p, &[reg], host);
+                }
+            }
+        }
+    }
+}
+
+/// A 64-bit constant whose low dword alone looks like every lane, or none. (`s_not_b64` of a constant alone
+/// is left out: nothing there says mask rather than data, `lane_bits.rs`.)
+#[test]
+fn constants_are_judged_by_both_dwords() {
+    let pair = |lo, hi| vec![sop1(3, 4, lo), sop1(3, 5, hi)];
+    let literal = || vec![sop1(4, 4, 255), u32::MAX];
+    for (name, set) in [
+        ("literal", literal()),
+        ("low half", pair(ONES, 128)),
+        ("high half", pair(128, ONES)),
+    ] {
+        for (form, words) in [
+            ("mov exec", vec![sop1(4, EXEC, 4), sop1(4, 2, EXEC)]),
+            ("and", vec![sop2(0xf, 2, 4, VCC)]),
+            ("or", vec![sop2(0x11, 2, 4, VCC)]),
+            ("andn2", vec![sop2(0x15, 2, VCC, 4)]),
+            ("xor", vec![sop2(0x13, 2, 4, VCC)]),
+            ("or_saveexec", vec![sop1(4, EXEC, 4), sop1(0x25, 2, ONES)]),
+            ("and_saveexec", vec![sop1(0x24, 6, 4), sop1(4, 2, EXEC)]),
+        ] {
+            eprintln!("{name}, {form}");
+            let p = program([vec![CMP], set.clone(), words, select()].concat(), true);
+            for host in [32, 64] {
+                compare(&p, &[8], host);
+            }
+        }
+    }
+    for words in [vec![sop1(4, EXEC, 255), u32::MAX, sop1(4, 2, EXEC)], vec![sop2(0xf, 2, 255, VCC), u32::MAX]] {
+        let p = program([vec![CMP], words, select()].concat(), true);
+        for host in [32, 64] {
+            compare(&p, &[8], host);
+        }
+    }
+}

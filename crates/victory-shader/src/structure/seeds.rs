@@ -356,11 +356,20 @@ impl<'a> Lanes<'a> {
     /// pass knows; lanes 0-31 take the low dword's, lanes 32-63 the high one's. Before this the
     /// pair was an opaque atom, which the emitter reads as "the low dword is not zero", so every
     /// lane of both halves ran under `exec_lo = 0xffff0000` and none under `exec_lo = 0`.
+    /// A half of EXEC nothing is known of (`s_and_b32 exec_hi, ..`) is an opaque atom of its own.
     fn split_pair(&mut self, k: Key) -> Option<Bool> {
         if !self.p.wave64 || k.0 == k.1 {
             return None;
         }
-        let (lo, hi) = (self.dword(k.0, false)?, self.dword(k.1, true)?);
+        // One instruction's own pair, or the program's inputs: nothing to split.
+        if self.pair_of(k.0, false) == Some(k) {
+            return None;
+        }
+        let (lo, hi) = (self.dword(k.0, false), self.dword(k.1, true));
+        if (lo.is_none() || hi.is_none()) && !self.exec_half(k) {
+            return None;
+        }
+        let (lo, hi) = (lo.unwrap_or_else(|| self.own_bit(k.0)), hi.unwrap_or_else(|| self.own_bit(k.1)));
         if let (Dword::Bits(l), Dword::Bits(h)) = (lo, hi) {
             let v = u64::from(l) | u64::from(h) << 32;
             return Some(match v {
@@ -369,7 +378,7 @@ impl<'a> Lanes<'a> {
                 _ => self.b.atom(Atom::Constant(v), 0),
             });
         }
-        let mut half = |d: Dword, shift: u32, b: &mut Bools| match d {
+        let half = |d: Dword, shift: u32, b: &mut Bools| match d {
             Dword::Mask(m) => m,
             Dword::Bits(0) => Bool::FALSE,
             Dword::Bits(u32::MAX) => Bool::TRUE,
@@ -383,6 +392,7 @@ impl<'a> Lanes<'a> {
     /// What one dword of a lane mask says about the lanes of its half: a constant's bits
     /// (`s_mov_b32` of an inline constant or literal), or the mask whose same dword it is.
     fn dword(&mut self, v: Value, high: bool) -> Option<Dword> {
+        let v = self.copied(v);
         let p = self.p;
         if let Some(&(b, i)) = self.defs.get(&v) {
             let inst = &p.blocks[b].insts[i];
@@ -399,7 +409,57 @@ impl<'a> Lanes<'a> {
             }
         }
         let known = |m: &Map<Key, Bool>| m.iter().find(|(key, _)| if high { key.1 == v } else { key.0 == v }).map(|(_, &m)| m);
-        known(&self.masks).or_else(|| known(&self.other)).map(Dword::Mask)
+        if let Some(m) = known(&self.masks).or_else(|| known(&self.other)) {
+            return Some(Dword::Mask(m));
+        }
+        let pair = self.pair_of(v, high)?;
+        Some(Dword::Mask(self.mask(pair).0))
+    }
+
+    /// A dword read as the lane's own bit, whatever made it.
+    fn own_bit(&mut self, v: Value) -> Dword {
+        let v = self.copied(v);
+        let born = self.born(v);
+        Dword::Mask(self.b.atom(Atom::Opaque(v), born))
+    }
+
+    /// The value `s_mov_b32` copied into `v`, back to where it was made: `s_mov_b32 exec_lo, s10`
+    /// then `s_mov_b32 exec_hi, s11` make EXEC the mask in `s[10:11]`.
+    fn copied(&self, mut v: Value) -> Value {
+        while let Some(&(b, i)) = self.defs.get(&v)
+            && let inst = &self.p.blocks[b].insts[i]
+            && inst.name() == "s_mov_b32"
+            && let Fields::Sop { src, .. } = &inst.fields
+            && let Some(Operand::Scalar { code, .. }) = src.first()
+            && let Some(from) = inst.read(Reg::S(*code))
+        {
+            v = from;
+        }
+        v
+    }
+
+    /// The register pair `v` was made in as its low (or high) dword: by one instruction, by the
+    /// joins of one block, or before the program.
+    fn pair_of(&self, v: Value, high: bool) -> Option<Key> {
+        let made: Vec<(Reg, Value)> = match (self.defs.get(&v), self.phis.get(&v)) {
+            (Some(&(b, i)), _) => self.p.blocks[b].insts[i].writes.clone(),
+            (_, Some(&(b, _))) => self.p.blocks[b].phis.iter().map(|p| (p.reg, p.value)).collect(),
+            _ => self.p.inputs.clone(),
+        };
+        let code = made.iter().find_map(|w| match w.0 {
+            Reg::S(c) if w.1 == v && (c & 1 == 1) == high => Some(c),
+            _ => None,
+        })?;
+        let other = made.iter().find(|w| w.0 == Reg::S(code ^ 1))?.1;
+        Some(if high { (other, v) } else { (v, other) })
+    }
+
+    /// Whether `k` is EXEC with its two dwords written apart.
+    fn exec_half(&self, k: Key) -> bool {
+        let wrote = |v: Value, code: u8| {
+            self.defs.get(&v).is_some_and(|&(b, i)| self.p.blocks[b].insts[i].write(Reg::S(code)) == Some(v))
+        };
+        wrote(k.0, EXEC) || wrote(k.1, EXEC + 1)
     }
 }
 
