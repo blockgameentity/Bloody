@@ -121,6 +121,15 @@ mod tests {
     }
 
     #[test]
+    fn late_stamps_are_refused_where_tables_are_stamped_as_they_are_set() {
+        let side = "VICTORY_STAMP_LATE=1";
+        assert!(!refused(side, false, &[]));
+        for base in [("VICTORY_DEFER_RECORD", "1"), ("VICTORY_STAMP_DEFER", "1"), ("VICTORY_TABLE_SHARED", "0")] {
+            assert!(refused(side, false, &[base]), "{base:?}");
+        }
+    }
+
+    #[test]
     fn low_stamps_are_refused_where_no_table_takes_them() {
         let side = "VICTORY_LOW_STAMP=1";
         assert!(!refused(side, false, &[]));

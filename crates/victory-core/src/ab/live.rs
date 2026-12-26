@@ -323,6 +323,19 @@ mod tests {
     }
 
     #[test]
+    fn a_packed_view_comes_back_whole() {
+        let packed = Packed::new();
+        assert!(packed.load().is_none(), "no view was stored");
+        let view: View = std::array::from_fn(|i| (i * 7 + 1) as u8);
+        packed.store(Some(view));
+        assert_eq!(packed.load(), Some(view));
+        packed.store(Some([0; _]));
+        assert_eq!(packed.load(), Some([0; _]), "a view of zeros is a view");
+        packed.store(None);
+        assert!(packed.load().is_none());
+    }
+
+    #[test]
     fn a_view_goes_with_the_work_and_the_thread_gets_its_own_back() {
         let s = Live::IssueAhead;
         assert_eq!(number(s), None);
