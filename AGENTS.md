@@ -668,8 +668,11 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   whole stamps -> 0). The live per-record cost (~1 us per table slot, vs 75 ns in the bench) is not explained by the code:
   profile it with `--profile-threads guest-23,guest-24,heap-scan-0,heap-scan-1`.
 - **Compaction interrupts every core 1-4 million times a second (2026-12-26, measured beside w366).** The kernel tries to move the title's pages, which the driver has pinned: ~14
-  interrupts a try, about a fifth of each recording thread's time. `VICTORY_NO_THP=1` (off, runtime, no warm, never loaded; `--ab-switches` knows it): no huge pages for the process, so its faults no longer ask for compaction.
-  Read `pages/s could not be moved | M TLB interrupts/s` at the end of `perf memory`. `docs/status/tlb-shootdowns-2026-12-26.md`.
+  interrupts a try, about a fifth of each recording thread's time. The mover is `kcompactd` (27-85 % of a core in w417, w418), not
+  the game's threads. Memory advised `MADV_HUGEPAGE` asks for sure; file reads, pipes and `malloc` do not; that plain refused huge-page faults (of any program, T3 Code's server included) keep it going in the world is likely, not proved. `VICTORY_NO_THP=world` (2026-12-27, off, runtime, no warm, never loaded):
+  the game asks for none from its first world frame on and keeps what the boot got; `=1` = none at all (w370 paired: failed moves halved, frame not told apart). It cannot stop other programs; `echo madvise > /sys/kernel/mm/transparent_hugepage/enabled`
+  (root, the user's decision) is the test of that. Read the `perf memory   compaction` line: `kcompactd` ms/s, direct stalls, huge pages refused and given (whole machine), and `pages/s could not be moved | M TLB interrupts/s`.
+  Never advise `MADV_HUGEPAGE` for memory filled during play: populating it took 3 to 5 times as long, inside direct compaction. `docs/status/tlb-shootdowns-2026-12-26.md`.
 - **DirectStorage: `VICTORY_DSTORAGE_PIPE=1` (2026-12-27, off, runtime, no warm, never loaded).** A submission waited for all its file reads before it decoded any, its worker took up other queues' submissions meanwhile (rayon), and workers slept in
   our own page-cache drops (the kernel drains every CPU's page lists) and on `mmap_lock` inside `pread` (`mmap-census` of w381). The pipe decodes a span as soon as it is read, never waits inside a worker, copies plain reads itself and turns
   `VICTORY_DROP_BATCH` on; its threads run on the E cores unless `VICTORY_DSTORAGE_CPUS` is set (`=inherit` = P cores as before). Statuses and fences as before. Read, with the switch on or off, the last `reads so far` line: `lat_{p50,p90,p99,max}_us`

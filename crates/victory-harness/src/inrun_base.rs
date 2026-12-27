@@ -23,6 +23,12 @@ pub fn check(sides: &[Arm], variants: bool, env: impl Fn(&str) -> Option<String>
         }
     }
 
+    // `victory_core::thp`: under `=world` the world asks for no huge pages, as under `=1`.
+    let asks = !matches!(base("VICTORY_NO_THP").as_deref().map(str::trim), Some("1" | "world"));
+    if let Some(v) = named("VICTORY_NO_THP").into_iter().find(|v| (*v == "0") == asks) {
+        bail!("--ab-switches: VICTORY_NO_THP={v} is what the run does anyway: flip =1, or =0 over a run with =1 or =world");
+    }
+
     if named("VICTORY_ISSUE_AHEAD").iter().any(|v| !matches!(*v, "0" | "1")) {
         // `victory_gpu::ahead::possible`: under these nothing is recorded ahead, in either arm.
         const NEVER: [&str; 6] = [
@@ -157,6 +163,16 @@ mod tests {
         assert!(!refused("VICTORY_QUEUE_OVERLAP=8", false, &[("VICTORY_QUEUE_OVERLAP", "4"), ("VICTORY_RING_DEPTH", "12")]));
         assert!(refused("VICTORY_QUEUE_OVERLAP=4", false, &[("VICTORY_QUEUE_OVERLAP", "1")]));
         assert!(refused("VICTORY_QUEUE_OVERLAP=4", false, &[("VICTORY_QUEUE_OVERLAP", "auto")]));
+    }
+
+    #[test]
+    fn huge_pages_are_flipped_only_against_what_the_world_does() {
+        assert!(!refused("VICTORY_NO_THP=1", false, &[]));
+        assert!(refused("VICTORY_NO_THP=0", false, &[]));
+        for base in ["1", "world"] {
+            assert!(!refused("VICTORY_NO_THP=0", false, &[("VICTORY_NO_THP", base)]));
+            assert!(refused("VICTORY_NO_THP=1", false, &[("VICTORY_NO_THP", base)]), "{base}");
+        }
     }
 
     #[test]

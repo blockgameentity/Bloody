@@ -11,7 +11,9 @@
 //! stood still for memory (`memory.pressure`: `some` = at least one task, `full` = all that wanted to run), printed on
 //! a line of its own. Under `scripts/heavy` that cgroup is the job's scope (this soak and the child); without a scope
 //! it holds whatever else shares it. The kernel brings the totals up to date about every 2 s, so one 5 s interval is
-//! that coarse. A total that cannot be trusted over the whole window prints as `unavailable`, never as 0.
+//! that coarse. Who makes the kernel compact is on a third line: huge-page requests refused to first touches of anonymous
+//! memory (any program's, they wake `kcompactd`) and of files (our advised memfds, they compact in the faulting thread),
+//! and the CPU time of `kcompactd` itself. A total that cannot be trusted over the whole window prints as `unavailable`, never as 0.
 
 /// The memory figures at one moment. Counters are since boot (`/proc/vmstat`) or child start.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -27,6 +29,13 @@ pub struct MemStat {
     pub migrate_failed: u64,
     /// `TLB` of `/proc/interrupts`, all cores: requests to drop translations.
     pub tlb_shootdowns: u64,
+    /// Huge pages asked for by a first touch and not given: of anonymous memory, of shared files (memfds).
+    pub thp_anon_refused: u64,
+    pub thp_file_refused: u64,
+    /// Those given, either kind.
+    pub thp_given: u64,
+    /// CPU time of the kernel's `kcompactd` threads, ms.
+    pub kcompactd_ms: u64,
     pub child_swap_kib: u64,
     pub child_major_faults: u64,
     /// The child's cgroup; `None` where it has no readable `memory.pressure`.
@@ -57,6 +66,9 @@ pub fn parse_vmstat(text: &str) -> MemStat {
             "compact_stall" => m.compact_stalls = v,
             "pgmigrate_success" => m.migrated_pages = v,
             "pgmigrate_fail" => m.migrate_failed = v,
+            "thp_fault_fallback" => m.thp_anon_refused = v,
+            "thp_file_fallback" => m.thp_file_refused = v,
+            "thp_fault_alloc" | "thp_file_alloc" => m.thp_given += v,
             k if k.starts_with("allocstall_") => m.reclaim_stalls += v,
             _ => {}
         }
@@ -78,6 +90,25 @@ pub fn parse_vm_swap(status: &str) -> Option<u64> {
 /// `majflt` of a `/proc/<pid>/stat` line, counted from the last `)` as the name may hold spaces.
 pub fn parse_major_faults(stat: &str) -> Option<u64> {
     stat.get(stat.rfind(')')? + 1..)?.split_whitespace().nth(9)?.parse().ok()
+}
+
+/// `utime + stime` of a `/proc/<pid>/stat` line, ms (100 ticks a second).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_cpu_ms(stat: &str) -> Option<u64> {
+    let mut rest = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().skip(11);
+    let (user, kernel) = (rest.next()?.parse::<u64>().ok()?, rest.next()?.parse::<u64>().ok()?);
+    Some((user + kernel) * 10)
+}
+
+/// CPU time of the `kcompactd<node>` threads. They live as long as the kernel, so they are looked for once.
+#[cfg(target_os = "linux")]
+fn kcompactd_ms() -> u64 {
+    static STATS: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let stats = STATS.get_or_init(|| {
+        let dirs = std::fs::read_dir("/proc").into_iter().flatten().flatten().map(|e| e.path());
+        dirs.filter(|p| std::fs::read_to_string(p.join("comm")).is_ok_and(|c| c.starts_with("kcompactd"))).map(|p| p.join("stat")).collect()
+    });
+    stats.iter().filter_map(|p| parse_cpu_ms(&std::fs::read_to_string(p).ok()?)).sum()
 }
 
 /// The cgroup v2 path in a `/proc/<pid>/cgroup` text.
@@ -119,6 +150,7 @@ impl MemStat {
                 child_swap_kib: parse_vm_swap(&text(format!("/proc/{pid}/status"))).unwrap_or(0),
                 child_major_faults: parse_major_faults(&text(format!("/proc/{pid}/stat"))).unwrap_or(0),
                 pressure: read_pressure(pid),
+                kcompactd_ms: kcompactd_ms(),
                 tlb_shootdowns: parse_tlb_shootdowns(&text("/proc/interrupts".to_owned())),
                 ..parse_vmstat(&text("/proc/vmstat".to_owned()))
             }
@@ -243,6 +275,11 @@ pub struct Memory {
     pub migrated_mib: f64,
     pub migrate_failed_per_s: f64,
     pub tlb_shootdowns_per_s: f64,
+    pub thp_anon_refused_per_s: f64,
+    pub thp_file_refused_per_s: f64,
+    pub thp_given_per_s: f64,
+    /// Ms of CPU a second.
+    pub kcompactd_ms_per_s: f64,
     pub pressure: PressureWindow,
 }
 
@@ -255,6 +292,7 @@ pub fn window(window: &[(f64, MemStat)]) -> Option<Memory> {
     }
     let grown = |f: fn(&MemStat) -> u64| f(&last.1).saturating_sub(f(&first.1));
     let most = |f: fn(&MemStat) -> u64| window.iter().map(|(_, m)| f(m)).max().unwrap_or(0);
+    let rate = |f: fn(&MemStat) -> u64| grown(f) as f64 / (last.0 - first.0);
     Some(Memory {
         seconds: last.0 - first.0,
         child_swap_peak_mib: most(|m| m.child_swap_kib) as f64 / 1024.0,
@@ -264,16 +302,31 @@ pub fn window(window: &[(f64, MemStat)]) -> Option<Memory> {
         reclaim_stalls: grown(|m| m.reclaim_stalls),
         compact_stalls: grown(|m| m.compact_stalls),
         migrated_mib: grown(|m| m.migrated_pages) as f64 * PAGE_MIB,
-        migrate_failed_per_s: grown(|m| m.migrate_failed) as f64 / (last.0 - first.0),
-        tlb_shootdowns_per_s: grown(|m| m.tlb_shootdowns) as f64 / (last.0 - first.0),
+        migrate_failed_per_s: rate(|m| m.migrate_failed),
+        tlb_shootdowns_per_s: rate(|m| m.tlb_shootdowns),
+        thp_anon_refused_per_s: rate(|m| m.thp_anon_refused),
+        thp_file_refused_per_s: rate(|m| m.thp_file_refused),
+        thp_given_per_s: rate(|m| m.thp_given),
+        kcompactd_ms_per_s: rate(|m| m.kcompactd_ms),
         pressure: pressure_window(window),
     })
 }
 
 impl Memory {
-    /// The counters line (`scripts/load` reads its reclaim stalls), then the cgroup's time.
-    pub fn lines(&self) -> [String; 2] {
-        [self.line(), self.pressure.line()]
+    /// The counters line (`scripts/load` reads its reclaim stalls), then the cgroup's time, then who compacts.
+    pub fn lines(&self) -> [String; 3] {
+        [self.line(), self.pressure.line(), self.compaction_line()]
+    }
+
+    fn compaction_line(&self) -> String {
+        format!(
+            "perf memory   compaction (whole machine): kcompactd {:.0} ms/s of CPU, {:.1} direct stalls/s | huge pages refused: {:.0}/s anonymous, {:.0}/s shared files | given: {:.0}/s",
+            self.kcompactd_ms_per_s,
+            self.compact_stalls as f64 / self.seconds,
+            self.thp_anon_refused_per_s,
+            self.thp_file_refused_per_s,
+            self.thp_given_per_s,
+        )
     }
 
     pub fn line(&self) -> String {
@@ -294,7 +347,7 @@ impl Memory {
 
     pub fn json(&self) -> String {
         format!(
-            "{{\"seconds\":{:.1},\"child_swap_peak_mib\":{:.1},\"child_major_faults\":{},\"swap_in_mib\":{:.1},\"swap_out_mib\":{:.1},\"reclaim_stalls\":{},\"compact_stalls\":{},\"migrated_mib\":{:.1},\"migrate_failed_per_s\":{:.0},\"tlb_shootdowns_per_s\":{:.0},\"cgroup_pressure\":{}}}",
+            "{{\"seconds\":{:.1},\"child_swap_peak_mib\":{:.1},\"child_major_faults\":{},\"swap_in_mib\":{:.1},\"swap_out_mib\":{:.1},\"reclaim_stalls\":{},\"compact_stalls\":{},\"migrated_mib\":{:.1},\"migrate_failed_per_s\":{:.0},\"tlb_shootdowns_per_s\":{:.0},\"kcompactd_ms_per_s\":{:.0},\"thp_anon_refused_per_s\":{:.1},\"thp_file_refused_per_s\":{:.1},\"thp_given_per_s\":{:.1},\"cgroup_pressure\":{}}}",
             self.seconds,
             self.child_swap_peak_mib,
             self.child_major_faults,
@@ -305,6 +358,10 @@ impl Memory {
             self.migrated_mib,
             self.migrate_failed_per_s,
             self.tlb_shootdowns_per_s,
+            self.kcompactd_ms_per_s,
+            self.thp_anon_refused_per_s,
+            self.thp_file_refused_per_s,
+            self.thp_given_per_s,
             self.pressure.json(),
         )
     }
@@ -339,6 +396,19 @@ mod tests {
     }
 
     #[test]
+    fn who_compacts_has_a_line() {
+        let m = parse_vmstat("thp_fault_alloc 3\nthp_fault_fallback 500\nthp_fault_fallback_charge 7\nthp_file_alloc 1\nthp_file_fallback 40\n");
+        assert_eq!((m.thp_anon_refused, m.thp_file_refused, m.thp_given), (500, 40, 4));
+        assert_eq!(parse_cpu_ms("203 (kcompactd0) S 2 0 0 0 -1 69238880 0 0 0 0 5 2426 0 0 20 0"), Some(24_310));
+        let then = MemStat { known: true, ..MemStat::default() };
+        let line = |m| window(&[(0.0, then), (10.0, m)]).unwrap().lines()[2].clone();
+        assert_eq!(
+            line(MemStat { kcompactd_ms: 5_000, compact_stalls: 12, ..m }),
+            "perf memory   compaction (whole machine): kcompactd 500 ms/s of CPU, 1.2 direct stalls/s | huge pages refused: 50/s anonymous, 4/s shared files | given: 0/s"
+        );
+    }
+
+    #[test]
     fn an_exited_child_does_not_hide_its_swap() {
         let at = |swap, faults, out| MemStat { known: true, child_swap_kib: swap, child_major_faults: faults, swap_out_pages: out, ..MemStat::default() };
         let w = [(0.0, at(0, 10, 100)), (5.0, at(2_048_000, 60, 356)), (10.0, at(0, 0, 612))];
@@ -370,7 +440,7 @@ mod tests {
         assert_eq!(m.pressure.total, Ok(Lost { at: 0.0, seconds: 20.0, some_ms: 2100.0, full_ms: 1150.0 }));
         // 500 ms in 5 s is worse than 600 ms in 10 s.
         assert_eq!(m.pressure.peak, Some(Lost { at: 5.0, seconds: 5.0, some_ms: 1000.0, full_ms: 500.0 }));
-        let [counters, pressure] = m.lines();
+        let [counters, pressure, _] = m.lines();
         assert!(counters.contains("stalls: 1150 reclaim, 0 compaction"), "{counters}");
         assert_eq!(pressure, "perf memory   cgroup pressure: some 2100 ms (10.5 %), full 1150 ms (5.8 %) of 20 s | worst clean interval: some 1000 ms (20.0 %), full 500 ms (10.0 %) of the 5 s from +5 s");
         assert!(m.json().ends_with("\"cgroup_pressure\":{\"total\":{\"at_s\":0.0,\"seconds\":20.0,\"some_ms\":2100.0,\"full_ms\":1150.0},\"unavailable\":null,\"peak\":{\"at_s\":5.0,\"seconds\":5.0,\"some_ms\":1000.0,\"full_ms\":500.0}}}"), "{}", m.json());

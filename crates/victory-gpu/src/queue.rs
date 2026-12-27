@@ -819,6 +819,7 @@ extern "win64" fn present(
     crate::screen::presented();
     victory_core::frame_clock::note_present();
     victory_core::world_clock::on_present(frame, crate::list::draws_ever);
+    victory_core::thp::on_present(crate::list::draws_ever);
     // The picture this present shows, when the run asked for one.
     //
     // `VICTORY_SCREENSHOT` is the harness's `--screenshot` and
