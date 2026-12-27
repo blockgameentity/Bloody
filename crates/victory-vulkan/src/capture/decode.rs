@@ -115,6 +115,10 @@ fn dynamic(c: &Ctx, d: &DynRec) -> R<DynamicState> {
         DynRec::DepthCompare(v) if *v == vk::CompareOp::EQUAL.as_raw() && equal_always() => DynamicState::DepthCompare(vk::CompareOp::ALWAYS),
         DynRec::DepthCompare(v) => DynamicState::DepthCompare(vk::CompareOp::from_raw(*v)),
         DynRec::DepthBoundsTest(v) => DynamicState::DepthBoundsTest(*v),
+        DynRec::DepthBounds([min, max]) => DynamicState::DepthBounds {
+            min: f32::from_bits(*min),
+            max: f32::from_bits(*max),
+        },
         DynRec::DepthBiasEnable(v) => DynamicState::DepthBiasEnable(*v),
         DynRec::DepthBias(bits) => {
             let [constant, clamp, slope] = bits.map(f32::from_bits);
@@ -471,15 +475,18 @@ pub fn stream_of(recs: &[CmdRec], map: &dyn RawMap) -> Result<crate::stream::Str
     Ok(crate::stream::Stream::from_commands(with_bias_off(recs, commands)))
 }
 
-/// A capture of before 2026-12-26/27 says nothing of the depth bias or depth clip, which the pipelines a replay makes
-/// leave to the stream: each of its passes starts with the bias off and clip on / clamp off, as it ran.
+/// A capture of before 2026-12-26/27 says nothing of the depth bias, depth clip, or depth bounds, which the pipelines
+/// a replay makes leave to the stream: each of its passes starts with the bias off, clip on / clamp off, and depth
+/// bounds off / `0..1`, as it ran.
 fn with_bias_off(recs: &[CmdRec], commands: Vec<Command>) -> Vec<Command> {
     let need_bias = !recs.iter().any(|c| matches!(c, CmdRec::Dynamic(DynRec::DepthBiasEnable(_) | DynRec::DepthBias(_))));
     let need_clip = !recs.iter().any(|c| matches!(c, CmdRec::Dynamic(DynRec::DepthClip(_))));
-    if !need_bias && !need_clip {
+    let need_bounds_test = !recs.iter().any(|c| matches!(c, CmdRec::Dynamic(DynRec::DepthBoundsTest(_))));
+    let need_bounds = !recs.iter().any(|c| matches!(c, CmdRec::Dynamic(DynRec::DepthBounds(_))));
+    if !need_bias && !need_clip && !need_bounds_test && !need_bounds {
         return commands;
     }
-    let mut out = Vec::with_capacity(commands.len() + 16);
+    let mut out = Vec::with_capacity(commands.len() + 32);
     for c in commands {
         let opens = matches!(c, Command::BeginTarget { .. });
         out.push(c);
@@ -489,6 +496,12 @@ fn with_bias_off(recs: &[CmdRec], commands: Vec<Command>) -> Vec<Command> {
             }
             if need_clip {
                 out.push(Command::Dynamic(DynamicState::DepthClip(None)));
+            }
+            if need_bounds_test {
+                out.push(Command::Dynamic(DynamicState::DepthBoundsTest(false)));
+            }
+            if need_bounds {
+                out.push(Command::Dynamic(DynamicState::DepthBounds { min: 0.0, max: 1.0 }));
             }
         }
     }

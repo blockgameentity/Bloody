@@ -177,6 +177,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       `IndependentBlendEnable != 0` (`D3D12_BLEND_DESC` offset 4, ~2,263 pipelines). Carried in `blend_rest` as dynamic EDS3 blend state;
       `hot_pipelines.rs` records no blend equations, so stored pipelines and warm books stay valid. Dual-source RT0 still suppresses RT1..7;
       requires core `independentBlend` (fallback leaves RT1..7 off). Read `independent_blend.*`.
+    - `VICTORY_DEPTH_BOUNDS` (default on 2026-12-27, CPU-proved only; `=0` = old): `OMSetDepthBounds` + `DepthBoundsTestEnable` of subobject 21
+      (`D3D12_DEPTH_STENCIL_DESC1` offset 52, ~112 pipelines). Dynamic state (core `DEPTH_BOUNDS_TEST_ENABLE` + `DEPTH_BOUNDS`, gated on `depthBounds`;
+      list reset restores `0.0..=1.0`). No key or translation moves, but every graphics pipeline needs **one warm** (`warm-state-7`). Read `depth_bounds.*`.
     - `VICTORY_ALIAS_CENSUS=1` (2026-12-26, **off**, a count, frees nothing, no warm, not run yet): which render-target images share console pages, which are idle,
       and which the title's own barriers gave up (`LayoutAfter = UNDEFINED`, not begun again). Read `alias_census.*` and `<out>/alias-census.tsv` (one line an image).
     - `VICTORY_FORMAT_STAND_IN=1` (**off**, not run yet, no warm): a B5G5R5A1 / B4G4R4A4 / R9G9B9E5 texture with unordered access is made as RGBA8 /

@@ -195,6 +195,9 @@ fn finish_graphics_bind(
     if draw.depth_clip.is_some() && !skipped {
         crate::pipeline::depth_clip::note_bind(&draw);
     }
+    if draw.depth_stencil.is_some_and(|d| d[0] & 8 != 0) && !skipped {
+        crate::pipeline::depth_bounds::note_bind();
+    }
     if !draw.blend_rest.is_empty() && !skipped {
         crate::pipeline::independent_blend::note_bind();
     }

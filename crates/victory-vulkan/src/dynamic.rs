@@ -76,6 +76,11 @@ pub enum DynamicState {
     DepthWrite(bool),
     DepthCompare(vk::CompareOp),
     DepthBoundsTest(bool),
+    /// Dynamic `[min, max]` depth bounds (`vkCmdSetDepthBounds`, Vulkan 1.0 core; gated on `depthBounds`).
+    DepthBounds {
+        min: f32,
+        max: f32,
+    },
     DepthBiasEnable(bool),
     /// The bias on, with its three numbers (`raster::bias`); [`Self::DepthBiasEnable`]`(false)` is the bias off, so a
     /// block has one slot for both and a pipeline without a bias always undoes the one before it.
@@ -135,6 +140,7 @@ impl DynamicState {
             DynamicState::DepthWrite(_) => "set_depth_write",
             DynamicState::DepthCompare(_) => "set_depth_compare",
             DynamicState::DepthBoundsTest(_) => "set_depth_bounds_test",
+            DynamicState::DepthBounds { .. } => "set_depth_bounds",
             DynamicState::DepthBiasEnable(_) => "set_depth_bias_enable",
             DynamicState::DepthBias { .. } => "set_depth_bias",
             DynamicState::DepthClip(_) => "set_depth_clip",
@@ -164,6 +170,10 @@ impl DynamicState {
             DynamicState::DepthWrite(on) => commands.set_depth_write(*on),
             DynamicState::DepthCompare(op) => commands.set_depth_compare(*op),
             DynamicState::DepthBoundsTest(on) => commands.set_depth_bounds_test(*on),
+            DynamicState::DepthBounds { min, max } => {
+                commands.set_depth_bounds(*min, *max);
+                Ok(())
+            }
             DynamicState::DepthBiasEnable(on) => commands.set_depth_bias_enable(*on),
             DynamicState::DepthBias { constant, clamp, slope } => {
                 commands.set_depth_bias_enable(true)?;
@@ -322,12 +332,25 @@ pub(crate) fn push_depth_clip_states(
     }
 }
 
-/// [`PIPELINE_STATES`] plus any optional dynamic states `device` supports (depth clamp / depth clip).
+/// Appends optional depth-bounds dynamic states when `device` supports `depthBounds`.
+pub(crate) fn push_depth_bounds_states(
+    device: &crate::device::Device,
+    out: &mut smallvec::SmallVec<[vk::DynamicState; 24]>,
+) {
+    if device.extensions.depth_bounds {
+        out.push(vk::DynamicState::DEPTH_BOUNDS_TEST_ENABLE);
+        out.push(vk::DynamicState::DEPTH_BOUNDS);
+    }
+}
+
+/// [`PIPELINE_STATES`] plus any optional dynamic states `device` supports
+/// (depth clamp / depth clip, depth bounds).
 pub(crate) fn pipeline_states_for(
     device: &crate::device::Device,
 ) -> smallvec::SmallVec<[vk::DynamicState; 24]> {
     let mut out = smallvec::SmallVec::from_slice(&PIPELINE_STATES);
     push_depth_clip_states(device, &mut out);
+    push_depth_bounds_states(device, &mut out);
     out
 }
 

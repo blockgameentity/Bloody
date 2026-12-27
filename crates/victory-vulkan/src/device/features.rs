@@ -104,6 +104,8 @@ pub struct Extensions {
     pub depth_bias_clamp: bool,
     /// `depthClamp` enabled: `vkCmdSetDepthClampEnableEXT` may clamp depth instead of clipping.
     pub depth_clamp: bool,
+    /// `depthBounds` enabled: `vkCmdSetDepthBounds` / `DEPTH_BOUNDS_TEST_ENABLE` may test fragment depth against `[min, max]`.
+    pub depth_bounds: bool,
     /// `independentBlend` enabled: per-target blend enable/equation may differ across MRTs.
     pub independent_blend: bool,
     /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
@@ -250,6 +252,7 @@ impl Extensions {
             dual_src_blend = self.dual_src_blend,
             depth_bias_clamp = self.depth_bias_clamp,
             depth_clamp = self.depth_clamp,
+            depth_bounds = self.depth_bounds,
             independent_blend = self.independent_blend,
             fragment_shader_interlock = self.fragment_shader_interlock,
             sparse_strict = self.sparse_strict,
@@ -293,6 +296,8 @@ pub(super) struct Offered {
     pub(super) depth_bias_clamp: bool,
     /// `depthClamp`: `vkCmdSetDepthClampEnableEXT` may clamp depth instead of clipping.
     pub(super) depth_clamp: bool,
+    /// `depthBounds`: `vkCmdSetDepthBounds` / `DEPTH_BOUNDS_TEST_ENABLE`.
+    pub(super) depth_bounds: bool,
     /// `shaderClipDistance`, `shaderCullDistance`: what `exp pos1..` becomes.
     pub(super) clip_distance: bool,
     pub(super) cull_distance: bool,
@@ -372,7 +377,10 @@ impl Offered {
         if self.dual_src_blend {
             core = core.dual_src_blend(true);
         }
-        core = core.depth_bias_clamp(self.depth_bias_clamp).depth_clamp(self.depth_clamp);
+        core = core
+            .depth_bias_clamp(self.depth_bias_clamp)
+            .depth_clamp(self.depth_clamp)
+            .depth_bounds(self.depth_bounds);
         core = core.shader_clip_distance(self.clip_distance).shader_cull_distance(self.cull_distance);
         if self.independent_blend {
             core = core.independent_blend(true);

@@ -52,6 +52,8 @@ pub(crate) struct State {
     pub(crate) depth_bias: Option<[u32; 3]>,
     /// Its `DepthClipEnable` (`pipeline::depth_clip`): `None` = old host default.
     pub(crate) depth_clip: Option<bool>,
+    /// `OMSetDepthBounds(min, max)` as `f32` bits; `None` resets to D3D12's `0.0..=1.0`.
+    pub(crate) depth_bounds: Option<[u32; 2]>,
     /// Colour and depth formats of the pass the last `OMSetRenderTargets` named.
     pub(crate) formats: Option<Arc<Formats>>,
     /// Which of `elements` are integer-typed, a bit each: the part of the input
@@ -97,6 +99,7 @@ struct DynamicMeta {
     raster: Option<u32>,
     depth_bias: Option<[u32; 3]>,
     depth_clip: Option<bool>,
+    depth_bounds: Option<[u32; 2]>,
     blend_factor: Option<[f32; 4]>,
     bind_shaders: (*const Arc<Shader>, usize),
     elements: (*const (u32, u32, u32), usize),
@@ -122,6 +125,7 @@ impl DynamicMeta {
             raster: s.raster,
             depth_bias: s.depth_bias,
             depth_clip: s.depth_clip,
+            depth_bounds: s.depth_bounds,
             blend_factor: s.blend_factor,
             bind_shaders: match s.bind.as_ref() {
                 Some((_, shaders)) => slice_id(shaders),
@@ -155,6 +159,7 @@ impl DynamicMeta {
             || self.raster != after.raster
             || self.depth_bias != after.depth_bias
             || self.depth_clip != after.depth_clip
+            || self.depth_bounds != after.depth_bounds
         {
             mask |= DIRTY_DEPTH;
         }

@@ -32,6 +32,11 @@ impl DepthStencil {
         self.depth & 1 != 0
     }
 
+    /// Whether the depth-bounds test is on (`DB_DEPTH_CONTROL` bit 3).
+    pub fn bounds_test(&self) -> bool {
+        self.depth & 8 != 0
+    }
+
     /// The Vulkan state.
     pub fn state(&self) -> vk::PipelineDepthStencilStateCreateInfo<'static> {
         let d = self.depth;

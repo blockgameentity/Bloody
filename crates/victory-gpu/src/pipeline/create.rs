@@ -431,8 +431,12 @@ pub(crate) extern "win64" fn create_stream(
                 }
                 16 => depth_format = unsafe { data.cast::<u32>().read_unaligned() },
                 11 | 21 => {
-                    stream_depth = Some(unsafe { stream_state::depth_stencil(data) });
+                    let ds = unsafe { stream_state::depth_stencil_with_bounds(data, kind == 21) };
+                    stream_depth = Some(ds);
                     if kind == 21 {
+                        if ds[0] & 8 != 0 {
+                            depth_bounds::note_pipeline_enabled();
+                        }
                         unsafe { depth_census::stream_depth1(data) };
                     }
                 }

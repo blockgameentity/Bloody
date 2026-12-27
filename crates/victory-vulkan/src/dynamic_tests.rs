@@ -24,6 +24,7 @@ fn every_state() -> Vec<DynamicState> {
         DynamicState::DepthWrite(true),
         DynamicState::DepthCompare(vk::CompareOp::LESS_OR_EQUAL),
         DynamicState::DepthBoundsTest(false),
+        DynamicState::DepthBounds { min: 0.0, max: 1.0 },
         DynamicState::DepthBiasEnable(false),
         DynamicState::DepthBias { constant: 1.0, clamp: 0.00225, slope: 1.8125 },
         DynamicState::DepthClip(Some(false)),

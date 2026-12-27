@@ -132,20 +132,23 @@ pub(crate) fn stencil_op(d3d: u32) -> u32 {
     }
 }
 
-/// A `D3D12_DEPTH_STENCIL_DESC` (`with_bounds`: the `..DESC1` of subobject 21,
-/// one more word) at `data` as `[DB_DEPTH_CONTROL, DB_STENCIL_CONTROL,
-/// DB_STENCILREFMASK]`.
+/// A `D3D12_DEPTH_STENCIL_DESC` (`has_bounds_field: false`, subobject 11) or
+/// `D3D12_DEPTH_STENCIL_DESC1` (`has_bounds_field: true`, subobject 21, with
+/// `DepthBoundsTestEnable` at offset 52) at `data` as
+/// `[DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK]`.
 ///
 /// # Safety
 ///
 /// `data` must point at a whole description of that kind.
-pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
+pub(crate) unsafe fn depth_stencil_with_bounds(data: *const u8, has_bounds_field: bool) -> [u32; 3] {
     // SAFETY: the caller vouches for the description: DepthEnable,
     // DepthWriteMask, DepthFunc, StencilEnable, read and write masks (bytes),
-    // then two faces of four words each.
+    // then two faces of four words each, and (for DESC1) DepthBoundsTestEnable at +52.
     let w: [u32; 4] = unsafe { data.cast::<[u32; 4]>().read_unaligned() };
     let masks: [u8; 2] = unsafe { data.add(16).cast::<[u8; 2]>().read_unaligned() };
     let faces: [u32; 8] = unsafe { data.add(20).cast::<[u32; 8]>().read_unaligned() };
+    let bounds_on = has_bounds_field
+        && unsafe { data.add(52).cast::<u32>().read_unaligned() } != 0;
     // D3D12 compare func 0 (unstated) defaults to LESS_OR_EQUAL (GFX10 = 3), not NEVER (0).
     let func = |d3d: u32| if d3d == 0 { 3 } else { (d3d - 1).min(7) };
     let [depth_on, write, depth_func, stencil_on] = w;
@@ -153,6 +156,7 @@ pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
     let control = u32::from(stencil_on != 0)
         | u32::from(depth_on != 0) << 1
         | u32::from(write != 0) << 2
+        | u32::from(bounds_on) << 3
         | func(depth_func) << 4
         | 1 << 7 // BACKFACE_ENABLE: the back face has its own function
         | func(front[3]) << 8
@@ -161,6 +165,17 @@ pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
     let stencil = ops(front) | ops(back) << 12;
     let refmask = u32::from(masks[0]) << 8 | u32::from(masks[1]) << 16 | 1 << 24;
     [control, stencil, refmask]
+}
+
+/// A `D3D12_DEPTH_STENCIL_DESC` (subobject 11, no bounds field) at `data` as
+/// `[DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK]`.
+///
+/// # Safety
+///
+/// `data` must point at a whole `D3D12_DEPTH_STENCIL_DESC` (52 bytes).
+pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
+    // SAFETY: forwarded to depth_stencil_with_bounds without reading offset 52.
+    unsafe { depth_stencil_with_bounds(data, false) }
 }
 
 #[cfg(test)]

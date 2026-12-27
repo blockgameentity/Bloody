@@ -296,20 +296,32 @@ fn a_depth_bias_travels_as_bits_and_an_older_capture_opens_its_passes_without_on
     let passes = old.iter().filter(|c| matches!(c, CmdRec::BeginTarget { .. })).count();
     assert!(passes > 0);
     let stream = decode::stream_of(&old, &Same).unwrap().into_commands();
-    assert_eq!(stream.len(), old.len() + passes * 2);
+    assert_eq!(stream.len(), old.len() + passes * 4);
     for (at, c) in stream.iter().enumerate() {
         if matches!(c, Command::BeginTarget { .. }) {
             assert!(matches!(stream[at + 1], Command::Dynamic(DynamicState::DepthBiasEnable(false))));
             assert!(matches!(stream[at + 2], Command::Dynamic(DynamicState::DepthClip(None))));
+            assert!(matches!(stream[at + 3], Command::Dynamic(DynamicState::DepthBoundsTest(false))));
+            assert!(matches!(
+                stream[at + 4],
+                Command::Dynamic(DynamicState::DepthBounds { min, max }) if min == 0.0 && max == 1.0
+            ));
         }
     }
-    // A capture that states both bias and clip anywhere is replayed command for command.
+    // A capture that states bias, clip, and depth bounds anywhere is replayed command for command.
     let clip = Command::Dynamic(DynamicState::DepthClip(Some(false)));
     let clip_rec = encode::encode(&clip).unwrap();
     assert_eq!(serde_json::from_str::<CmdRec>(&serde_json::to_string(&clip_rec).unwrap()).unwrap(), clip_rec);
     assert_eq!(encode::encode(&decode::decode(&clip_rec, &decode::Identity).unwrap()).unwrap(), clip_rec);
+    let bounds = Command::Dynamic(DynamicState::DepthBounds { min: 0.25, max: 0.75 });
+    let bounds_rec = encode::encode(&bounds).unwrap();
+    assert_eq!(serde_json::from_str::<CmdRec>(&serde_json::to_string(&bounds_rec).unwrap()).unwrap(), bounds_rec);
+    assert_eq!(encode::encode(&decode::decode(&bounds_rec, &decode::Identity).unwrap()).unwrap(), bounds_rec);
+    let bounds_test_rec = encode::encode(&Command::Dynamic(DynamicState::DepthBoundsTest(false))).unwrap();
     let mut new = old.clone();
     new.push(rec);
     new.push(clip_rec);
+    new.push(bounds_test_rec);
+    new.push(bounds_rec);
     assert_eq!(decode::stream_of(&new, &Same).unwrap().into_commands().len(), new.len());
 }
