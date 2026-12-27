@@ -3,7 +3,9 @@
 //! Each cut has a variable of its own that wins over this one (`=0` leaves it out, `=1` turns it on alone):
 //! `VICTORY_VIEW_NUMBERS` (index of the views table), `VICTORY_SHADER_BORROW` (title containers read from the kept
 //! file), `VICTORY_CRIT_RING_LAZY` (recorder rings), `VICTORY_TABLE_STORE_SMALL` (big root-table array).
-//! Not measured yet and off: `VICTORY_SCRATCH_POOL=1` (tile upload buffers in one bounded pool).
+//! Not measured yet and off: `VICTORY_SCRATCH_POOL=1` (tile upload buffers in one bounded pool), `VICTORY_DROP_SKIPPED=1`
+//! (page cache of pack reads kept while there was room goes when there is none), `VICTORY_TWIN_INDEX=1` (a shader twin is
+//! found without reading every kept container). `VICTORY_HOST_SLIM=1` turns these on too.
 
 /// Whether the cut named by the variable `name` is on. Reads the environment: keep the answer.
 pub fn wanted(name: &str) -> bool {
