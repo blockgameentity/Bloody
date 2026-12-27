@@ -135,6 +135,16 @@ unsafe extern "C" {
         out_dev: *mut u64,
         out_dev_len: usize,
     ) -> u32;
+
+    fn victory_blood_eytz_build(
+        spans: *const u64,
+        spans_len: usize,
+        n: u64,
+        e_bases: *mut u64,
+        e_bases_len: usize,
+        e_ends: *mut u64,
+        e_ends_len: usize,
+    ) -> u32;
 }
 
 /// Flat sorted SoA arrays of disjoint ranges `(base, end, dev_base)`.
@@ -273,7 +283,18 @@ impl EytzRanges {
     }
 
     /// Builds directly from already-sorted, disjoint `(base, end)` spans with zero sort or copy.
+    /// Uses Blood's iterative level-order builder (`victory_blood_eytz_build`) when tuple layout
+    /// matches `[u64; 2]`.
     pub fn from_sorted_spans(spans: &[(u64, u64)]) -> Self {
+        let n = spans.len();
+        if n == 0 {
+            return Self { e_bases: vec![0u64], e_ends: vec![0u64], e_devs: Vec::new(), n: 0 };
+        }
+        Self::from_sorted_spans_blood(spans)
+    }
+
+    /// Reference recursive Rust builder (baseline for benchmarks/fallback).
+    pub fn from_sorted_spans_rust_rec(spans: &[(u64, u64)]) -> Self {
         let n = spans.len();
         let mut e_bases = vec![0u64; n + 1];
         let mut e_ends = vec![0u64; n + 1];
@@ -296,6 +317,98 @@ impl EytzRanges {
         let mut i = 0usize;
         build(spans, 1, &mut i, &mut e_bases, &mut e_ends);
         debug_assert_eq!(i, n);
+        Self { e_bases, e_ends, e_devs: Vec::new(), n }
+    }
+
+    /// Iterative level-order Rust builder (baseline comparison).
+    pub fn from_sorted_spans_rust_iter(spans: &[(u64, u64)]) -> Self {
+        let n = spans.len();
+        let mut e_bases = Vec::with_capacity(n + 1);
+        let mut e_ends = Vec::with_capacity(n + 1);
+        if n == 0 {
+            e_bases.push(0);
+            e_ends.push(0);
+            return Self { e_bases, e_ends, e_devs: Vec::new(), n: 0 };
+        }
+        let eb: &mut [std::mem::MaybeUninit<u64>] = &mut e_bases.spare_capacity_mut()[..n + 1];
+        let ee: &mut [std::mem::MaybeUninit<u64>] = &mut e_ends.spare_capacity_mut()[..n + 1];
+        eb[0].write(0);
+        ee[0].write(0);
+        let fl = 63 - (n as u64).leading_zeros();
+        let bot_start = 1usize << fl;
+        let bottom = n + 1 - bot_start;
+        for level in 0..fl {
+            let count = 1usize << level;
+            let h = fl - level;
+            let stride = 1usize << h;
+            let half = stride >> 1;
+            let split = if bottom > half {
+                ((bottom - half + stride - 1) >> h).min(count)
+            } else {
+                0
+            };
+            let mut i = stride - 1;
+            for pos in 0..split {
+                let (b, e) = spans[i];
+                eb[count + pos].write(b);
+                ee[count + pos].write(e);
+                i += stride << 1;
+            }
+            let x = (split << h) + half;
+            let mut i2 = x + bottom - 1;
+            for pos in split..count {
+                let (b, e) = spans[i2];
+                eb[count + pos].write(b);
+                ee[count + pos].write(e);
+                i2 += stride;
+            }
+        }
+        for pos in 0..bottom {
+            let (b, e) = spans[pos << 1];
+            eb[bot_start + pos].write(b);
+            ee[bot_start + pos].write(e);
+        }
+        // SAFETY: slots `0..=n` were all initialized above.
+        unsafe {
+            e_bases.set_len(n + 1);
+            e_ends.set_len(n + 1);
+        }
+        Self { e_bases, e_ends, e_devs: Vec::new(), n }
+    }
+
+    /// Iterative level-order Blood builder (`victory_blood_eytz_build`, zero-init skipped).
+    pub fn from_sorted_spans_blood(spans: &[(u64, u64)]) -> Self {
+        let n = spans.len();
+        const PAIR_ORDER: bool = {
+            let t: (u64, u64) = (1, 2);
+            // SAFETY: both `(u64, u64)` and `[u64; 2]` are 16-byte POD types.
+            let raw: [u64; 2] = unsafe { std::mem::transmute(t) };
+            std::mem::size_of::<(u64, u64)>() == 16 && raw[0] == 1 && raw[1] == 2
+        };
+        if !PAIR_ORDER || n >= 0x4000_0000_0000_0000 {
+            return Self::from_sorted_spans_rust_rec(spans);
+        }
+        let mut e_bases = Vec::<u64>::with_capacity(n + 1);
+        let mut e_ends = Vec::<u64>::with_capacity(n + 1);
+        // SAFETY: `spans` is `&[(u64, u64)]` verified to match `[u64; 2]` layout; Blood writes
+        // every slot `0..=n` before returning 1 (never reads `e_bases`/`e_ends`).
+        let ok = unsafe {
+            victory_blood_eytz_build(
+                spans.as_ptr().cast::<u64>(),
+                n * 2,
+                n as u64,
+                e_bases.as_mut_ptr(),
+                n + 1,
+                e_ends.as_mut_ptr(),
+                n + 1,
+            ) == 1
+        };
+        assert!(ok, "victory_blood_eytz_build failed for n={n}");
+        // SAFETY: `ok` guarantees slots `0..=n` were initialized by Blood.
+        unsafe {
+            e_bases.set_len(n + 1);
+            e_ends.set_len(n + 1);
+        }
         Self { e_bases, e_ends, e_devs: Vec::new(), n }
     }
 
