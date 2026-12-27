@@ -98,6 +98,34 @@ pub(crate) fn vulkan_streams(lists: &[This]) -> Option<Vec<victory_vulkan::strea
 /// through the host's indirect execution (`State::execute_indirect`).
 /// shortcut: signatures that change root arguments are dropped (logged
 /// once per signature).
+static EI_EARLY_DEAD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+pub(crate) static EI_EARLY_DEAD_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn ei_early_dead() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    #[cfg(test)]
+    match EI_EARLY_DEAD_FORCE.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    match EI_EARLY_DEAD.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_ei_early_dead(),
+    }
+}
+
+#[cold]
+fn init_ei_early_dead() -> bool {
+    let on = std::env::var_os("VICTORY_EI_EARLY_DEAD").is_some_and(|v| v == "1");
+    EI_EARLY_DEAD.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    on
+}
+
 pub(super) extern "win64" fn execute_indirect(
     this: This,
     signature: This,
@@ -113,11 +141,20 @@ pub(super) extern "win64" fn execute_indirect(
     let _crit = victory_core::critpath::record_hook(victory_core::critpath::event::FAM_RECORD_INDIRECT);
     let _ei = ei_phase::begin();
     let layout = crate::signature::layout(signature);
-    count_indirect(matches!(layout, Some((_, [[2 | 105, ..]]))));
+    let is_compute_sig = matches!(layout, Some((_, [[2 | 105, ..]])));
+    count_indirect(is_compute_sig);
     let Some((stride, args)) = layout else {
         crate::work_books::indirect_refused();
         return;
     };
+    if ei_early_dead()
+        && is_compute_sig
+        && count.is_null()
+        && !arguments.is_null()
+        && crate::compute_hooks::dead(this as usize)
+    {
+        return;
+    }
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = if count.is_null() {
         None

@@ -71,7 +71,7 @@ pub(crate) use cause::{Exclusion, cpu_census, granule_census, range_exclusion};
 pub(crate) use cause::exclusion_with;
 pub(crate) use whole::keep_whole;
 use whole::mixed;
-pub(crate) use stamp::{count_fast_hit, generation, maybe_request_promote, stamp_device_address, stamp_device_span};
+pub(crate) use stamp::{count_fast_hit, generation, maybe_request_promote, owns_generation, stamp_device_address, stamp_device_span};
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
@@ -267,6 +267,19 @@ pub(super) fn publish_prot(reg: &TileRegistry<Arc<TileState>>) {
 }
 
 fn store_map(reg: &TileRegistry<Arc<TileState>>, map: TileMap) {
+    store_map_live(map, reg.len() as u64);
+}
+
+fn store_map_live(map: TileMap, new_live: u64) {
+    let prev = PUBLISHED.load();
+    let prev_live = LIVE.load(Relaxed);
+    let owns_changed = (prev_live == 0) != (new_live == 0)
+        || !Arc::ptr_eq(&map.spans, &prev.spans)
+        || !Arc::ptr_eq(&map.pending_spans, &prev.pending_spans);
+    drop(prev);
+    if owns_changed {
+        stamp::begin_owns_publish();
+    }
     stamp::begin_publish();
     let _seq = PUB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release).wrapping_add(1);
     let pn_gen = map.prot_none_gen;
@@ -291,16 +304,19 @@ fn store_map(reg: &TileRegistry<Arc<TileState>>, map: TileMap) {
         let packed = fast::pack_pn_bounds(pn_lo, pn_hi);
         fast::pn_widen_before_publish(packed);
         PUBLISHED.store(Arc::new(map));
-        LIVE.store(reg.len() as u64, Relaxed);
+        LIVE.store(new_live, Relaxed);
         fast::pn_publish_exact(packed);
     } else {
         PUBLISHED.store(Arc::new(map));
-        LIVE.store(reg.len() as u64, Relaxed);
+        LIVE.store(new_live, Relaxed);
     }
     if update_eytz {
         PROT_NONE_EYTZ_GEN.store(pn_gen, std::sync::atomic::Ordering::Release);
     }
     stamp::end_publish();
+    if owns_changed {
+        stamp::end_owns_publish();
+    }
 }
 
 pub(super) fn start_tick() {
@@ -664,9 +680,20 @@ pub(crate) fn owns(start: u64, len: u64) -> bool { len != 0 && LIVE.load(Relaxed
 #[cfg(test)]
 pub(crate) fn test_set_live(n: u64) { LIVE.store(n, Relaxed); }
 #[cfg(test)]
-pub(crate) fn test_begin_publish() { stamp::begin_publish(); }
+pub(crate) fn test_begin_publish() { stamp::begin_owns_publish(); stamp::begin_publish(); }
 #[cfg(test)]
-pub(crate) fn test_end_publish() { stamp::end_publish(); }
+pub(crate) fn test_end_publish() { stamp::end_publish(); stamp::end_owns_publish(); }
+#[cfg(test)]
+pub(crate) fn test_force_owns_gen(v: u8) { stamp::OWNS_GEN_FORCE.store(v, Relaxed); }
+/// Tests and benches: simulate a `PROT_NONE` <-> `PROT_READ`-only light publish sharing `spans` and `pending_spans`.
+#[cfg(test)]
+pub(crate) fn test_store_map_prot_flip() {
+    let prev = PUBLISHED.load();
+    let prev_live = LIVE.load(Relaxed);
+    let cloned = (**prev).clone();
+    drop(prev);
+    store_map_live(cloned, prev_live);
+}
 
 /// `end`, or the first protected page of the published map before it (`readable_memo`).
 pub(crate) fn published_end(address: u64, end: u64) -> u64 {
