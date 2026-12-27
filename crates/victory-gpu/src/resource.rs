@@ -386,6 +386,8 @@ pub(crate) mod title_stamp;
 pub(crate) mod low_arena;
 #[path = "resource/import_heal.rs"]
 mod import_heal;
+#[path = "resource/layout_cache.rs"]
+mod layout_cache;
 pub(crate) use snapshot::{ImportRange, import_ranges, imported_spans, read_mirror, stamped_span};
 
 #[cfg(test)]
@@ -582,51 +584,17 @@ pub(crate) fn texture_mode(desc: &ResourceDesc) -> Option<(texture::Dimension, t
 ///
 /// Memoised per (description, console): the layout (mip chain, pattern tables,
 /// XOR configuration) was rebuilt by every caller, ~100k times in a 150 s load
-/// (`VICTORY_LAYOUT_CACHE=0` = rebuild each time, the old behaviour; counters
+/// (`VICTORY_LAYOUT_CACHE=0` = rebuild each time; `VICTORY_LAYOUT_CACHE_FAST=1`
+/// = sharded `FxHashMap` with sharded counters and size-only reads; counters
 /// `layout_cache.{hit,miss}`).
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
-    use std::sync::{Arc, OnceLock};
-    type Key = (ResourceDesc, bool);
-    type Cache = parking_lot::RwLock<HashMap<Key, Option<Arc<texture::Texture>>>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
-    static ON: AtomicU8 = AtomicU8::new(0);
-    static HIT: AtomicU64 = AtomicU64::new(0);
-    static MISS: AtomicU64 = AtomicU64::new(0);
-    const MAX_ENTRIES: usize = 16_384;
-    let enabled = match ON.load(Relaxed) {
-        0 => {
-            let v = !std::env::var_os("VICTORY_LAYOUT_CACHE").is_some_and(|v| v == "0");
-            ON.store(if v { 2 } else { 1 }, Relaxed);
-            v
-        }
-        2 => true,
-        _ => false,
-    };
-    if !enabled {
-        return build_texture_layout(desc).map(Arc::new);
-    }
-    let key = (*desc, crate::console::current() == crate::console::Console::SeriesS);
-    let cache = CACHE.get_or_init(|| {
-        crate::counters::register_provider(|out| {
-            out.push(("layout_cache.hit".to_owned(), HIT.load(Relaxed)));
-            out.push(("layout_cache.miss".to_owned(), MISS.load(Relaxed)));
-        });
-        Default::default()
-    });
-    if let Some(hit) = cache.read().get(&key) {
-        HIT.fetch_add(1, Relaxed);
-        return hit.clone();
-    }
-    let built = build_texture_layout(desc).map(Arc::new);
-    let mut w = cache.write();
-    if w.len() >= MAX_ENTRIES {
-        w.clear();
-    }
-    w.insert(key, built.clone());
-    MISS.fetch_add(1, Relaxed);
-    built
+    layout_cache::get(desc)
+}
+
+/// Byte size of [`texture_layout`], avoiding `Arc::clone` / `drop` and heap
+/// dereference when `VICTORY_LAYOUT_CACHE_FAST=1`.
+pub(crate) fn texture_layout_size(desc: &ResourceDesc) -> Option<u64> {
+    layout_cache::get_size(desc)
 }
 
 fn build_texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
