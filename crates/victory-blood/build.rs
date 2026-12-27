@@ -6,6 +6,8 @@ use std::process::Command;
 fn main() {
     println!("cargo::rerun-if-env-changed=BLOOD");
     println!("cargo::rerun-if-env-changed=BLOOD_CPU");
+    println!("cargo::rerun-if-env-changed=BLOOD_TOOLCHAIN");
+    println!("cargo::rerun-if-env-changed=BLOOD_STATICLIB_BITCODE");
     let package = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../blood/kernels");
     for file in [
         "package.blood",
@@ -27,14 +29,23 @@ fn main() {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let blood = std::env::var("BLOOD")
-        .unwrap_or_else(|_| format!("{}/.blood/bin/blood", std::env::var("HOME").unwrap()));
-    let status = Command::new(&blood)
-        .current_dir(&package)
+    let home = std::env::var("HOME").unwrap();
+    let patched = format!("{home}/.blood/toolchains/v0.0.25-bloody/blood");
+    let (blood, use_local) = match std::env::var("BLOOD") {
+        Ok(b) => (b, std::env::var("BLOOD_TOOLCHAIN").is_err() && patched == std::env::var("BLOOD").unwrap_or_default()),
+        Err(_) if std::path::Path::new(&patched).exists() => (patched, true),
+        Err(_) => (format!("{home}/.blood/bin/blood"), false),
+    };
+    let mut cmd = Command::new(&blood);
+    cmd.current_dir(&package);
+    if use_local {
+        cmd.env("BLOOD_TOOLCHAIN", "local");
+    }
+    let status = cmd
         .args(["build", "kernels", "--release", "--opt", "3", "--lto", "thin", "--emit", "staticlib", "-o"])
         .arg(out.join("libvictory_blood_kernels.a"))
         .status()
-        .unwrap_or_else(|e| panic!("{blood}: {e} (install Blood 0.0.25: `blood toolchain install 0.0.25`, then `blood toolchain default 0.0.25`, or set BLOOD)"));
+        .unwrap_or_else(|e| panic!("{blood}: {e} (install patched Blood or set BLOOD)"));
     assert!(status.success(), "blood build failed: {status}");
     println!("cargo::rustc-link-search=native={}", out.display());
     println!("cargo::rustc-link-lib=static=victory_blood_kernels");
