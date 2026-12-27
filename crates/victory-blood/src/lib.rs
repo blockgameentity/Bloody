@@ -11,6 +11,7 @@ pub mod stamp_memo;
 pub mod table_shared;
 pub mod walk_memo;
 pub mod taint_tail;
+pub mod taint_scan;
 pub mod heap_scan;
 pub mod bitmap_scan;
 pub mod root_scan;

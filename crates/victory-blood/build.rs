@@ -23,6 +23,7 @@ fn main() {
         "table_shared.blood",
         "walk_memo.blood",
         "taint_tail.blood",
+        "taint_scan.blood",
         "heap_scan.blood",
         "bitmap_scan.blood",
         "root_scan.blood",

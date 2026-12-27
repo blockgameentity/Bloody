@@ -4,7 +4,7 @@ use super::binds::Binds;
 use super::book_hash::Map as HashMap;
 use std::sync::Arc;
 
-use super::index::{self, Index};
+use super::index::{self, Index, RangeList};
 use super::quick::Quick;
 
 /// Ranges kept per frame (a frame names a few hundred buffers at most).
@@ -45,7 +45,7 @@ pub(crate) struct Hit {
 
 pub(crate) struct Book {
     frame: u64,
-    ranges: Vec<Tainted>,
+    ranges: RangeList,
     /// The old linear list (`VICTORY_TAINT_FAST=0`); the indexed form below holds the same entries.
     extra: Vec<(Tainted, Extra)>,
     /// Indexed `extra` (see [`index`]): entries counted against the same cap, one index per kind.
@@ -119,7 +119,7 @@ impl Book {
     pub(crate) fn with_fast(fast: bool) -> Self {
         Self {
             frame: 0,
-            ranges: Vec::new(),
+            ranges: RangeList::default(),
             extra: Vec::new(),
             fast,
             extra_len: 0,
@@ -222,7 +222,7 @@ impl Book {
                 q.note_tainted();
             }
         }
-        push(&mut self.ranges, producer, ranges);
+        self.ranges.push(producer, ranges, MAX_RANGES);
     }
 
     /// Notes what the old rules would have tainted (see [`Extra`]).
@@ -270,25 +270,7 @@ impl Book {
     /// them are clean again. Returns how many tainted ranges changed.
     pub(crate) fn clear(&mut self, frame: u64, ranges: &[(u64, u64)]) -> u64 {
         self.roll(frame);
-        let mut changed = 0;
-        for &(start, len) in ranges {
-            let end = start.saturating_add(len.max(1));
-            let mut out = Vec::with_capacity(self.ranges.len());
-            for t in self.ranges.drain(..) {
-                if end <= t.start || t.end <= start {
-                    out.push(t);
-                    continue;
-                }
-                changed += 1;
-                if t.start < start {
-                    out.push(Tainted { start: t.start, end: start, producer: t.producer.clone() });
-                }
-                if end < t.end {
-                    out.push(Tainted { start: end, end: t.end, producer: t.producer });
-                }
-            }
-            self.ranges = out;
-        }
+        let changed = self.ranges.subtract(ranges);
         if self.ranges.is_empty()
             && let Some(q) = self.quick
         {
@@ -327,10 +309,11 @@ impl Book {
     /// The tainted range any of `spans` (`start`, `len`) overlaps in `frame`.
     pub(crate) fn hit(&mut self, frame: u64, spans: &[(u64, u64)]) -> Option<Hit> {
         self.roll(frame);
-        self.ranges
-            .iter()
-            .find(|t| overlap(t, spans))
-            .map(|t| Hit { producer: t.producer.clone(), start: t.start, end: t.end })
+        self.ranges.first_overlap(spans).map(|i| Hit {
+            producer: self.ranges.producers[i].clone(),
+            start: self.ranges.starts[i],
+            end: self.ranges.ends[i],
+        })
     }
 
     /// What the old rules would have hit with `spans`.
@@ -355,10 +338,11 @@ impl Book {
     pub(crate) fn policy_hit(&mut self, frame: u64, spans: &[(u64, u64)]) -> Option<Hit> {
         self.roll(frame);
         if self.fast {
-            return self
-                .extra_policy
-                .first_overlap(spans)
-                .map(|e| Hit { producer: e.producer.clone(), start: e.start, end: e.end });
+            return self.extra_policy.first_overlap(spans).map(|e| Hit {
+                producer: self.extra_policy.producer(e.idx).to_owned(),
+                start: e.start,
+                end: e.end,
+            });
         }
         self.extra
             .iter()
@@ -412,7 +396,7 @@ impl Book {
     ///
     /// Entries of the two kinds were inserted in one order, but each index keeps only its own
     /// first copies, so the winner is told apart by the position at which it was inserted.
-    fn first_extra(&self, spans: &[(u64, u64)]) -> Option<(u64, Extra, u64)> {
+    fn first_extra(&mut self, spans: &[(u64, u64)]) -> Option<(u64, Extra, u64)> {
         let a = self.extra_inputs.first_overlap(spans);
         let b = self.extra_policy.first_overlap(spans);
         match (a, b) {
