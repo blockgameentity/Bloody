@@ -23,6 +23,7 @@ pub mod bcn_decode;
 pub mod span_flips;
 pub mod bc6h_decode;
 pub mod gfx10_decode;
+pub mod rgba_scan;
 
 use victory_formats::texture::{Layout, WalkInput};
 

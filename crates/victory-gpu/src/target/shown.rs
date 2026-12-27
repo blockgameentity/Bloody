@@ -201,6 +201,15 @@ pub(crate) fn scan_float_rgba(rgba_f32: &[f32]) -> (u64, u64, u64, f32, f32) {
     (nan_px, inf_px, neg_px, min_luma, max_luma)
 }
 
+/// Whether the Blood AVX2 RGBA8 pixel summary scanner is enabled (`VICTORY_BLOOD_RGBA_SCAN=0` disables).
+fn blood_rgba_scan_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("VICTORY_BLOOD_RGBA_SCAN").is_none_or(|v| v != "0")
+            && victory_blood::rgba_scan::supported()
+    })
+}
+
 /// Summarizes non-zero RGB pixel counts, per-channel `[min..max]` bounds, and
 /// normalized Rec.709 luminance range across an RGBA8 buffer without allocating.
 pub(super) fn summarize_rgba_with_format(
@@ -210,6 +219,24 @@ pub(super) fn summarize_rgba_with_format(
     rgba: &[u8],
     float_stats: FloatStats,
 ) -> RgbaSummary {
+    if blood_rgba_scan_enabled() {
+        let s = victory_blood::rgba_scan::summarize_rgba8(rgba);
+        return RgbaSummary {
+            width,
+            height,
+            format_bits,
+            non_zero_px: s.non_zero_px,
+            nan_px: float_stats.nan_px,
+            inf_px: float_stats.inf_px,
+            neg_px: float_stats.neg_px,
+            min: s.min,
+            max: s.max,
+            min_luma: s.min_luma,
+            max_luma: s.max_luma,
+            sum: s.sum,
+            alpha_px: s.alpha_px,
+        };
+    }
     let mut chunks = rgba.chunks_exact(4);
     let Some(first) = chunks.next() else {
         return RgbaSummary {
