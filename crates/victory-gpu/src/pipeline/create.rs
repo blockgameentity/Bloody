@@ -25,6 +25,7 @@ pub(super) fn hand_out(
         None,
         None,
         None,
+        None,
         Arc::default(),
         [0xf; 8],
         iid,
@@ -71,6 +72,7 @@ fn hand_out_with_elements(
     depth: Option<[u32; 3]>,
     raster: Option<u32>,
     depth_bias: Option<[u32; 3]>,
+    depth_clip: Option<bool>,
     blend_rest: Arc<[u32]>,
     writes: impl Into<description::masks::Writes>,
     iid: *const Iid,
@@ -91,6 +93,7 @@ fn hand_out_with_elements(
         depth,
         raster,
         depth_bias,
+        depth_clip,
         facts: std::sync::OnceLock::new(),
     });
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
@@ -222,6 +225,7 @@ pub(crate) extern "win64" fn create_described(
                         raster_mode::described(&blocks, read),
                         // Where a native description holds its offset is not known (`depth_census`).
                         None,
+                        None,
                         description::blend_rest(&blocks, read),
                         writes,
                         iid,
@@ -310,9 +314,11 @@ pub(crate) extern "win64" fn create_stream(
     let mut shaders = Vec::new();
     let mut input_elements: Vec<(u32, u32, u32)> = Vec::new();
     let (mut stream_blend, mut stream_depth, mut stream_raster) = (None, None, None);
+    let mut stream_blend_rest: Arc<[u32]> = Arc::default();
     let mut stream_writes = [0xf; 8];
     // The bias's unit is the depth format's, which may be stated after it.
     let (mut stream_bias, mut depth_format) = (None, 0);
+    let mut stream_depth_clip = None;
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -410,17 +416,27 @@ pub(crate) extern "win64" fn create_stream(
                 8 => {
                     unsafe { ignored_census::blend(data) };
                     stream_blend = unsafe { stream_state::blend(data) };
+                    stream_blend_rest = if independent_blend::enabled() {
+                        unsafe { stream_state::blend_rest(data) }
+                    } else {
+                        Arc::default()
+                    };
                     stream_writes = unsafe { stream_state::writes(data) };
                 }
                 10 => {
                     unsafe { ignored_census::raster(data) };
                     stream_raster = Some(unsafe { raster_mode::stream(data) });
                     stream_bias = Some(unsafe { depth_bias::stream(data) });
+                    stream_depth_clip = depth_clip::described(unsafe { depth_clip::stream(data) });
                 }
                 16 => depth_format = unsafe { data.cast::<u32>().read_unaligned() },
                 11 | 21 => {
-                    stream_depth = Some(unsafe { stream_state::depth_stencil(data) });
+                    let ds = unsafe { stream_state::depth_stencil_with_bounds(data, kind == 21) };
+                    stream_depth = Some(ds);
                     if kind == 21 {
+                        if ds[0] & 8 != 0 {
+                            depth_bounds::note_pipeline_enabled();
+                        }
                         unsafe { depth_census::stream_depth1(data) };
                     }
                 }
@@ -436,7 +452,8 @@ pub(crate) extern "win64" fn create_stream(
         stream_depth,
         stream_raster,
         stream_bias.and_then(|bias| depth_bias::described(bias, depth_format)),
-        Arc::default(),
+        stream_depth_clip,
+        stream_blend_rest,
         stream_writes,
         iid,
         out,

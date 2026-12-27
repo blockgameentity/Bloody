@@ -244,6 +244,8 @@ struct Pipeline {
     raster: Option<u32>,
     /// A stream's depth bias, in this host's numbers (`depth_bias`).
     depth_bias: Option<[u32; 3]>,
+    /// A stream's `DepthClipEnable` (`depth_clip`): `None` = old host default.
+    depth_clip: Option<bool>,
     /// What a compute or graphics bind reads once (`bind_facts`).
     facts: std::sync::OnceLock<Option<bind_facts::Facts>>,
 }
@@ -356,6 +358,14 @@ pub(crate) fn bound(this: This) {
         pipeline(this).depth_bias
     }
 
+    /// The `DepthClipEnable` this pipeline was described with, if any.
+    pub(crate) fn depth_clip_of(this: This) -> Option<bool> {
+        if this.is_null() {
+            return None;
+        }
+        pipeline(this).depth_clip
+    }
+
     /// The host pipeline of a title pipeline; `None` if one of its shaders does
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -428,6 +438,9 @@ pub(crate) fn tests_graphics_pipeline(stages: &[&'static str], seed: u8) -> This
 pub(crate) mod dynamic;
 pub(crate) mod raster_mode;
 pub(crate) mod depth_bias;
+pub(crate) mod depth_clip;
+pub(crate) mod depth_bounds;
+pub(crate) mod independent_blend;
 pub(crate) mod depth_census;
 pub(crate) mod ignored_census;
 pub(crate) mod dual_source;

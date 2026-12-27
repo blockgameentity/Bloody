@@ -30,6 +30,8 @@ pub enum DynRec {
     DepthWrite(bool),
     DepthCompare(i32),
     DepthBoundsTest(bool),
+    /// Dynamic `[min, max]` depth bounds as `f32::to_bits`.
+    DepthBounds([u32; 2]),
     DepthBiasEnable(bool),
     StencilTest(bool),
     StencilOp { faces: u32, fail: i32, pass: i32, depth_fail: i32, compare: i32 },
@@ -47,6 +49,8 @@ pub enum DynRec {
     BindVertexBuffers2 { first: u32, buffers: Vec<VBuf> },
     /// `[constant, clamp, slope]` as bits: the bias on, with these.
     DepthBias([u32; 3]),
+    /// D3D12 `DepthClipEnable` (`None` = old host state: clip on, clamp off).
+    DepthClip(Option<bool>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

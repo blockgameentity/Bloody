@@ -127,6 +127,7 @@ impl State {
             DynamicState::DepthWrite(on) => self.write = Some(on),
             DynamicState::DepthCompare(op) => self.compare = Some(op),
             DynamicState::DepthBoundsTest(on) => self.bounds = on,
+            DynamicState::DepthBounds { .. } => {}
             DynamicState::StencilTest(on) => self.stencil = Some(on),
             DynamicState::StencilWriteMask(mask) => self.write_mask = Some(mask),
             DynamicState::StencilOp { faces, fail, pass, depth_fail, compare } => {

@@ -387,8 +387,9 @@ pub fn pre_raster(
         .iter()
         .any(|s| s.stage == vk::ShaderStageFlags::MESH_EXT);
     // `PRE_RASTER_STATES` contains only viewport, scissor, cull, front face and depth bias (none of the mesh-excluded states).
-    let dynamic = states(part);
-    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
+    let mut dynamic = smallvec::SmallVec::<[vk::DynamicState; 24]>::from_slice(states(part));
+    crate::dynamic::push_depth_clip_states(device, &mut dynamic);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
     let viewport = vk::PipelineViewportStateCreateInfo::default()
         .viewport_count(1)
         .scissor_count(1);
@@ -431,8 +432,9 @@ pub fn fragment_shader(
         info_stage.p_next = std::ptr::from_mut(smci).cast();
     }
     let infos = [info_stage];
-    let dynamic = states(part);
-    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
+    let mut dynamic = smallvec::SmallVec::<[vk::DynamicState; 24]>::from_slice(states(part));
+    crate::dynamic::push_depth_bounds_states(device, &mut dynamic);
+    let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
         .min_depth_bounds(0.0)
         .max_depth_bounds(1.0);

@@ -85,6 +85,8 @@ pub(crate) struct Graphics {
     pub(crate) raster: Option<u32>,
     /// The pipeline's depth bias.
     pub(crate) depth_bias: Option<[u32; 3]>,
+    /// The pipeline's `DepthClipEnable` (`depth_clip`).
+    pub(crate) depth_clip: Option<bool>,
     /// Precomputed `vertex_layout::integer_inputs(&elements)`.
     pub(crate) int_inputs: u32,
     /// Cached write mask once known (fixed at creation or resolved by the write-mask census).
@@ -239,6 +241,7 @@ fn build_graphics(p: &Pipeline) -> Graphics {
         depth_stencil: p.depth,
         raster: p.raster,
         depth_bias: p.depth_bias,
+        depth_clip: p.depth_clip,
         int_inputs,
         writes_resolved,
         writes_fallback,

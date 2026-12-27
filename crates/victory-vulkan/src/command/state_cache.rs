@@ -128,8 +128,11 @@ pub(crate) struct StateCache {
     depth_write: Option<bool>,
     depth_compare: Option<vk::CompareOp>,
     depth_bounds_test: Option<bool>,
+    depth_bounds: Option<[u32; 2]>,
     depth_bias_enable: Option<bool>,
     depth_bias: Option<[u32; 3]>,
+    depth_clamp_enable: Option<bool>,
+    depth_clip_enable: Option<bool>,
     stencil_test: Option<bool>,
     stencil_front: Option<StencilOpState>,
     stencil_back: Option<StencilOpState>,
@@ -170,8 +173,11 @@ impl StateCache {
             depth_write: None,
             depth_compare: None,
             depth_bounds_test: None,
+            depth_bounds: None,
             depth_bias_enable: None,
             depth_bias: None,
+            depth_clamp_enable: None,
+            depth_clip_enable: None,
             stencil_test: None,
             stencil_front: None,
             stencil_back: None,
@@ -230,8 +236,11 @@ impl StateCache {
         self.depth_write = None;
         self.depth_compare = None;
         self.depth_bounds_test = None;
+        self.depth_bounds = None;
         self.depth_bias_enable = None;
         self.depth_bias = None;
+        self.depth_clamp_enable = None;
+        self.depth_clip_enable = None;
         self.stencil_test = None;
         self.stencil_front = None;
         self.stencil_back = None;
@@ -375,12 +384,24 @@ impl StateCache {
         same_or_set(&mut self.depth_bounds_test, on)
     }
 
+    pub(crate) fn same_or_set_depth_bounds(&mut self, min: f32, max: f32) -> bool {
+        same_or_set(&mut self.depth_bounds, [min.to_bits(), max.to_bits()])
+    }
+
     pub(crate) fn same_or_set_depth_bias_enable(&mut self, on: bool) -> bool {
         same_or_set(&mut self.depth_bias_enable, on)
     }
 
     pub(crate) fn same_or_set_depth_bias(&mut self, bias: [f32; 3]) -> bool {
         same_or_set(&mut self.depth_bias, bias.map(f32::to_bits))
+    }
+
+    pub(crate) fn same_or_set_depth_clamp_enable(&mut self, on: bool) -> bool {
+        same_or_set(&mut self.depth_clamp_enable, on)
+    }
+
+    pub(crate) fn same_or_set_depth_clip_enable(&mut self, on: bool) -> bool {
+        same_or_set(&mut self.depth_clip_enable, on)
     }
 
     pub(crate) fn same_or_set_stencil_test(&mut self, on: bool) -> bool {

@@ -159,16 +159,35 @@ impl CommandBuffer<'_> {
         Ok(())
     }
 
-    /// `vkCmdSetDepthBoundsTestEnable`.
+    /// `vkCmdSetDepthBoundsTestEnable`. Without core `depthBounds`, forces
+    /// `false` (`VUID-vkCmdSetDepthBoundsTestEnable-depthBounds-03349`).
     pub fn set_depth_bounds_test(&self, on: bool) -> Result<(), String> {
         let device = self.eds1()?;
+        let on = on && self.backend_device().extensions.depth_bounds;
         if super::state_cache::enabled() && self.state.borrow_mut().same_or_set_depth_bounds_test(on)
         {
             return Ok(());
         }
-        // SAFETY: as `set_cull_mode`.
+        // SAFETY: as `set_cull_mode`, and `on` is gated by `depthBounds`.
         unsafe { device.cmd_set_depth_bounds_test_enable(self.raw(), on) };
         Ok(())
+    }
+
+    /// `vkCmdSetDepthBounds` (Vulkan 1.0 core; skipped when `depthBounds` is off).
+    /// Clamps `min`/`max` to `[0.0, 1.0]` (`VUID-vkCmdSetDepthBounds-minDepthBounds-00600`).
+    pub fn set_depth_bounds(&self, min: f32, max: f32) {
+        if !self.backend_device().extensions.depth_bounds {
+            return;
+        }
+        let min = if min.is_finite() { min.clamp(0.0, 1.0) } else { 0.0 };
+        let max = if max.is_finite() { max.clamp(0.0, 1.0) } else { 1.0 };
+        if super::state_cache::enabled()
+            && self.state.borrow_mut().same_or_set_depth_bounds(min, max)
+        {
+            return;
+        }
+        // SAFETY: recording is open and `min`/`max` are in `[0.0, 1.0]`.
+        unsafe { self.device().cmd_set_depth_bounds(self.raw(), min, max) };
     }
 
     /// `vkCmdSetDepthBiasEnable` (EDS2).
@@ -192,6 +211,40 @@ impl CommandBuffer<'_> {
         }
         // SAFETY: core 1.0 state; recording is open, and the clamp is 0 without its feature.
         unsafe { self.device().cmd_set_depth_bias(self.raw(), constant, clamp, slope) };
+    }
+
+    /// `vkCmdSetDepthClampEnableEXT` (EDS3). Without core `depthClamp`, clamps to `false`
+    /// (`VUID-vkCmdSetDepthClampEnableEXT-depthClamp-07449`).
+    pub fn set_depth_clamp_enable(&self, on: bool) -> Result<(), String> {
+        let table = self.eds3(
+            self.backend_device().extensions.eds3.depth_clamp_enable,
+            "depthClampEnable",
+        )?;
+        let on = on && self.backend_device().extensions.depth_clamp;
+        if super::state_cache::enabled()
+            && self.state.borrow_mut().same_or_set_depth_clamp_enable(on)
+        {
+            return Ok(());
+        }
+        // SAFETY: recording is open, EDS3 depthClampEnable is enabled, and `on` is gated by `depthClamp`.
+        unsafe { table.cmd_set_depth_clamp_enable(self.raw(), on) };
+        Ok(())
+    }
+
+    /// `vkCmdSetDepthClipEnableEXT` (EDS3 + `VK_EXT_depth_clip_enable`).
+    pub fn set_depth_clip_enable(&self, on: bool) -> Result<(), String> {
+        let table = self.eds3(
+            self.backend_device().extensions.eds3.depth_clip_enable,
+            "depthClipEnable",
+        )?;
+        if super::state_cache::enabled()
+            && self.state.borrow_mut().same_or_set_depth_clip_enable(on)
+        {
+            return Ok(());
+        }
+        // SAFETY: recording is open and both EDS3 depthClipEnable and VK_EXT_depth_clip_enable are enabled.
+        unsafe { table.cmd_set_depth_clip_enable(self.raw(), on) };
+        Ok(())
     }
 
     /// `vkCmdSetStencilTestEnable`.

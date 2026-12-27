@@ -18,13 +18,19 @@ use crate::object::This;
 
 /// The calls one state means, always in this order: topology, vertex input,
 /// blend enable, blend equation, the per-target write masks, the eight of depth
-/// and stencil, blend constants, the culled faces, the front winding and the depth bias.
+/// and stencil, blend constants, the culled faces, the front winding, the depth bias
+/// and the depth clip/clamp mode.
 pub(crate) type Block = Arc<[DynamicState]>;
 
 /// Calls in a block.
-pub(crate) const BLOCK: usize = 17;
+pub(crate) const BLOCK: usize = 20;
 /// The depth bias's slot (`super::depth_bias`): on with its numbers, or off.
 const BIAS: usize = 16;
+/// The depth clip / clamp slot (`super::depth_clip`).
+const DEPTH_CLIP: usize = 17;
+/// The depth bounds test enable and range slots (`super::depth_bounds`).
+const DEPTH_BOUNDS_TEST: usize = 18;
+const DEPTH_BOUNDS: usize = 19;
 
 /// Fixed-length block kept as `draw_state::Draw::sent` so `dynamic::delta`
 /// can mutate changed slots in place via `Arc::make_mut` without reallocating.
@@ -182,16 +188,6 @@ fn blend_constants_state(state: &State) -> DynamicState {
 #[inline]
 fn depth_states(state: &State, has_depth: bool) -> [DynamicState; 8] {
     let own = state.depth_stencil.map(victory_vulkan::depth_stencil::DepthStencil::from_words);
-    // `DB_DEPTH_CONTROL` bit 3 is DEPTH_BOUNDS_ENABLE, which the Vulkan state
-    // does not carry yet: say which depth words ask for it, once each.
-    if let Some(ds) = own
-        && ds.depth & 8 != 0
-    {
-        static SEEN: parking_lot::Mutex<Option<rustc_hash::FxHashSet<u32>>> = parking_lot::Mutex::new(None);
-        if SEEN.lock().get_or_insert_with(Default::default).insert(ds.depth) {
-            tracing::warn!(depth = format_args!("{:#x}", ds.depth), "a pipeline asks for the depth-bounds test (DB_DEPTH_CONTROL bit 3), which is not applied");
-        }
-    }
     // The console's own default compare: 0 is LESS_OR_EQUAL, which a fragment
     // inside the clip volume passes against a far-plane clear.
     let default_op = victory_vulkan::translate::compare(0).unwrap_or_default();
@@ -209,6 +205,15 @@ fn compute_blend_parts(
     SmallVec<[ash::vk::ColorComponentFlags; 8]>,
 ) {
     let blend = blend_of(state);
+    let has_rest = colors > 1 && !state.blend_rest.is_empty();
+    let indep = super::independent_blend::supported();
+    if has_rest {
+        if indep {
+            super::independent_blend::note_applied_rest();
+        } else {
+            super::independent_blend::note_fallback_no_feature();
+        }
+    }
     // Targets 1..7: the title's own words where its description named them.
     let blend_at = |at: usize| {
         if integer_target(state, at) {
@@ -216,7 +221,8 @@ fn compute_blend_parts(
         }
         match at {
             0 => blend,
-            _ => state.blend_rest.get(at - 1).and_then(|&control| victory_vulkan::translate::gfx10_blend(control)),
+            _ if indep => state.blend_rest.get(at - 1).and_then(|&control| victory_vulkan::translate::gfx10_blend(control)),
+            _ => None,
         }
     };
     let dual = blend_at(0).is_some_and(|b| b.equation().reads_src1()) && super::dual_source::supported();
@@ -263,6 +269,9 @@ fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[Dyna
         cull,
         front,
         super::depth_bias::state(state, has_depth),
+        super::depth_clip::state(state),
+        super::depth_bounds::test_state(state, has_depth && !depth_forced_off()),
+        super::depth_bounds::range_state(state),
     ])
 }
 
@@ -295,6 +304,9 @@ fn emit_block_in(
         emit(Command::Dynamic(r));
     }
     emit(Command::Dynamic(super::depth_bias::state(state, has_depth)));
+    emit(Command::Dynamic(super::depth_clip::state(state)));
+    emit(Command::Dynamic(super::depth_bounds::test_state(state, has_depth && !depth_forced_off())));
+    emit(Command::Dynamic(super::depth_bounds::range_state(state)));
     true
 }
 
@@ -415,10 +427,16 @@ fn apply_partial(
                 sink.set(14 + i, s);
             }
         }
-        let bias = super::depth_bias::state(d, has_depth);
-        if *sink.slot(BIAS) != bias {
-            emit(Command::Dynamic(bias.clone()));
-            sink.set(BIAS, bias);
+        for (at, val) in [
+            (BIAS, super::depth_bias::state(d, has_depth)),
+            (DEPTH_CLIP, super::depth_clip::state(d)),
+            (DEPTH_BOUNDS_TEST, super::depth_bounds::test_state(d, has_depth && !depth_forced_off())),
+            (DEPTH_BOUNDS, super::depth_bounds::range_state(d)),
+        ] {
+            if *sink.slot(at) != val {
+                emit(Command::Dynamic(val.clone()));
+                sink.set(at, val);
+            }
         }
     }
     if mask & draw_state::DIRTY_BLEND_FACTOR != 0 {
@@ -515,22 +533,29 @@ pub(crate) fn delta_into(this: This, stream: &mut victory_vulkan::stream::Stream
     delta_with(this, |cmd| stream.push(cmd));
 }
 
-/// The depth bias of list `this`'s state, for a null bind. The submission may put the pipeline in there
-/// (`inject::passes`), and its draws then run under what the stream was last told: a caster's bias must not reach
-/// them, nor theirs go missing.
+/// The depth bias, depth clip and depth bounds of list `this`'s state, for a null bind. The submission may put the
+/// pipeline in there (`inject::passes`), and its draws then run under what the stream was last told: a caster's bias,
+/// clip mode or bounds must not reach them, nor theirs go missing.
 pub(crate) fn bias_into(this: This, stream: &mut victory_vulkan::stream::Stream) {
     draw_state::with_existing(this, |d| {
         let Some(formats) = d.formats.as_ref() else {
             return;
         };
-        let bias = super::depth_bias::state(d, formats.1.is_some());
-        if let Some(sent) = d.sent.as_mut() {
-            if sent[BIAS] == bias {
-                return;
+        let has_depth = formats.1.is_some();
+        let tail = [
+            (BIAS, super::depth_bias::state(d, has_depth)),
+            (DEPTH_CLIP, super::depth_clip::state(d)),
+            (DEPTH_BOUNDS_TEST, super::depth_bounds::test_state(d, has_depth && !depth_forced_off())),
+            (DEPTH_BOUNDS, super::depth_bounds::range_state(d)),
+        ];
+        for (at, val) in tail {
+            if d.sent.as_ref().is_none_or(|sent| sent[at] != val) {
+                if let Some(sent) = d.sent.as_mut() {
+                    Arc::make_mut(sent)[at] = val.clone();
+                }
+                stream.push(Command::Dynamic(val));
             }
-            Arc::make_mut(sent)[BIAS] = bias.clone();
         }
-        stream.push(Command::Dynamic(bias));
     });
 }
 

@@ -681,9 +681,21 @@ pub(super) extern "win64" fn stencil_ref(this: This, reference: u32) {
         list.stream_mut().push(victory_vulkan::stream::Command::SetStencilReference(reference));
     }
 }
-/// `OMSetDepthBounds`: counted (`pipeline::depth_census`), not applied.
-pub(super) extern "win64" fn depth_bounds(_: This, min: f32, max: f32) {
+/// `OMSetDepthBounds`: counted (`pipeline::depth_census`) and applied as dynamic state
+/// (`pipeline::depth_bounds`, `VICTORY_DEPTH_BOUNDS`).
+pub(super) extern "win64" fn depth_bounds(this: This, min: f32, max: f32) {
+    if this.is_null() {
+        crate::pipeline::depth_census::bounds(min, max);
+        return;
+    }
+    if super::defer::take(this, || super::defer::Op::DepthBounds(min, max)) {
+        return;
+    }
     crate::pipeline::depth_census::bounds(min, max);
+    crate::pipeline::depth_bounds::set(this, min, max);
+    if let Some(mut list) = super::vulkan(this) {
+        crate::pipeline::dynamic::delta_into(this, list.stream_mut());
+    }
 }
 /// `IASetPrimitiveTopology`: the console's topology.
 ///

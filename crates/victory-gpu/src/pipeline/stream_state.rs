@@ -34,6 +34,27 @@ pub(crate) fn combine(d3d: u32) -> Option<u32> {
     })
 }
 
+const BLEND_OFF: u32 = 0x8000_0000;
+
+/// One `D3D12_RENDER_TARGET_BLEND_DESC` (10 words) as `CB_BLENDn_CONTROL`.
+fn encode_target(rt: [u32; 10]) -> Option<u32> {
+    if rt[0] == 0 {
+        return Some(BLEND_OFF);
+    }
+    let [_, _, src, dst, op, src_a, dst_a, op_a, _, _] = rt;
+    Some(
+        BLEND_OFF // DISABLE_ROP3
+            | 1 << 30 // ENABLE
+            | 1 << 29 // SEPARATE_ALPHA_BLEND
+            | factor(src)?
+            | combine(op)? << 5
+            | factor(dst)? << 8
+            | factor(src_a)? << 16
+            | combine(op_a)? << 21
+            | factor(dst_a)? << 24,
+    )
+}
+
 /// Target 0 of a `D3D12_BLEND_DESC` at `data` as `CB_BLEND0_CONTROL`:
 /// `0x8000_0000` (off) when blending is off, `None` for a factor or
 /// operation with no hardware equal.
@@ -44,21 +65,45 @@ pub(crate) fn combine(d3d: u32) -> Option<u32> {
 pub(crate) unsafe fn blend(data: *const u8) -> Option<u32> {
     // SAFETY: the caller vouches for the description; target 0 is words 2..12.
     let rt: [u32; 10] = unsafe { data.add(8).cast::<[u32; 10]>().read_unaligned() };
-    if rt[0] == 0 {
-        return Some(0x8000_0000);
+    encode_target(rt)
+}
+
+/// Targets 1..7 of a `D3D12_BLEND_DESC` at `data` when `IndependentBlendEnable`
+/// (offset 4) is non-zero. Trailing disabled targets (`0x8000_0000`) are trimmed
+/// so an all-off MRT allocates nothing.
+///
+/// # Safety
+///
+/// `data` must point at a whole `D3D12_BLEND_DESC` (2 + 8 x 10 words).
+pub(crate) unsafe fn blend_rest(data: *const u8) -> std::sync::Arc<[u32]> {
+    // SAFETY: the caller vouches for the whole description (328 bytes).
+    let indep = unsafe { data.add(4).cast::<u32>().read_unaligned() } != 0;
+    let rt0_on = unsafe { data.add(8).cast::<u32>().read_unaligned() } != 0;
+    if !indep {
+        if rt0_on {
+            super::independent_blend::note_non_indep_rt0_on();
+        }
+        return std::sync::Arc::default();
     }
-    let [_, _, src, dst, op, src_a, dst_a, op_a, _, _] = rt;
-    Some(
-        0x8000_0000 // DISABLE_ROP3
-            | 1 << 30 // ENABLE
-            | 1 << 29 // SEPARATE_ALPHA_BLEND
-            | factor(src)?
-            | combine(op)? << 5
-            | factor(dst)? << 8
-            | factor(src_a)? << 16
-            | combine(op_a)? << 21
-            | factor(dst_a)? << 24,
-    )
+    super::independent_blend::note_indep();
+    let mut rest = [BLEND_OFF; 7];
+    for (i, slot) in rest.iter_mut().enumerate() {
+        // SAFETY: target `i + 1` starts at byte `8 + (i + 1) * 40`.
+        let rt: [u32; 10] = unsafe { data.add(8 + (i + 1) * 40).cast::<[u32; 10]>().read_unaligned() };
+        *slot = match encode_target(rt) {
+            Some(word) => word,
+            None => {
+                super::independent_blend::note_unsupported_target();
+                BLEND_OFF
+            }
+        };
+    }
+    let len = rest.iter().rposition(|&w| w != BLEND_OFF).map_or(0, |last| last + 1);
+    if len == 0 {
+        return std::sync::Arc::default();
+    }
+    super::independent_blend::note_indep_applied();
+    std::sync::Arc::from(&rest[..len])
 }
 
 /// Every target's `RenderTargetWriteMask`, in target order: one byte each,
@@ -87,20 +132,23 @@ pub(crate) fn stencil_op(d3d: u32) -> u32 {
     }
 }
 
-/// A `D3D12_DEPTH_STENCIL_DESC` (`with_bounds`: the `..DESC1` of subobject 21,
-/// one more word) at `data` as `[DB_DEPTH_CONTROL, DB_STENCIL_CONTROL,
-/// DB_STENCILREFMASK]`.
+/// A `D3D12_DEPTH_STENCIL_DESC` (`has_bounds_field: false`, subobject 11) or
+/// `D3D12_DEPTH_STENCIL_DESC1` (`has_bounds_field: true`, subobject 21, with
+/// `DepthBoundsTestEnable` at offset 52) at `data` as
+/// `[DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK]`.
 ///
 /// # Safety
 ///
 /// `data` must point at a whole description of that kind.
-pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
+pub(crate) unsafe fn depth_stencil_with_bounds(data: *const u8, has_bounds_field: bool) -> [u32; 3] {
     // SAFETY: the caller vouches for the description: DepthEnable,
     // DepthWriteMask, DepthFunc, StencilEnable, read and write masks (bytes),
-    // then two faces of four words each.
+    // then two faces of four words each, and (for DESC1) DepthBoundsTestEnable at +52.
     let w: [u32; 4] = unsafe { data.cast::<[u32; 4]>().read_unaligned() };
     let masks: [u8; 2] = unsafe { data.add(16).cast::<[u8; 2]>().read_unaligned() };
     let faces: [u32; 8] = unsafe { data.add(20).cast::<[u32; 8]>().read_unaligned() };
+    let bounds_on = has_bounds_field
+        && unsafe { data.add(52).cast::<u32>().read_unaligned() } != 0;
     // D3D12 compare func 0 (unstated) defaults to LESS_OR_EQUAL (GFX10 = 3), not NEVER (0).
     let func = |d3d: u32| if d3d == 0 { 3 } else { (d3d - 1).min(7) };
     let [depth_on, write, depth_func, stencil_on] = w;
@@ -108,6 +156,7 @@ pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
     let control = u32::from(stencil_on != 0)
         | u32::from(depth_on != 0) << 1
         | u32::from(write != 0) << 2
+        | u32::from(bounds_on) << 3
         | func(depth_func) << 4
         | 1 << 7 // BACKFACE_ENABLE: the back face has its own function
         | func(front[3]) << 8
@@ -116,6 +165,17 @@ pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
     let stencil = ops(front) | ops(back) << 12;
     let refmask = u32::from(masks[0]) << 8 | u32::from(masks[1]) << 16 | 1 << 24;
     [control, stencil, refmask]
+}
+
+/// A `D3D12_DEPTH_STENCIL_DESC` (subobject 11, no bounds field) at `data` as
+/// `[DB_DEPTH_CONTROL, DB_STENCIL_CONTROL, DB_STENCILREFMASK]`.
+///
+/// # Safety
+///
+/// `data` must point at a whole `D3D12_DEPTH_STENCIL_DESC` (52 bytes).
+pub(crate) unsafe fn depth_stencil(data: *const u8) -> [u32; 3] {
+    // SAFETY: forwarded to depth_stencil_with_bounds without reading offset 52.
+    unsafe { depth_stencil_with_bounds(data, false) }
 }
 
 #[cfg(test)]

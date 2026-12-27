@@ -80,6 +80,7 @@ fn at(words: &[u32], tail_end: usize) -> Option<u32> {
 }
 
 /// `PA_SU_SC_MODE_CNTL` for a `D3D12_RASTERIZER_DESC` (fill mode, cull mode, front counter-clockwise, ...).
+/// `DepthClipEnable` (word 6, offset 24) is read separately by `super::depth_clip::stream`.
 ///
 /// # Safety
 ///

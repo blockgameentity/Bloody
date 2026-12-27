@@ -115,10 +115,19 @@ fn an_unbiased_block_is_the_old_one_and_the_bias_off() {
         "set_cull_mode",
         "set_front_face",
         "set_depth_bias_enable",
+        "set_depth_clip",
+        "set_depth_bounds_test",
+        "set_depth_bounds",
     ]);
     assert_eq!(plain[16], OFF);
     assert_eq!(plain[..16], biased[..16], "the bias moves no other call");
     assert_eq!(biased[16], on(CASTER));
+    assert_eq!(plain[17], DynamicState::DepthClip(None));
+    assert_eq!(biased[17], DynamicState::DepthClip(None));
+    assert_eq!(plain[18], DynamicState::DepthBoundsTest(false));
+    assert_eq!(plain[19], DynamicState::DepthBounds { min: 0.0, max: 1.0 });
+    assert_eq!(biased[18], DynamicState::DepthBoundsTest(false));
+    assert_eq!(biased[19], DynamicState::DepthBounds { min: 0.0, max: 1.0 });
 }
 
 /// Within a pass: said once, not again while it stands, undone by the next pipeline without one.
