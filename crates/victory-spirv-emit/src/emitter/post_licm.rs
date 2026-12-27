@@ -112,6 +112,7 @@ fn finish(
     super::cfg_simplify::apply(&mut spirv);
     super::zero_redirect::apply(&mut spirv);
     super::resolve_batch::apply(stage, program, roles, interlock, &mut spirv);
+    super::root_load_cse::apply(&mut spirv);
     if !super::read_load_cse::wants_fresh(program) {
         super::read_load_cse::apply(&mut spirv);
     }
