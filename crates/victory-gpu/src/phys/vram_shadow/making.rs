@@ -37,6 +37,10 @@ pub(super) trait Member {
     fn give_up(&self, gate: &mut State, why: Why) -> Why;
     /// The new address is known from here; no gate is held.
     fn publish(&self);
+    /// Whether it is still the truth; no gate is held.
+    fn is_live(&self) -> bool;
+    /// The new address is not to be used after all.
+    fn retract(&self);
     /// After the seal opened.
     fn made(&self);
 }
@@ -96,7 +100,14 @@ pub(super) fn settle<M: Member>(members: &[M], sealed: bool, idle: impl FnOnce(&
     // The windows go in without a gate held: the import table may be busy with a parked thread.
     mark.phase(Phase::ImportsWait);
     let live = || members.iter().zip(&results).filter(|(_, r)| r.is_ok()).map(|(m, _)| m);
-    live().for_each(Member::publish);
+    for m in live() {
+        m.publish();
+        // Gone meanwhile (a touch or a remap as soon as the gates opened: its demotion retracted before the window was in). The window must not outlive
+        // the range, nor wait for the other members: a list recorded meanwhile would write a buffer nobody reads. A demotion from here on retracts it itself.
+        if !m.is_live() {
+            m.retract();
+        }
+    }
     drop(mark);
     drop(closed);
     live().for_each(Member::made);
@@ -140,13 +151,16 @@ impl Member for Arc<Shadow> {
         crate::resource::devmem_publish(self.plan.start, self.plan.len(), self.buf.buffer, self.buf.first(), self.buf.lead);
     }
 
+    fn is_live(&self) -> bool {
+        self.life.is_live()
+    }
+
+    fn retract(&self) {
+        crate::resource::devmem_retract_for(self.plan.start, self.plan.len(), retract_limit());
+    }
+
     fn made(&self) {
         let (start, len) = (self.plan.start, self.plan.len());
-        // Gone meanwhile (a fault right after the pages were trapped, a demotion that retracted before the window
-        // was in): the window must not outlive it. The state is read without the gate (it may be held for a readback).
-        if !self.life.is_live() {
-            crate::resource::devmem_retract_for(start, len, retract_limit());
-        }
         let n_created = C_CREATED.fetch_add(1, Relaxed) + 1;
         super::named::made(start, len);
         crate::phys::vram_tiles::written::ring::note_shadow(start, len);

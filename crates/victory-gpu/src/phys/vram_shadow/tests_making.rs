@@ -76,6 +76,14 @@ impl Member for Word {
         self.known.store(true, SeqCst);
     }
 
+    fn is_live(&self) -> bool {
+        *self.gate.lock() == State::Live
+    }
+
+    fn retract(&self) {
+        self.known.store(false, SeqCst);
+    }
+
     fn made(&self) {
         self.made.store(true, SeqCst);
     }
@@ -160,4 +168,71 @@ fn a_gpu_that_does_not_idle_gives_all_back() {
     });
     assert!(!done.broke && done.results.iter().all(|r| matches!(r, Err(Why::Device(_)))));
     assert!(words.iter().all(|w| *w.gate.lock() == State::Gone));
+}
+
+/// A range that a touch brings home as soon as its gate opens: before its own window is in.
+struct Touched<'a> {
+    word: Word,
+    goes_home: bool,
+    /// All of them.
+    windows: &'a [AtomicBool],
+    me: usize,
+}
+
+impl Member for Touched<'_> {
+    fn gate(&self) -> &Mutex<State> {
+        self.word.gate()
+    }
+
+    fn range(&self) -> (u64, u64) {
+        self.word.range()
+    }
+
+    fn aborted(&self) -> bool {
+        false
+    }
+
+    fn fill(&self) -> Result<(), Why> {
+        self.word.fill()
+    }
+
+    fn go_live(&self) -> Result<(), Why> {
+        self.word.go_live()
+    }
+
+    fn give_up(&self, gate: &mut State, why: Why) -> Why {
+        self.word.give_up(gate, why)
+    }
+
+    fn publish(&self) {
+        // The window of a range that went home must not wait for the others' (each may wait for the import table): a list recorded meanwhile
+        // writes a buffer nobody reads.
+        assert!(!self.windows[0].load(SeqCst) || self.me == 0, "the first one's dead window is still in");
+        if self.goes_home {
+            *self.word.gate.lock() = State::Gone;
+        }
+        self.windows[self.me].store(true, SeqCst);
+    }
+
+    fn is_live(&self) -> bool {
+        *self.word.gate.lock() == State::Live
+    }
+
+    fn retract(&self) {
+        self.windows[self.me].store(false, SeqCst);
+    }
+
+    fn made(&self) {
+        self.word.made();
+    }
+}
+
+#[test]
+fn a_member_that_went_home_before_its_window_was_in_leaves_none_behind() {
+    let _serial = crate::test_serial::lock();
+    let windows: Vec<AtomicBool> = (0..3).map(|_| AtomicBool::new(false)).collect();
+    let members: Vec<Touched> = (0..3).map(|me| Touched { word: Word::new(me as u64), goes_home: me == 0, windows: &windows, me }).collect();
+    let done = settle(&members, true, idle);
+    assert!(!done.broke && done.results.iter().all(Result::is_ok));
+    assert_eq!(windows.iter().map(|w| w.load(SeqCst)).collect::<Vec<_>>(), [false, true, true]);
 }

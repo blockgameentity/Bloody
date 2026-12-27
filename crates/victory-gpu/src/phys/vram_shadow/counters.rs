@@ -294,6 +294,10 @@ impl Drop for Moving {
 pub(super) fn begin(start: u64, len: u64) -> Option<Moving> {
     crate::list::roots::stamp_trace::locked(|| {
         may_move(start, len).then(|| {
+            if super::large_move::watches(len) {
+                // Asked for now: the next range of the batch that enters the watch must not push this one out before its window is in.
+                look_at_large(start, len);
+            }
             MOVING.store(true, Relaxed);
             Moving(())
         })
@@ -302,7 +306,11 @@ pub(super) fn begin(start: u64, len: u64) -> Option<Moving> {
 
 /// A move that goes ahead although its lists were not looked at (`large_move.rs`).
 pub(super) fn begin_unseen() -> Moving {
-    crate::list::roots::stamp_trace::locked(|| MOVING.store(true, Relaxed));
+    crate::list::roots::stamp_trace::locked(|| {
+        // A pause in the look is known before `MOVING` hides it: the next range of the same batch asks (`may_move`).
+        moving();
+        MOVING.store(true, Relaxed);
+    });
     Moving(())
 }
 
@@ -393,6 +401,10 @@ fn counts(out: &mut Vec<(String, u64)>) {
         out.push((format!("vram_shadow.shared.{n}"), v));
     }
 }
+
+#[cfg(test)]
+#[path = "tests_batch_repair.rs"]
+mod tests_batch_repair;
 
 #[cfg(test)]
 mod tests {
