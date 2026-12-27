@@ -5,6 +5,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo::rerun-if-env-changed=BLOOD");
+    println!("cargo::rerun-if-env-changed=BLOOD_CC");
     println!("cargo::rerun-if-env-changed=BLOOD_CPU");
     println!("cargo::rerun-if-env-changed=BLOOD_TOOLCHAIN");
     println!("cargo::rerun-if-env-changed=BLOOD_STATICLIB_BITCODE");
@@ -56,6 +57,12 @@ fn main() {
     cmd.current_dir(&package);
     if use_local {
         cmd.env("BLOOD_TOOLCHAIN", "local");
+    }
+    if std::env::var_os("BLOOD_CC").is_none() {
+        let clang23 = "/nix/store/795crp5dkq1p6bjrafw289mmrjqww363-clang-wrapper-23.1.7/bin/clang";
+        if std::path::Path::new(clang23).exists() {
+            cmd.env("BLOOD_CC", clang23);
+        }
     }
     let status = cmd
         .args(["build", "kernels", "--release", "--opt", "3", "--lto", "thin", "--emit", "staticlib", "-o"])
