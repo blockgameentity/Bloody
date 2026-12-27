@@ -181,6 +181,9 @@ impl Tally {
     /// [`Tally::add`] plus the memory class of the reservation that holds `address`.
     pub(crate) fn add_at(&mut self, address: u64, access: Access, class: Class, bytes: u64, weight: u64) {
         self.add(access, class, bytes, weight);
+        if class == Class::Host(Why::Pool) {
+            crate::placement_pool::note(address, bytes, access, weight);
+        }
         let m = &mut self.mem[access as usize][memory::classify(address).index()][usize::from(matches!(class, Class::Host(_)))];
         *m = m.saturating_add(bytes.saturating_mul(weight));
         if bytes == crate::taint::RAW_SPAN && matches!(class, Class::Host(_)) {
@@ -523,6 +526,8 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
     crate::placement_np::fields(out);
     defer::fields(out);
+    // After the drain above: what it classified is in the book.
+    crate::placement_pool::fields(out);
     for (name, i) in [("tile_stamps", 0), ("tile_stamp_bytes", 1), ("host_stamps", 2), ("host_stamp_bytes", 3)] {
         out.push((format!("placement.stamp.{name}"), STAMP[i].load(Relaxed)));
     }

@@ -340,6 +340,18 @@ pub(crate) fn serves(start: u64, len: u64) -> bool {
     may_overlap(start, len) && PUBLISHED.load().cover(start, len).0 == Cover::Inside
 }
 
+/// Why [`serves`] refused `[start, start + len)` (the placement census; reads only).
+pub(crate) fn why_not_serving(start: u64, len: u64) -> &'static str {
+    match PUBLISHED.load().cover(start, len).0 {
+        Cover::Inside => "shadowed_since",
+        Cover::Straddles => "straddles",
+        Cover::Outside => match REG.lock().banned.blocks(start, start.saturating_add(len), bans::now_ms()) {
+            true => "banned",
+            false => "no_shadow",
+        },
+    }
+}
+
 /// Whether a live shadow serves a byte of `[start, start + len)`: the title's memory may not hold its newest bytes.
 #[inline]
 pub(crate) fn may_hold(start: u64, len: u64) -> bool {

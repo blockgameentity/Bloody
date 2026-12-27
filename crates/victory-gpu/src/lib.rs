@@ -107,6 +107,7 @@ mod readable_memo;
 mod ab;
 mod placement;
 mod placement_np;
+mod placement_pool;
 mod placement_defer;
 mod out_witness;
 mod bvh_audit;
