@@ -267,3 +267,27 @@ fn lifting_where_there_is_no_marker_or_no_memory_is_harmless() {
 fn at_page(base: u64, i: u64) -> u64 {
     base + i * P as u64
 }
+
+/// The last holder lets go of the bucket while the fault is being answered: the page is nobody's any more, so the access
+/// is made again instead of reaching the title on a count read before.
+#[test]
+fn a_bucket_released_during_the_answer_is_retried() {
+    use crate::devmem::host::TRAP;
+    let base = closed_map(1);
+    note_range(base, P as u64);
+    let trap = TRAP.get_or_init(|| victory_devmem::park::Trap::new().unwrap());
+    trap.protected(base);
+    let server = std::thread::spawn(move || {
+        let mut done = 0;
+        while done == 0 {
+            done = TRAP.get().unwrap().serve_once(true, |a, _| {
+                TRAP.get().unwrap().unprotected(a);
+                false
+            });
+        }
+    });
+    let retried = crate::devmem::fault_ctx(base + 8, 0, 0, true);
+    server.join().unwrap();
+    assert!(retried && writable(base));
+    unmap(base, 1);
+}

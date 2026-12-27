@@ -244,7 +244,8 @@ pub(crate) fn fault_ctx(address: u64, rip: u64, rsp: u64, write: bool) -> bool {
     let (ok, said) = t.on_fault_meta(address, crate::held::any(), victory_devmem::park::Fault { rip, rsp, write, tid });
     critfault::end(begin, rip, ok, said);
     // Nobody answered: a page of ours that no holder counts is opened instead of reaching the title (`orphan.rs`).
-    ok || orphan::recover(address, watched)
+    // Read again: the last holder may have let go since.
+    ok || orphan::recover(address, watched && t.is_watched(address))
 }
 
 /// The title remaps `start..end`: granules of it in VRAM come home first.
