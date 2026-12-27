@@ -30,8 +30,9 @@
 //! Both use the existing binary-store prefetch budget.
 //! `VICTORY_STORE_PREFETCH_MISS_STOP=<n>` ends the job after n consecutive store misses (default 256, 0 = never),
 //! `VICTORY_STORE_PREFETCH_ABSENT=0` scans the archive for every wanted hash (see `store_prefetch_absent`).
+//! `VICTORY_STORE_PREFETCH_BOOK_SHADERS=0` skips the `pipeline-book/known-shaders.bin` fallback (see `store_prefetch_book`).
 //! Since 2026-12-27 the plan is the book of what the last loads bound (`recent_book`), when there is one; the waited book is the old plan.
-//! Counters: `store_prefetch.{planned,done,imported,prelinked,reused,missed,no_container,front,stopped,ms}`.
+//! Counters: `store_prefetch.{planned,done,imported,prelinked,reused,missed,no_container,book_found,front,stopped,ms}`.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -133,6 +134,7 @@ static DONE: AtomicU64 = AtomicU64::new(0);
 static IMPORTED: AtomicU64 = AtomicU64::new(0);
 static MISSED: AtomicU64 = AtomicU64::new(0);
 static NO_CONTAINER: AtomicU64 = AtomicU64::new(0);
+static BOOK_FOUND: AtomicU64 = AtomicU64::new(0);
 static FRONT: AtomicU64 = AtomicU64::new(0);
 static STOPPED: AtomicU64 = AtomicU64::new(0);
 static MS: AtomicU64 = AtomicU64::new(0);
@@ -169,6 +171,7 @@ fn fields(out: &mut Vec<(String, u64)>) {
         ("imported", &IMPORTED),
         ("missed", &MISSED),
         ("no_container", &NO_CONTAINER),
+        ("book_found", &BOOK_FOUND),
         ("front", &FRONT),
         ("stopped", &STOPPED),
         ("ms", &MS),
@@ -418,8 +421,7 @@ fn run(archive: &std::path::Path) {
         .map(|s| absent::parse(&read(absent::FILE), s))
         .unwrap_or_default();
     let to_scan = absent::left_to_scan(&wanted, &absent_known);
-    drop(wanted);
-    let (containers, scanned) = containers(&to_scan, archive, threads);
+    let (mut containers, scanned) = containers(&to_scan, archive, threads);
     if let (true, Some(stamp)) = (scanned, stamp.as_deref()) {
         let found: FxHashSet<String> = containers.keys().map(|k| format!("{k:016x}")).collect();
         let now_absent = absent::after_scan(&to_scan, &found);
@@ -429,10 +431,17 @@ fn run(archive: &std::path::Path) {
             let _ = std::fs::write(dir.join(absent::FILE), absent::render(stamp, &all));
         }
     }
+    let book_found = if book::enabled() && (allow_world || !super::bg_world::world_now()) {
+        book::fill(&dir.join("pipeline-book"), &wanted, &mut containers)
+    } else {
+        0
+    };
+    BOOK_FOUND.store(book_found as u64, Relaxed);
+    drop(wanted);
     drop(absent_known);
     drop(to_scan);
     tracing::info!(
-        entries = entries.len(), hashes = wanted_len, found = containers.len(), threads,
+        entries = entries.len(), hashes = wanted_len, found = containers.len(), book_found, threads,
         ms = began.elapsed().as_millis() as u64,
         "store prefetch: containers found, importing the book's graphics parts from the binary store"
     );
@@ -572,6 +581,8 @@ fn miss_streak_over(streak: &AtomicU64, hit: bool, limit: u64) -> bool {
 
 #[path = "store_prefetch_absent.rs"]
 mod absent;
+#[path = "store_prefetch_book.rs"]
+mod book;
 #[path = "store_prefetch_budget.rs"]
 mod budget;
 #[path = "store_prefetch_plan.rs"]
