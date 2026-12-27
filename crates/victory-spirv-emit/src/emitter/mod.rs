@@ -54,6 +54,7 @@ mod image_query_cse;
 mod image_query_nested;
 mod inloop_lca;
 mod image_cs_grad;
+mod atomic_fold;
 mod buffer_atomic;
 mod built_stride;
 mod texbuf;
@@ -1538,7 +1539,7 @@ impl<'a> Emitter<'a> {
             self.wave_reduce.restrict_to_block0();
         }
         self.settle_wave_scans();
-        if !self.wave_reduce.is_empty() || !self.wave_scan.is_empty() {
+        if !self.wave_reduce.is_empty() || !self.wave_scan.is_empty() || self.has_folded_atomics() {
             module.builder().capability(victory_spirv::ops::Capability::GroupNonUniformArithmetic);
         }
         if !self.heap_plan.is_empty() {

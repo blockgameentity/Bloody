@@ -42,7 +42,7 @@ pub(crate) fn enabled() -> bool {
 
 /// The source of the `v_mov_b32` that last wrote `vreg` before instruction `k` of `block`, when
 /// the read at `k` may use it in place of the lane read.
-fn mov_source(block: &[Inst], k: usize, vreg: Reg) -> Option<(usize, Operand)> {
+pub(super) fn mov_source(block: &[Inst], k: usize, vreg: Reg) -> Option<(usize, Operand)> {
     for j in (0..k).rev() {
         let i = &block[j];
         // EXEC changes between the copy and the read: the read's first lane is not the copy's.

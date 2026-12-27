@@ -251,7 +251,8 @@ pub enum Op {
     Unreachable = 255,
     LifetimeStart = 256,
     LifetimeStop = 257,
-    GroupNonUniform = 333,
+    /// `OpGroupNonUniformElect`: true in the first active lane (333).
+    GroupNonUniformElect = 333,
     // 338 in the SPIR-V spec; 352 is `OpGroupNonUniformFMul`, which takes a
     // group operation and made every `v_readfirstlane` module invalid.
     GroupNonUniformBroadcastFirst = 338,

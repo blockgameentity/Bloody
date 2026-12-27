@@ -166,6 +166,7 @@ mod tests_mask_words;
 mod tests_lightatlas_pre;
 mod tests_readfirst_mov;
 mod tests_movrel;
+mod tests_atomic_fold;
 mod tests_final_registers;
 mod tests_writelane;
 mod auto_views;

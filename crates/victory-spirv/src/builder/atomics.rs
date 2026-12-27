@@ -96,18 +96,6 @@ impl Builder {
         self.module
             .op(Op::MemoryBarrier, None, None, &[scope, semantics]);
     }
-
-    /// `OpGroupNonUniform<group_op>` of a single `value`.
-    pub fn group_non_uniform(&mut self, ty: Id, execution: u32, group_op: u32, value: Id) -> Id {
-        let id = self.module.id();
-        self.module.op(
-            Op::GroupNonUniform,
-            Some(ty),
-            Some(id),
-            &[execution, group_op, value.0],
-        );
-        id
-    }
 }
 
 /// Declares one of the atomic read-modify-write instructions.

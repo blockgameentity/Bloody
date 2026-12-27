@@ -129,6 +129,7 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
             || x == Op::AtomicExchange as u32
             || x == Op::AtomicCompareExchange as u32
             || (Op::AtomicIIncrement as u32..=Op::AtomicXor as u32).contains(&x)
+            || x == Op::GroupNonUniformElect as u32
             || x == Op::GroupNonUniformBroadcastFirst as u32
             || x == Op::GroupNonUniformBallot as u32
             || x == Op::GroupNonUniformShuffle as u32
@@ -138,8 +139,7 @@ pub(super) fn op_info(op: u16) -> Option<OpInfo> {
         {
             OpInfo::res(false, AllIdsFrom(2))
         }
-        _ if x == Op::GroupNonUniform as u32
-            || x == Op::GroupNonUniformBallotBitCount as u32
+        _ if x == Op::GroupNonUniformBallotBitCount as u32
             || (Op::GroupNonUniformIAdd as u32..=Op::GroupNonUniformBitwiseXor as u32).contains(&x) =>
         {
             OpInfo::res(false, GroupOpWithLit)

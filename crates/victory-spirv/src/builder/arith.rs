@@ -259,6 +259,13 @@ impl Builder {
         id
     }
 
+    /// `OpGroupNonUniformElect`: true in the first active lane only.
+    pub fn group_elect(&mut self, bool_ty: Id, group: Id) -> Id {
+        let id = self.module.id();
+        self.module.op(Op::GroupNonUniformElect, Some(bool_ty), Some(id), &[group.0]);
+        id
+    }
+
     /// `OpGroupNonUniformBroadcastFirst`: one lane's value, every lane.
     pub fn group_broadcast_first(&mut self, ty: Id, group: Id, value: Id) -> Id {
         let id = self.module.id();

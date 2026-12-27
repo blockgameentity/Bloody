@@ -13,10 +13,10 @@ use super::{Emitter, unsupported};
 use crate::Error;
 
 /// `Scope::Device`: a buffer atomic is visible to every workgroup.
-const DEVICE: u32 = 1;
+pub(super) const DEVICE: u32 = 1;
 
 /// No memory-ordering semantics: the console's buffer atomics are relaxed.
-const RELAXED: u32 = 0;
+pub(super) const RELAXED: u32 = 0;
 
 /// The read-modify-write a `buffer_atomic_*` mnemonic names.
 #[derive(Clone, Copy)]
@@ -122,7 +122,8 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), Error> {
         let count = if matches!(rmw, Rmw::CmpSwap | Rmw::FCmpSwap) { 2 } else { 1 };
         let operands = self.dword_values(b, inst, data_reg, count)?;
-        self.atomic_values(b, rmw, at, &operands, dst)
+        let fold = self.folds_atomic(inst, dst.is_some());
+        self.atomic_with(b, rmw, at, &operands, dst, fold)
     }
 
     /// [`Self::buffer_atomic`] with its operands (`u32` dwords) already in hand.
@@ -133,6 +134,19 @@ impl<'a> Emitter<'a> {
         at: (Id, Id),
         operands: &[Id],
         dst: Option<u8>,
+    ) -> Result<(), Error> {
+        self.atomic_with(b, rmw, at, operands, dst, false)
+    }
+
+    /// `fold`: the host subgroup's lanes add as one ([`super::atomic_fold`]).
+    fn atomic_with(
+        &mut self,
+        b: &mut Builder,
+        rmw: Rmw,
+        at: (Id, Id),
+        operands: &[Id],
+        dst: Option<u8>,
+        fold: bool,
     ) -> Result<(), Error> {
         let (base_u64, offset) = at;
         let min_addr = b.constant_u64(super::memory_guard::MIN_DEVICE_ADDRESS);
@@ -172,6 +186,10 @@ impl<'a> Emitter<'a> {
         let scope = b.constant_u32(DEVICE).0;
         let relaxed = b.constant_u32(RELAXED).0;
         let old = match rmw {
+            Rmw::Add | Rmw::Sub if fold => {
+                // Without `dst` nobody reads the old value.
+                self.folded_atomic(b, rmw, ptr, at, v, dst.is_some()).unwrap_or(v)
+            }
             Rmw::Swap => b.atomic_exchange(u32_, ptr, scope, relaxed, v),
             // `OpAtomicCompareExchange` stores `value` when memory equals
             // `comparator`, and returns the old content either way.

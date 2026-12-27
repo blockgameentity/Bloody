@@ -500,6 +500,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **A counter many workgroups add to must be in video memory (2026-12-25, gate G27, `VICTORY_SHARED_COUNTERS`, default on, runtime): 28 ns an add in system memory, one after the other.**
   91 kernels of a frame did that. New prices, the first valid paired A/B inside one load (`--ab-variants`, with `VICTORY_WARM_RUNS`) and its verdicts (legacy multiply, cheap bounds: not worth more work):
   `docs/status/shared-counters-2026-12-25.md`.
+- **`VICTORY_ATOMIC_FOLD=1` (2026-12-27, off, keyed, needs a warm, CPU-proved only, never run on a device): the lanes of a host subgroup that add to one dword do it as one atomic** of their sum, and each works out
+  its own old value. The culling kernels (`88b0aa88` CS_Prop_BatchNoCull, `5c2aea34`, `e72257ea`, `0dd93c5a`, `c174a0d8`, `ba9a2f0c`) add once a *lane* on one counter in the title's low arena, which cannot move into video memory (the
+  CPU writes beside it). Compute only, `buffer_atomic_{add,sub}` at an address the wave shares; with `glc` only on a device with maximal reconvergence. `emitter/atomic_fold.rs`. Judge it with
+  `scripts/load --warm <name> -- --for 240 --ab-variants 'VICTORY_ATOMIC_FOLD=1' --ab-hashes <the hashes above>`: `ab total` decides, as these kernels overlap.
 - **`VICTORY_RESOLVE_BATCH` (keyed; default since 2026-12-26: every stage but pixel; 283 compute kernels -0.21 ms a frame in sum, w354, two mesh depth pipelines -1 to -5 %, w359; pixel programs +0.03 ms a frame, w363, so left out; `=all` = every stage, `=0` off, `=1` = mesh programs only, `=<n>` = dwords a group, default 40):** the view records a mesh program needs
   are fetched side by side, as on the console, not one after another behind branches. Skinned depth draws are that chain: 15520833 147 -> 87 serial load rounds on its longest path, 8b5761c2 40 -> 19.
   `=all` (or `all:<n>`) does the same for compute and pixel programs: 40 small compute kernels 1,208 -> 723 serial rounds in all, 20 pixel programs 2,679 -> 1,725 (static count). What may pass a write
