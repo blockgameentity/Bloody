@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 pub(crate) mod root_memo;
 use root_memo::{Found, Memo, Tag};
 
+#[path = "root_ranges.rs"]
+pub(crate) mod root_ranges;
+use root_ranges::Wide;
+
 const TILE_TAG: u64 = 1 << 63;
 const NO_TILES_TAG: u64 = 1 << 62;
 
@@ -518,7 +522,7 @@ pub(crate) fn resolve_roots_into(
     out: &mut smallvec::SmallVec<[(u32, u64); 16]>,
 ) {
     if !addrs.is_empty() {
-        root_memo::with(|memo| resolve_roots_with(addrs, content_of, out, memo));
+        root_memo::with(|memo| root_ranges::with(|wide| resolve_roots_with(addrs, content_of, out, memo, wide)));
     }
 }
 
@@ -527,6 +531,7 @@ fn resolve_roots_with(
     content_of: impl Fn(u64) -> u64,
     out: &mut smallvec::SmallVec<[(u32, u64); 16]>,
     memo: Option<&Memo>,
+    wide: Option<&Wide>,
 ) {
     let cache_on = enabled();
     let tiles_on = crate::phys::vram_tiles::enabled();
@@ -577,18 +582,32 @@ fn resolve_roots_with(
                         idx += 1;
                         continue;
                     }
-                    if let Some((hit_idx, is_tile, device)) = lookup_root_last_in(
-                        ranges,
-                        last_slot,
-                        at,
-                        tiles_on,
-                        tiles_ro,
-                        tiles_even,
-                        tiles_gen,
-                        mirrors_gen,
-                        imports_gen,
-                    ) {
+                    let kept = wide.and_then(|w| {
+                        let l = w.get(at);
+                        let hit =
+                            match_root_entry(l, at, tiles_on, tiles_ro, tiles_even, tiles_gen, mirrors_gen, imports_gen);
+                        w.count(hit.is_some());
+                        hit
+                    });
+                    let found = kept.or_else(|| {
+                        let (hit_idx, is_tile, device) = lookup_root_last_in(
+                            ranges,
+                            last_slot,
+                            at,
+                            tiles_on,
+                            tiles_ro,
+                            tiles_even,
+                            tiles_gen,
+                            mirrors_gen,
+                            imports_gen,
+                        )?;
                         last_slot = hit_idx;
+                        if let Some(w) = wide {
+                            w.keep(at, ranges[hit_idx]);
+                        }
+                        Some((is_tile, device))
+                    });
+                    if let Some((is_tile, device)) = found {
                         if is_tile {
                             tile_fast_hits += 1;
                         } else if tiles_on && !tiles_ro {
@@ -623,6 +642,12 @@ fn resolve_roots_with(
                 root_device_address_slow(at, cache_on, excluded, tiles_on, tiles_ro, tiles_even, tiles_gen);
             if blood_hit {
                 total_hits += 1;
+            }
+            if let Some(w) = wide.filter(|_| cache_on && !excluded) {
+                // What the slow path just kept, if it kept this one; stale or foreign, the next look refuses it.
+                if let Some(l) = ROOT_LAST.with(|r| r.borrow().0.iter().find(|l| l.start <= at && at < l.end).copied()) {
+                    w.keep(at, l);
+                }
             }
             if cache_on {
                 let before = (mirrors_gen, imports_gen, tiles_gen);

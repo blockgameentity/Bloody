@@ -751,6 +751,10 @@ pub(in crate::list) mod tests;
 
 #[cfg(test)]
 pub(in crate::list) mod bench;
+#[cfg(test)]
+mod flush_bench;
+#[cfg(test)]
+mod wide_tests;
 pub(crate) mod carry;
 mod mesh;
 

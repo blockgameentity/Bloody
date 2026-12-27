@@ -50,6 +50,7 @@ pub enum Live {
     PromoteFrontKeep,
     CritTsc,
     BindKeyCache,
+    RootRangesWide,
 }
 
 /// Every flippable switch, by its variable.
@@ -95,6 +96,7 @@ pub const SWITCHES: &[(&str, Live)] = &[
     ("VICTORY_PROMOTE_FRONT_KEEP", Live::PromoteFrontKeep),
     ("VICTORY_CRIT_TSC", Live::CritTsc),
     ("VICTORY_BIND_KEY_CACHE", Live::BindKeyCache),
+    ("VICTORY_ROOT_RANGES_WIDE", Live::RootRangesWide),
 ];
 
 /// The most banks `VICTORY_QUEUE_OVERLAP` makes, and makes without the variable (`victory_gpu::overlap`).
