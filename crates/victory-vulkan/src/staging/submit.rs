@@ -276,7 +276,11 @@ impl Uploads {
                 device.note_primary_image_work(self.timeline.handle(), value);
                 submit.next = value;
                 submit.free.push_back((value, cb));
-                crate::target_layout::set(image.handle(), vk::ImageLayout::GENERAL);
+                crate::command::barrier_tight::set_image_writer(
+                    image.handle(),
+                    vk::ImageLayout::GENERAL,
+                    crate::target_layout::TargetWriter::TRANSFER,
+                );
                 Ok(())
             }
             Err(e) => {

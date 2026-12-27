@@ -292,10 +292,18 @@ fn verdict(before: &Summary, seg: &Summary) -> Verdict {
 }
 
 /// Whether `command` is a title memory barrier this module judges: a command of generic
-/// `Barrier::Memory` entries only.
+/// `Barrier::Memory` entries only (or, under `VICTORY_BARRIER_TIGHT=1`, compute-only
+/// `Barrier::MemoryScoped` entries as well).
 pub fn is_judged(command: &Command) -> bool {
+    is_judged_with(command, crate::command::barrier_tight::enabled())
+}
+
+pub(crate) fn is_judged_with(command: &Command, tight: bool) -> bool {
     matches!(command, Command::Barrier(b) if !b.is_empty()
-        && b.iter().all(|e| matches!(e, Barrier::Memory { .. }) && crate::stream_opt::is_generic_memory_barrier(e)))
+        && b.iter().all(|e| {
+            (matches!(e, Barrier::Memory { .. }) && crate::stream_opt::is_generic_memory_barrier(e))
+                || (tight && crate::command::barrier_tight::is_scoped_compute_barrier(e))
+        }))
 }
 
 /// Counts of one plan.
@@ -359,10 +367,19 @@ fn settle(plan: &mut Plan, p: usize, last: bool, before: &mut Summary, seg: &mut
 /// The plan for `commands`; `enabled(command, index)` says whether the recorder records a command
 /// at all (`crate::bisect`).
 pub fn plan(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> Plan {
+    plan_with(commands, enabled, crate::command::barrier_tight::enabled())
+}
+
+pub(crate) fn plan_with(
+    commands: &[Command],
+    enabled: impl Fn(&Command, usize) -> bool,
+    tight: bool,
+) -> Plan {
     let mut plan = Plan::default();
     let mut before = Summary::initial();
     let mut seg = Summary::default();
     let mut candidate: Option<usize> = None;
+    let mut candidate_scoped = false;
     // The access of the dispatch that follows: `Some(None)` = a hint that resolved none.
     let mut hint: Option<Option<&Access>> = None;
     for (index, command) in commands.iter().enumerate() {
@@ -376,11 +393,16 @@ pub fn plan(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> 
         if crate::stream_opt::is_pure_state(command) || matches!(command, Command::Barrier(b) if b.is_empty()) {
             continue;
         }
-        if is_judged(command) {
+        if is_judged_with(command, tight) {
             hint = None;
             if let Some(p) = candidate.replace(index) {
+                let prev_len = plan.dropped.len();
                 settle(&mut plan, p, false, &mut before, &mut seg);
+                if tight && candidate_scoped && plan.dropped.len() > prev_len {
+                    crate::command::barrier_tight::note_scoped_ranges_dropped(1);
+                }
             }
+            candidate_scoped = !is_judged_with(command, false);
             continue;
         }
         let side = if candidate.is_some() { &mut seg } else { &mut before };
@@ -402,7 +424,11 @@ pub fn plan(commands: &[Command], enabled: impl Fn(&Command, usize) -> bool) -> 
         }
     }
     if let Some(p) = candidate {
+        let prev_len = plan.dropped.len();
         settle(&mut plan, p, true, &mut before, &mut seg);
+        if tight && candidate_scoped && plan.dropped.len() > prev_len {
+            crate::command::barrier_tight::note_scoped_ranges_dropped(1);
+        }
     }
     plan
 }

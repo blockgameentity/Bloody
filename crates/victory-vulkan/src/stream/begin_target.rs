@@ -178,9 +178,21 @@ pub(super) fn record_begin_target_prepared(
         fused = base;
     }
     let merge_front = !front.is_empty()
-        && barriers
-            .iter()
-            .all(|b| matches!(b, crate::command::Barrier::Image { src, .. } if src.is_empty()));
+        && if crate::command::barrier_tight::enabled() {
+            let ok = crate::command::barrier_tight::can_merge_front(&barriers, &front);
+            if ok
+                && !barriers
+                    .iter()
+                    .all(|b| matches!(b, crate::command::Barrier::Image { src, .. } if src.is_empty()))
+            {
+                crate::command::barrier_tight::note_front_merged();
+            }
+            ok
+        } else {
+            barriers
+                .iter()
+                .all(|b| matches!(b, crate::command::Barrier::Image { src, .. } if src.is_empty()))
+        };
     pending.push(commands, barriers, coalesce);
     if merge_front {
         pending.push(commands, front, coalesce);

@@ -20,6 +20,13 @@ fn expanded_access_covers(sup: vk::AccessFlags2, sub: vk::AccessFlags2) -> bool 
 /// `(src_stage_mask, dst_stage_mask)` (including batches > 16), and drops any entry
 /// covered on all four expanded masks by a single witness.
 pub(super) fn reduce_memory_barriers(memory: &mut smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]>) {
+    reduce_memory_barriers_with(memory, super::super::barrier_tight::enabled());
+}
+
+pub(crate) fn reduce_memory_barriers_with(
+    memory: &mut smallvec::SmallVec<[vk::MemoryBarrier2<'_>; 4]>,
+    tight: bool,
+) {
     if memory.is_empty() {
         return;
     }
@@ -61,26 +68,38 @@ pub(super) fn reduce_memory_barriers(memory: &mut smallvec::SmallVec<[vk::Memory
         }
         i += 1;
     }
-    if !(2..=64).contains(&memory.len()) {
-        return;
-    }
-    let mut k = 0;
-    while k < memory.len() {
-        let sub = &memory[k];
-        if sub.p_next.is_null()
-            && (0..memory.len()).any(|j| {
-                j != k
-                    && memory[j].p_next.is_null()
-                    && expanded_stage_covers(memory[j].src_stage_mask, sub.src_stage_mask)
-                    && expanded_stage_covers(memory[j].dst_stage_mask, sub.dst_stage_mask)
-                    && expanded_access_covers(memory[j].src_access_mask, sub.src_access_mask)
-                    && expanded_access_covers(memory[j].dst_access_mask, sub.dst_access_mask)
-            })
-        {
-            let _ = memory.remove(k);
-        } else {
-            k += 1;
+    let max_subsume = if tight {
+        super::super::barrier_tight::MAX_SUBSUME_LEN
+    } else {
+        64
+    };
+    if (2..=max_subsume).contains(&memory.len()) {
+        let mut subsumed = 0usize;
+        let mut k = 0;
+        while k < memory.len() {
+            let sub = &memory[k];
+            if sub.p_next.is_null()
+                && (0..memory.len()).any(|j| {
+                    j != k
+                        && memory[j].p_next.is_null()
+                        && expanded_stage_covers(memory[j].src_stage_mask, sub.src_stage_mask)
+                        && expanded_stage_covers(memory[j].dst_stage_mask, sub.dst_stage_mask)
+                        && expanded_access_covers(memory[j].src_access_mask, sub.src_access_mask)
+                        && expanded_access_covers(memory[j].dst_access_mask, sub.dst_access_mask)
+                })
+            {
+                let _ = memory.remove(k);
+                subsumed += 1;
+            } else {
+                k += 1;
+            }
         }
+        if tight && subsumed > 0 {
+            super::super::barrier_tight::note_mem_subsumed(subsumed);
+        }
+    }
+    if tight {
+        super::super::barrier_tight::merge_memory_same_side(memory);
     }
 }
 

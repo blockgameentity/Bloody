@@ -129,11 +129,9 @@ pub(crate) fn for_each_batch(
 /// Consecutive copies sharing `(src, dst)` are batched into one
 /// `vkCmdCopyBuffer` call, and immediately contiguous ranges are coalesced
 /// into a single `VkBufferCopy` region.
-pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
+/// Builds the `(pre, post)` barriers bracketing a `CopyMemory` run.
+fn run_barriers(commands: &CommandBuffer<'_>) -> (Barrier, Barrier) {
     use vk::{AccessFlags2 as A, PipelineStageFlags2 as S};
-    if commands.pass_is_open() || copies.iter().all(|c| c.size == 0) {
-        return;
-    }
     let mut gpu = S::ALL_GRAPHICS
         | S::COMPUTE_SHADER
         | S::DRAW_INDIRECT
@@ -158,6 +156,14 @@ pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
         src_access: A::TRANSFER_WRITE,
         dst_access: A::MEMORY_READ | A::MEMORY_WRITE,
     };
+    (pre, post)
+}
+
+pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
+    if commands.pass_is_open() || copies.iter().all(|c| c.size == 0) {
+        return;
+    }
+    let (pre, post) = run_barriers(commands);
     commands.barrier(&[pre]);
     for_each_batch(copies, |src, dst, regions| {
         // SAFETY: recording is open outside a pass; both buffers are valid and
@@ -169,6 +175,45 @@ pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
         }
     });
     commands.barrier(&[post]);
+}
+
+/// Like [`record_run`], but when `VICTORY_BARRIER_TIGHT=1` routes `pre` and
+/// `post` through `pending` so adjacent barriers before and after the copy run
+/// merge into one `vkCmdPipelineBarrier2` call instead of emitting back-to-back
+/// barriers.
+pub(crate) fn record_run_into(
+    commands: &CommandBuffer<'_>,
+    copies: &[&MemoryCopy],
+    pending: &mut crate::stream_opt::PendingBarriers,
+    coalesce: bool,
+) {
+    if !crate::command::barrier_tight::enabled() {
+        pending.flush(commands);
+        record_run(commands, copies);
+        return;
+    }
+    if commands.pass_is_open() || copies.iter().all(|c| c.size == 0) {
+        pending.flush(commands);
+        return;
+    }
+    let (pre, post) = run_barriers(commands);
+    let merged_pre = !pending.is_empty();
+    pending.push_slice(commands, &[pre], coalesce);
+    pending.flush(commands);
+    if merged_pre {
+        crate::command::barrier_tight::note_copy_merged();
+    }
+    for_each_batch(copies, |src, dst, regions| {
+        // SAFETY: recording is open outside a pass; both buffers are valid and
+        // synchronized by `pre`/`post`, and `regions` borrows for the call.
+        unsafe {
+            commands
+                .device()
+                .cmd_copy_buffer(commands.raw(), src, dst, regions);
+        }
+    });
+    pending.push_slice(commands, &[post], coalesce);
+    crate::command::barrier_tight::note_copy_merged();
 }
 
 /// A buffer in host-cached memory that a [`MemoryCopy`] can land bytes in and

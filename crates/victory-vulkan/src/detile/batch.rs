@@ -292,7 +292,17 @@ fn release(mut work: Work, cb: Option<vk::CommandBuffer>, value: Option<u64>) {
         let mut ctx = c.as_mut().filter(|x| Some(x.device_raw) == device_raw);
         if value.is_some() {
             for job in &work.jobs {
-                crate::target_layout::set(job.image, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                let writer = if job.buffered() {
+                    crate::target_layout::TargetWriter::COMPUTE
+                        .union(crate::target_layout::TargetWriter::TRANSFER)
+                } else {
+                    crate::target_layout::TargetWriter::COMPUTE
+                };
+                crate::command::barrier_tight::set_image_writer(
+                    job.image,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    writer,
+                );
             }
         }
         let mut keep_alive = Vec::new();

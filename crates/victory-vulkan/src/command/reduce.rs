@@ -41,13 +41,28 @@ pub(super) fn same_layout_images(
     memory: &[MemoryBarrier2<'_>],
     images: &mut smallvec::SmallVec<[ash::vk::ImageMemoryBarrier2<'_>; 4]>,
 ) -> usize {
-    same_layout_images_with(memory, images, super::record::drop_r2r_enabled())
+    same_layout_images_tight(
+        memory,
+        images,
+        super::record::drop_r2r_enabled(),
+        super::barrier_tight::enabled(),
+    )
 }
 
+#[cfg(test)]
 pub(super) fn same_layout_images_with(
     memory: &[MemoryBarrier2<'_>],
     images: &mut smallvec::SmallVec<[ash::vk::ImageMemoryBarrier2<'_>; 4]>,
     drop_r2r: bool,
+) -> usize {
+    same_layout_images_tight(memory, images, drop_r2r, false)
+}
+
+pub(super) fn same_layout_images_tight(
+    memory: &[MemoryBarrier2<'_>],
+    images: &mut smallvec::SmallVec<[ash::vk::ImageMemoryBarrier2<'_>; 4]>,
+    drop_r2r: bool,
+    tight: bool,
 ) -> usize {
     use crate::frame_graph::stages::{expand_access, expand_stages, logically_earlier, logically_later};
     if images.is_empty() {
@@ -85,6 +100,10 @@ pub(super) fn same_layout_images_with(
             && img.src_access_mask.is_empty()
             && img.dst_access_mask.is_empty()
         {
+            return false;
+        }
+        if tight && super::barrier_tight::is_cross_stage_r2r_image(img) {
+            super::barrier_tight::note_r2r_img_dropped(1);
             return false;
         }
         // Same-stage concrete read-to-read with no layout transition or queue transfer is a no-op.

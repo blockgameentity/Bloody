@@ -724,13 +724,12 @@ impl Stream {
                             ledger: &mut crate::title_barrier::ledger::Ledger,
                             clamp: &mut crate::indirect_clamp::gpu::Replay<'_>| {
             if !run.is_empty() {
-                pending.flush(commands);
-                ledger.flush();
                 let emitted = !commands.pass_is_open() && run.iter().any(|c| c.size != 0);
+                ledger.flush();
                 if emitted {
                     ledger.copies();
                 }
-                crate::copy_memory::record_run(commands, run);
+                crate::copy_memory::record_run_into(commands, run, pending, coalesce);
                 if emitted {
                     clamp.note_copy_post();
                 }

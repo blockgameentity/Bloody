@@ -162,7 +162,17 @@ pub(super) fn run(
     match sent {
         Ok(()) => {
             device.note_primary_image_work(st.timeline.handle(), value);
-            crate::target_layout::set(image.handle(), vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            let writer = if buffered.is_some() {
+                crate::target_layout::TargetWriter::COMPUTE
+                    .union(crate::target_layout::TargetWriter::TRANSFER)
+            } else {
+                crate::target_layout::TargetWriter::COMPUTE
+            };
+            crate::command::barrier_tight::set_image_writer(
+                image.handle(),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                writer,
+            );
             page::seal_slot(page_slot, value);
             if let Some(b) = buffered {
                 b.submitted(value);

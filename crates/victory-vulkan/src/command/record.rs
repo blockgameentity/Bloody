@@ -24,6 +24,8 @@ pub(crate) use enhanced::enhanced_memory_barrier_with;
 use enhanced::enhanced_memory_barrier_opts;
 mod dedup;
 use dedup::{dedup_same_layout_images, reduce_memory_barriers};
+#[cfg(test)]
+pub(crate) use dedup::reduce_memory_barriers_with;
 mod bind;
 pub(crate) use bind::next_bind_state;
 pub(super) use bind::{invalidate_compute_raw_state, should_defer_fold_bind};

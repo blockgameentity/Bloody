@@ -74,6 +74,7 @@ pub fn guard_range_wanted() -> bool {
 }
 
 pub mod ahead;
+pub mod barrier_tight;
 mod compute;
 mod dynamic;
 mod indirect;

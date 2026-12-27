@@ -96,7 +96,11 @@ pub fn read_levels(device: &Device, image: &Image, current: vk::ImageLayout, lev
             dev.destroy_fence(fence, None);
             dev.destroy_command_pool(pool, None);
         }
-        crate::target_layout::set(image.handle(), vk::ImageLayout::GENERAL);
+        crate::command::barrier_tight::set_image_writer(
+            image.handle(),
+            vk::ImageLayout::GENERAL,
+            crate::target_layout::TargetWriter::TRANSFER,
+        );
         levels
             .iter()
             .enumerate()

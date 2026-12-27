@@ -76,7 +76,7 @@ pub(super) struct Job {
 }
 
 impl Job {
-    fn buffered(&self) -> bool {
+    pub(super) fn buffered(&self) -> bool {
         self.scratch != vk::Buffer::null()
     }
 }
