@@ -178,3 +178,68 @@ fn spill_census() {
     }
     println!("spill census: {seen} compute programs, {w64} wave64 + {w32} wave32 with low-lane slots, {slots} slots");
 }
+
+/// The archive's own instructions in `keep` (`(from, to)`, bytes) at their own addresses, everything else `s_endpgm`, and
+/// `glue` written over that: `(at, words, where to go on)`.
+fn spliced(real: &NativeProgram, keep: &[(usize, usize)], glue: &[(usize, Vec<u32>, Option<usize>)]) -> NativeProgram {
+    let code = &real.code;
+    let mut out: Vec<u8> = (0..code.len() / 4).flat_map(|_| 0xBF81_0000u32.to_le_bytes()).collect();
+    for &(from, to) in keep {
+        out[from..to].copy_from_slice(&code[from..to]);
+    }
+    for (at, words, next) in glue {
+        let mut words = words.clone();
+        if let Some(next) = next {
+            let after = at + 4 * words.len() + 4;
+            words.push(0xBF82_0000 | u32::from(((*next as i64 - after as i64) / 4) as i16 as u16));
+        }
+        for (k, w) in words.iter().enumerate() {
+            out[at + 4 * k..at + 4 * k + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    let io = StageIo::Cs(ComputeIo { rsrc2: 1 << 7, threads: [64, 1, 1] });
+    NativeProgram { wave64: false, io, vgprs: real.vgprs, code: out, ..program(false) }
+}
+
+/// The two archive programs `VICTORY_SPILL_MOVREL` changes, cut to one saved EXEC each: their indexed move, their save
+/// and spill (EXEC = lanes 0..20) and their restore, then v1 = 7 where that leaves a lane on.
+#[test]
+fn the_billboard_resolves_restore_the_exec_they_spilled() {
+    let Some(data) = super::archive::open() else { return };
+    let v_mov = |dst: u32, src: u32| 0x7E00_0000 | dst << 17 | 1 << 9 | src;
+    let s_mov = |dst: u32, src: u32| 0xBE80_0300 | dst << 16 | src;
+    let entry = |array: u32| {
+        // The array's first register, v1 = 0, s1 = s3 = 0; vcc = 20 > v0; exec = vcc.
+        vec![v_mov(array, 256), v_mov(1, 128), s_mov(1, 128), s_mov(3, 128), 0x7C00_0000 | 0xC4 << 17 | (128 + 20), s_mov(126, 106)]
+    };
+    let end = || vec![v_mov(1, 128 + 7), s_mov(126, 193), v_mov(5, 257), 0xBF81_0000];
+    let all_on = || vec![s_mov(126, 193), s_mov(0, 128), s_mov(1, 128)];
+    let cuts = [
+        ("650ebbd796a12e9d", 67, vec![(0x124c, 0x1254), (0x6f50, 0x6f5c), (0x13554, 0x13560)],
+            vec![(0x1254, vec![], Some(0x6f50)), (0x6f5c, all_on(), Some(0x13554)), (0x13560, end(), None)]),
+        ("eb745a0b8bf26298", 60, vec![(0x15f4, 0x15fc), (0x21c8, 0x21cc), (0x21e0, 0x21e8), (0x8348, 0x8354)],
+            vec![(0x15fc, vec![s_mov(1, 193)], Some(0x21c8)), (0x21cc, vec![], Some(0x21e0)), (0x21e8, all_on(), Some(0x8348)), (0x8354, end(), None)]),
+    ];
+    // SAFETY: nextest runs each test in its own process. NO_UB: the move also names registers the cut leaves unset, and with
+    // such a note the registers would not be compared.
+    unsafe {
+        std::env::set_var("ARCHDIFF_MAX_BYTES", "200000");
+        std::env::set_var("ARCHDIFF_NO_UB", "1");
+    }
+    let programs = super::archive::compute(&data, "billboard_nobump", usize::MAX);
+    for (hash, array, keep, mut glue) in cuts {
+        let e = programs.iter().find(|e| e.hash == hash).expect("the archive holds it");
+        glue.push((0, entry(array), Some(keep[0].0)));
+        let p = spliced(&e.program, &keep, &glue);
+        let live = BTreeSet::from([Reg::V(1), Reg::V(5)]);
+        let run = |on: &str| {
+            // SAFETY: as above.
+            unsafe { std::env::set_var("VICTORY_SPILL_MOVREL", on) };
+            wg::compare(&p, 7, 32, Some(&live))
+        };
+        let (new, old) = (run("1"), run("0"));
+        println!("{hash}: new {new:?}\n    old {old:?}");
+        assert!(matches!(new, WgVerdict::Match { registers, .. } if registers > 0), "{hash}: {new:?}");
+        assert!(matches!(old, WgVerdict::Mismatch(_)), "{hash}: the old slots agree too: {old:?}");
+    }
+}
