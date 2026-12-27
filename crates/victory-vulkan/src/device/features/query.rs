@@ -71,6 +71,31 @@ fn query_descriptor_heap(
     heap.descriptor_heap == vk::TRUE
 }
 
+fn link_features2_chain(
+    query: &mut vk::PhysicalDeviceFeatures2<'_>,
+    thirteen: &mut vk::PhysicalDeviceVulkan13Features<'_>,
+    twelve: &mut vk::PhysicalDeviceVulkan12Features<'_>,
+    robust: &mut vk::PhysicalDeviceRobustness2FeaturesEXT<'_>,
+    fourteen: &mut vk::PhysicalDeviceVulkan14Features<'_>,
+    api_1_4: bool,
+    has_robustness2: bool,
+) {
+    // `ash` master has no `push_next`: the chain is a raw `p_next`, built
+    // from the tail forward so every node's link is written once.
+    let mut tail: *mut std::ffi::c_void = std::ptr::null_mut();
+    if api_1_4 {
+        fourteen.p_next = tail;
+        tail = std::ptr::from_mut(fourteen).cast::<std::ffi::c_void>();
+    }
+    if has_robustness2 {
+        robust.p_next = tail;
+        tail = std::ptr::from_mut(robust).cast::<std::ffi::c_void>();
+    }
+    twelve.p_next = tail;
+    thirteen.p_next = std::ptr::from_mut(twelve).cast::<std::ffi::c_void>();
+    query.p_next = std::ptr::from_mut(thirteen).cast::<std::ffi::c_void>();
+}
+
 pub(in crate::device) fn available_features(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -79,20 +104,23 @@ pub(in crate::device) fn available_features(
     let props = unsafe { instance.get_physical_device_properties(physical) };
     let api_1_4 = props.api_version >= vk::API_VERSION_1_4
         && crate::instance::requested_version() >= vk::API_VERSION_1_4;
+    let exts = available_extensions(instance, physical);
+    let has_robustness2 = exts.iter().any(|name| name == "VK_EXT_robustness2");
 
     let mut fourteen = vk::PhysicalDeviceVulkan14Features::default();
     let mut thirteen = vk::PhysicalDeviceVulkan13Features::default();
     let mut twelve = vk::PhysicalDeviceVulkan12Features::default();
     let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
     let mut query = vk::PhysicalDeviceFeatures2::default();
-    // `ash` master has no `push_next`: the chain is a raw `p_next`, built
-    // from the tail forward so every node's link is written once.
-    if api_1_4 {
-        robust.p_next = std::ptr::from_mut(&mut fourteen).cast::<std::ffi::c_void>();
-    }
-    twelve.p_next = std::ptr::from_mut(&mut robust).cast::<std::ffi::c_void>();
-    thirteen.p_next = std::ptr::from_mut(&mut twelve).cast::<std::ffi::c_void>();
-    query.p_next = std::ptr::from_mut(&mut thirteen).cast::<std::ffi::c_void>();
+    link_features2_chain(
+        &mut query,
+        &mut thirteen,
+        &mut twelve,
+        &mut robust,
+        &mut fourteen,
+        api_1_4,
+        has_robustness2,
+    );
     // SAFETY: a physical device the caller's instance listed, and the query
     // structs are locals that outlive the call.
     unsafe { instance.get_physical_device_features2(physical, &mut query) };
@@ -104,11 +132,12 @@ pub(in crate::device) fn available_features(
         && twelve.descriptor_binding_partially_bound == vk::TRUE
         && twelve.descriptor_binding_variable_descriptor_count == vk::TRUE
         && twelve.descriptor_binding_sampled_image_update_after_bind == vk::TRUE;
-    let exts = available_extensions(instance, physical);
     Offered {
         dynamic_rendering: thirteen.dynamic_rendering == vk::TRUE,
         synchronization2: thirteen.synchronization2 == vk::TRUE,
-        robustness2: robust.null_descriptor == vk::TRUE && robust.robust_buffer_access2 == vk::TRUE,
+        robustness2: has_robustness2
+            && robust.null_descriptor == vk::TRUE
+            && robust.robust_buffer_access2 == vk::TRUE,
         timeline_semaphore: twelve.timeline_semaphore == vk::TRUE,
         shader_int64: core.shader_int64 == vk::TRUE && twelve.buffer_device_address == vk::TRUE,
         shader_float64: core.shader_float64 == vk::TRUE,
@@ -197,4 +226,71 @@ pub(in crate::device) fn available_extensions(
         .into_iter()
         .filter_map(|p| p.extension_name_as_c_str().ok().map(|name| name.to_string_lossy().into_owned()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain_types(api_1_4: bool, has_robustness2: bool) -> Vec<vk::StructureType> {
+        let mut fourteen = vk::PhysicalDeviceVulkan14Features::default();
+        let mut thirteen = vk::PhysicalDeviceVulkan13Features::default();
+        let mut twelve = vk::PhysicalDeviceVulkan12Features::default();
+        let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut query = vk::PhysicalDeviceFeatures2::default();
+        link_features2_chain(
+            &mut query,
+            &mut thirteen,
+            &mut twelve,
+            &mut robust,
+            &mut fourteen,
+            api_1_4,
+            has_robustness2,
+        );
+        let mut out = Vec::new();
+        let mut cur = query.p_next.cast::<vk::BaseInStructure>().cast_const();
+        while !cur.is_null() {
+            // SAFETY: every node is one of the live locals above, linked by `link_features2_chain`.
+            let node = unsafe { &*cur };
+            out.push(node.s_type);
+            cur = node.p_next;
+        }
+        out
+    }
+
+    #[test]
+    fn robustness2_is_chained_only_when_offered() {
+        assert_eq!(
+            chain_types(false, false),
+            vec![
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+            ]
+        );
+        assert_eq!(
+            chain_types(true, false),
+            vec![
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+            ]
+        );
+        assert_eq!(
+            chain_types(false, true),
+            vec![
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                vk::StructureType::PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+            ]
+        );
+        assert_eq!(
+            chain_types(true, true),
+            vec![
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                vk::StructureType::PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT,
+                vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+            ]
+        );
+    }
 }
