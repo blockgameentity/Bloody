@@ -21,6 +21,11 @@
 //!   bytes around them.
 //! - A demotion reads the tile back through the same merge, so the host file ends up the page.
 //!
+//! **Holds (`VICTORY_VRAM_TILES_SEAM_HOLD=1`, default off).** Marking a page drops its cooldown, so a mixed view's fallback could not hold
+//! it off the tiles: view A marked and promoted a page, view B (mixed for a CPU-hot page elsewhere) demoted it, and A marked it again,
+//! each time with a GPU wait and a readback (w249, `docs/status/vram-tiles-cooling-2026-12-24.md`). With the switch a demotion with a
+//! hold takes the mark away and the page is not marked again until the hold ends (`TileRegistry::set_seam_yields`).
+//!
 //! Lock order: tile gate -> `REG` -> `SEAMS`. `VICTORY_VRAM_TILES_SEAM_WT_MAX` caps the seam pages (4096).
 
 use std::collections::BTreeMap;
@@ -41,6 +46,11 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_TILES_SEAM_WT").is_some_and(|v| v == "1"))
 }
 
+fn hold_binds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_TILES_SEAM_HOLD").is_some_and(|v| v == "1"))
+}
+
 fn cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_SEAM_WT_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(4096))
@@ -51,6 +61,7 @@ static DIRTY: AtomicUsize = AtomicUsize::new(0);
 static VIEWS: AtomicU64 = AtomicU64::new(0);
 static MARKED: AtomicU64 = AtomicU64::new(0);
 static NO_PLAN: AtomicU64 = AtomicU64::new(0);
+static HELD_OFF: AtomicU64 = AtomicU64::new(0);
 static WRITE_FAULTS: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static FLUSH_TILES: AtomicU64 = AtomicU64::new(0);
@@ -62,7 +73,7 @@ static MERGES: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     for (n, v) in [
-        ("views_whole", &VIEWS), ("pages_marked", &MARKED), ("no_plan", &NO_PLAN), ("write_faults", &WRITE_FAULTS),
+        ("views_whole", &VIEWS), ("pages_marked", &MARKED), ("no_plan", &NO_PLAN), ("held_off", &HELD_OFF), ("write_faults", &WRITE_FAULTS),
         ("flushes", &FLUSHES), ("flush_tiles", &FLUSH_TILES), ("delta_bytes", &DELTA_BYTES), ("delta_ranges", &DELTA_RANGES),
         ("flush_skipped", &SKIPPED), ("upload_failed", &UPLOAD_FAILED), ("readback_merges", &MERGES),
     ] {
@@ -305,6 +316,12 @@ pub(super) fn cover_view(start: u64, len: u64) -> bool {
         let mut reg = REG.lock();
         if reg.seam_keys().len() + mark.len() > cap() {
             NO_PLAN.fetch_add(1, Relaxed);
+            return false;
+        }
+        reg.set_seam_yields(hold_binds());
+        let now = crate::frame::current();
+        if mark.iter().any(|&(_, key)| reg.seam_vetoed(key, now)) {
+            HELD_OFF.fetch_add(1, Relaxed);
             return false;
         }
         for &(_, key) in &mark {

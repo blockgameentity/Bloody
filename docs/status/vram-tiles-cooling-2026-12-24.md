@@ -26,6 +26,19 @@ The counts agree: `gap_refused` 11,724, `seam_no_plan` 11,736, `fallback_demote`
 not needed for it (13,358 tiles went by `mixed_hold`, 18 by `mixed`). This is read from the code and the counts, not reproduced in a test.
 To try the mode again, a fallback demotion must first unmark the page and refuse to mark it again until the hold ends.
 
+**2026-12-27: written, not loaded.** `VICTORY_VRAM_TILES_SEAM_HOLD=1` (off; needs `VICTORY_VRAM_TILES_SEAM_WT=1`) does that; the storm and its end
+are reproduced on the registry (`two_views_over_a_seam_page_stop_promoting_it_after_one_fallback`). Read `vram_tiles.seam_held_off` (refusals),
+`keep_whole.fallback_demote` (must not rise against a plain load) and `demoted_by.mixed_hold`. `SEAM_WT` itself still has no clean live run, and a seam
+page the CPU writes costs a fault per submission that writes it.
+
+## Where `cooling` stood in w435-base (read 2026-12-27)
+
+- Pages under the sampled cooling views: quarantine 2,885 MB, CPU 103 MB, banned 24 MB (`vram_tiles.cooling.page.*`, sums over census samples).
+- `lease.held_page_s`: hard 305k, plan 45k, cpu 40k: most held page-seconds are in connected groups of views that hold a page which can never be a tile.
+  Views share their edge pages and a view has one address range, so one such page keeps its whole chain on the host. Shorter holds cannot end that
+  (the simulation above); only a page that stays a tile under CPU writes (the seam mode, edge pages only: `cooling.edge_only_bytes` 652 of 2,244 MB),
+  a partial host bind (refused by this driver, G15) or a copy per view would.
+
 ## The "unsubmitted" readback skip is not safe as written
 
 It skipped a demotion's readback when `devmem::issued() == tile.born`. `note_issued` runs *after* the ring's submit returned

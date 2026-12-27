@@ -507,6 +507,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   mappings against 6.9k / 11.2k / 17.8k / 26.2k live tiles (+1.18 per tile overall, 0.6-1.7 per interval); anonymous VMAs grow
   by 1.5k only. `profile-maps.txt` (partial read) shows 3.7k `r--s` memfd VMAs, each splitting an `rw-s` view: the read-only
   `mprotect` of a tile. Imports make no VMA. A fix would be write protection that does not split (userfaultfd-wp): not tried.
+- **`VICTORY_VRAM_TILES_SEAM_HOLD=1` (2026-12-27, off, runtime, no warm, CPU-proved only, never loaded; only with `VICTORY_VRAM_TILES_SEAM_WT=1`):** a mixed view's demotion takes the seam mark off
+  the page and the hold keeps it unmarked, which ends the demote/promote storm that kept the seam mode off. Read `vram_tiles.seam_held_off`; `keep_whole.fallback_demote` must not rise.
+  What still keeps views in `cooling`: `docs/status/vram-tiles-cooling-2026-12-24.md`, last section.
 - **Tried and removed (2026-12-24): copying private detile sources to staging instead of importing them.** w253/w254: 0 copies;
   of ~13.7k offers 6,967 were already imported in part, 6,233 lay on a tile or shadow, 388 were physical pages, 68 too big.
 - **w254 (2026-12-24, all of wave 30, quiet machine): 17.5 fps, 57 ms/frame on the critical path** (w252: 13.1 fps, 76 ms, on a busier

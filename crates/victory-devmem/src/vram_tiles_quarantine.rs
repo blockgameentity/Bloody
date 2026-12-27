@@ -26,16 +26,22 @@ pub(super) struct Book {
     pages: BTreeMap<PageKey, Rec>,
     /// The earliest `until` of any record (`u64::MAX` = none), so a sweep with nothing due costs one compare.
     next: u64,
+    /// A hold binds a seam page too (`VICTORY_VRAM_TILES_SEAM_HOLD`, [`TileRegistry::set_seam_yields`]).
+    seam_yields: bool,
+    /// Pages a mixed view's hold took from the seam mode without a record above: not marked again until this frame.
+    vetoes: BTreeMap<PageKey, u64>,
 }
 
 impl<T> TileRegistry<T> {
-    /// Quarantines `keys` until `until` (seam pages and pages banned for good are left out: neither is blocked by a cooldown). A page that is
+    /// Quarantines `keys` until `until` (pages banned for good are left out, and so are seam pages unless a hold binds them,
+    /// [`Self::set_seam_yields`]: neither is otherwise blocked by a cooldown). A page that is
     /// not a tile is held now; a tile is only recorded (the caller demotes it with a hold until `until`; `tile_base` is when its ordinary hold
     /// would have ended). New pages past `max_pages` are skipped. Returns the pages newly quarantined or quarantined for longer.
     pub fn quarantine_pages(&mut self, keys: &[PageKey], until: u64, tile_base: u64, now: u64, max_pages: usize) -> usize {
         let mut added = 0;
         for &key in keys {
-            if self.seam_keys.contains(&key) || self.host_pages.contains(&key) {
+            let seam = self.seam_keys.contains(&key);
+            if seam && !self.quarantine.seam_yields || self.host_pages.contains(&key) {
                 continue;
             }
             let live = self.quarantine.pages.get(&key).is_some_and(|r| r.until > now);
@@ -43,6 +49,10 @@ impl<T> TileRegistry<T> {
                 continue;
             }
             let tile = self.tiles.contains_key(&key);
+            // A live seam tile keeps its mark until it is demoted: CPU bytes not uploaded yet must not be punched away.
+            if seam && !tile {
+                self.seam_keys.remove(&key);
+            }
             let base = if tile { tile_base } else { self.host_cooldowns.get(&key).map_or(0, |&(u, _)| u) };
             if !tile {
                 self.hold_pages(&[key], until);
@@ -60,6 +70,30 @@ impl<T> TileRegistry<T> {
             self.quarantine.next = self.quarantine.next.min(until);
         }
         added
+    }
+
+    /// A mixed view's hold binds a seam page too, and no page it holds is marked again until it ends. Without this the seam mode
+    /// marks the page a demotion just held (dropping the hold) and the two views over it demote each other for ever (w249).
+    pub fn set_seam_yields(&mut self, on: bool) {
+        self.quarantine.seam_yields = on;
+    }
+
+    /// Whether a hold keeps `key` from becoming a seam page at `now` (only with [`Self::set_seam_yields`]).
+    pub fn seam_vetoed(&self, key: PageKey, now: u64) -> bool {
+        self.quarantine.seam_yields
+            && (self.is_quarantined(key, now) || self.quarantine.vetoes.get(&key).is_some_and(|&u| now < u))
+    }
+
+    /// A tile went home with a mixed view's hold until `until`: it gives its seam mark up.
+    pub(super) fn yield_seam(&mut self, key: PageKey, until: u64) {
+        if !self.quarantine.seam_yields {
+            return;
+        }
+        self.seam_keys.remove(&key);
+        // A record lasting as long already says so, and is the better one: it is shortened when its views are gone.
+        if self.quarantine.pages.get(&key).is_none_or(|r| r.until < until) {
+            self.quarantine.vetoes.insert(key, until);
+        }
     }
 
     /// Whether `key` is in a quarantine at `now`.
@@ -111,6 +145,9 @@ impl<T> TileRegistry<T> {
 
     /// Forgets the quarantines that ended by `now`; returns how many.
     pub fn sweep_quarantine(&mut self, now: u64) -> usize {
+        if !self.quarantine.vetoes.is_empty() {
+            self.quarantine.vetoes.retain(|_, &mut u| now < u);
+        }
         if now < self.quarantine.next {
             return 0;
         }
@@ -128,7 +165,7 @@ impl<T> TileRegistry<T> {
 
 impl Book {
     pub(super) fn new() -> Self {
-        Self { pages: BTreeMap::new(), next: u64::MAX }
+        Self { pages: BTreeMap::new(), next: u64::MAX, seam_yields: false, vetoes: BTreeMap::new() }
     }
 }
 
@@ -233,5 +270,82 @@ mod tests {
         assert!(r.is_host_or_cooling((1, 3), 1999) && r.is_host_or_cooling((1, 4), 1999));
         r.mark_host((1, 5));
         assert_eq!(r.own_cooldown((1, 5), 20), u64::MAX, "banned");
+    }
+
+    /// The seam mode's mark on a page, then the fallback of another view over it: without the yield the hold does not bind.
+    #[test]
+    fn a_hold_binds_a_seam_page_only_when_seam_pages_yield() {
+        for yields in [false, true] {
+            let mut r = reg();
+            r.set_seam_yields(yields);
+            r.mark_seam((1, 1));
+            r.insert_tile((1, 1), 0, &[P], false);
+            r.demote_page_hold((1, 1), 500).unwrap();
+            assert_eq!(r.is_host_or_cooling((1, 1), 100), yields);
+            assert_eq!(r.is_seam((1, 1)), !yields);
+            assert_eq!(r.seam_vetoed((1, 1), 499), yields, "no quarantine book entry: the veto remembers the hold");
+            assert!(!r.seam_vetoed((1, 1), 500), "the hold is over");
+        }
+    }
+
+    /// w249's storm: view A marks the shared page, view B (with a CPU-hot page elsewhere) falls back and demotes it, again and again.
+    #[test]
+    fn two_views_over_a_seam_page_stop_promoting_it_after_one_fallback() {
+        let promotions = |yields: bool| {
+            let mut r = reg();
+            r.set_seam_yields(yields);
+            let (page, mut made) = ((1, 7), 0);
+            for now in 0..100u64 {
+                // A: `seam::cover_view`.
+                if !r.seam_vetoed(page, now) {
+                    r.mark_seam(page);
+                    if !r.is_host_or_cooling(page, now) && r.get(page).is_none() {
+                        r.insert_tile(page, 0, &[7 * P], false);
+                        made += 1;
+                    }
+                }
+                // B: `keep_whole`'s fallback, as `mixedq::record` then the demotion.
+                if r.get(page).is_some() {
+                    r.quarantine_pages(&[page], now + 600, now, now, 64);
+                    r.demote_page_hold(page, now + 600);
+                }
+            }
+            made
+        };
+        assert_eq!(promotions(false), 100, "a promotion and a demotion every frame");
+        assert_eq!(promotions(true), 1);
+    }
+
+    #[test]
+    fn a_live_seam_tile_keeps_its_mark_until_demoted_and_a_shortened_hold_releases_the_veto() {
+        let mut r = reg();
+        r.set_seam_yields(true);
+        r.mark_seam((1, 1));
+        r.mark_seam((1, 2));
+        r.insert_tile((1, 1), 0, &[P], false);
+        assert_eq!(r.quarantine_pages(&[(1, 1), (1, 2)], 500, 10, 10, 64), 2);
+        assert!(r.is_seam((1, 1)), "still a tile: its CPU bytes may not be in VRAM yet");
+        assert!(!r.is_seam((1, 2)) && r.is_host_or_cooling((1, 2), 499), "not a tile: unmarked and held");
+        r.demote_page_hold((1, 1), 500).unwrap();
+        assert!(!r.is_seam((1, 1)) && r.seam_vetoed((1, 1), 100) && r.seam_vetoed((1, 2), 100));
+        // The views they were held for are gone (`vram_tiles_lease.rs`).
+        r.shorten_quarantine((1, 1), 0, 100);
+        r.shorten_quarantine((1, 2), 0, 100);
+        assert!(!r.seam_vetoed((1, 1), 100) && !r.seam_vetoed((1, 2), 100));
+        assert!(!r.is_host_or_cooling((1, 1), 100) && !r.is_host_or_cooling((1, 2), 100));
+    }
+
+    #[test]
+    fn a_page_over_the_quarantine_cap_is_still_vetoed_after_its_demotion_and_a_sweep_forgets_it() {
+        let mut r = reg();
+        r.set_seam_yields(true);
+        r.mark_seam((1, 1));
+        r.insert_tile((1, 1), 0, &[P], false);
+        assert_eq!(r.quarantine_pages(&[(1, 1)], 500, 10, 10, 0), 0);
+        r.demote_page_hold((1, 1), 500).unwrap();
+        assert!(r.seam_vetoed((1, 1), 100) && !r.is_quarantined((1, 1), 100));
+        r.quarantine_pages(&[(1, 9)], 50, 0, 10, 64);
+        r.sweep_quarantine(500);
+        assert!(r.quarantine.vetoes.is_empty());
     }
 }

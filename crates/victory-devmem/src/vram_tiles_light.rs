@@ -119,6 +119,7 @@ impl<T> TileRegistry<T> {
         let out = self.demote_page(key, false, false)?;
         let (old_until, strike) = self.host_cooldowns.get(&key).copied().unwrap_or((0, 0));
         let until = until.max(old_until);
+        self.yield_seam(key, until);
         self.host_cooldowns.insert(key, (until, strike));
         self.next_cooldown_frame = self.next_cooldown_frame.min(until);
         Some(out)
