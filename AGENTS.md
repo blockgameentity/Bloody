@@ -624,6 +624,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **Draws inside a pass overlap; the first draw behind a pass open pays its whole latency (2026-12-26, read from the w336 marks).** 40-60 us for a shadow or G-buffer pass's first
   bind, 0 for 63-85 % of the later ones. `VICTORY_MERGE_HELD_BARRIER=1` (off, runtime, no warm, never run on a device) keeps a pass open when the title binds the same views again with only a
   depth -> depth barrier between: 13 of 28 shadow passes of one w301 frame are candidates. Read `barrier_same_target_merged_held`. Gate G33 (never run yet) prices each separator between two mesh draws.
+- **Tighter indirect-clamp tracking (`VICTORY_CLAMP_PRE_TIGHT=1`, off by default, runtime, no warm, CPU-proved only, never loaded).** Feeds `copy_memory::record_run`'s post-run `ALL_TRANSFER -> gpu`
+  barrier back to `indirect_clamp::ahead` from `flush_copies`, stops dirtying `Ahead::since` on commands that write no title buffer (image copies/clears, pass edges, non-copy queries), and lets
+  `hoist::merge` and `dedup` cross `CopyBufferToImage`/`CopyImage`/`ClearColorImage`/`BeginRendering`. Read `indirect.clamp_pre_tight_{elided,copy_noted,skipped,merged}`. Safe alongside `VICTORY_INDIRECT_READ_EXACT`, `VICTORY_BARRIER_SYNC_NONE`, and `VICTORY_MERGE_HELD_BARRIER`.
 - **How much could overlap (2026-12-25): at most ~2.4 ms by perfect reordering; a chain of 13-20 ms of dependent jobs remains, so jobs on it must get cheaper.** `VICTORY_FRAME_JOBS=1` with
   `--frame-dump` writes every job of the frame with its buffers and images (`frame-jobs.txt`). `docs/status/overlap-bound-2026-12-25.md`.
 - **Timestamped runs before w302 carry ~1.5 ms a frame of GPU gaps that were the measurement** (8,192 queries cleared per command buffer, gate G28); fixed: gaps inside a submission 9.2 -> 2.0 us.

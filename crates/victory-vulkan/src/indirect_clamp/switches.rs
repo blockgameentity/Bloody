@@ -73,3 +73,24 @@ pub(crate) fn dedup() -> bool {
     read(&ON, "VICTORY_CLAMP_DEDUP")
 }
 
+fn read_off(slot: &AtomicU8, name: &str) -> bool {
+    match slot.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let on = std::env::var(name).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+            slot.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+/// `VICTORY_CLAMP_PRE_TIGHT`: tighten clamp tracking by ignoring commands that write no buffer
+/// memory, feeding `CopyMemory`'s post-run barrier back to `Ahead`, and allowing `hoist::merge`
+/// and `dedup` across image-only copies/clears and `BeginRendering` (default off, `=1` enables).
+pub(crate) fn pre_tight() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    read_off(&ON, "VICTORY_CLAMP_PRE_TIGHT")
+}
+
+

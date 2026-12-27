@@ -135,6 +135,7 @@ impl<'p> Replay<'p> {
         super::log::SKIPPED_NULL.fetch_add(u64::from(plan.skipped_null), Relaxed);
         super::log::JOINED.fetch_add(u64::from(plan.joined), Relaxed);
         super::log::DEEP_SPARED.fetch_add(u64::from(plan.deep_spared), Relaxed);
+        super::log::PRE_TIGHT_MERGED.fetch_add(u64::from(plan.tight_merged), Relaxed);
         Replay {
             plan,
             bases: if plan.batches.is_empty() { Vec::new() } else { vec![None; plan.batches.len()] },
@@ -185,6 +186,14 @@ impl<'p> Replay<'p> {
     pub fn note_recorded(&mut self, barriers: &[Barrier]) {
         if self.scope_enabled && !self.plan.batches.is_empty() && crate::bisect::barriers_enabled() {
             barriers.iter().for_each(|b| self.ahead.barrier(b));
+        }
+    }
+
+    /// Notes `copy_memory::record_run`'s post-run barrier (`ALL_TRANSFER -> gpu`).
+    #[inline]
+    pub fn note_copy_post(&mut self) {
+        if self.scope_enabled && !self.plan.batches.is_empty() && crate::bisect::barriers_enabled() {
+            self.ahead.copy_post();
         }
     }
 

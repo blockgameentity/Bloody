@@ -309,6 +309,8 @@ pub struct Plan {
     pub joined: u32,
     /// Clamp passes not needed because a writer's deep table slots were proved ([`precise::Writers::spared`]).
     pub deep_spared: u32,
+    /// Extra anchor merges enabled by `VICTORY_CLAMP_PRE_TIGHT=1`.
+    pub tight_merged: u32,
 }
 
 impl Plan {

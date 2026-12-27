@@ -297,6 +297,11 @@ impl Cache {
             | Command::BindDescriptorSets { .. }
             | Command::PushDescriptorBuffer { .. }
             | Command::PushConstants { .. } => {}
+            Command::CopyBufferToImage { .. }
+            | Command::CopyImage { .. }
+            | Command::ClearColorImage { .. }
+            | Command::BeginRendering { .. }
+                if super::switches::pre_tight() => {}
             c if crate::stream_opt::is_pure_state(c) => {}
             _ => {
                 self.clear();
