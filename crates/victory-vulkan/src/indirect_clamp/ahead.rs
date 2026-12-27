@@ -33,17 +33,55 @@ pub(crate) struct Ahead {
     null: Null,
     once: bool,
     ranges: bool,
+    tight: bool,
+    /// Tracks what `since` would hold without `tight`, solely to count exact drains saved.
+    shadow_since: Since,
 }
+
+/// Commands that never write title buffer memory (image-only ops, pass edges, non-copy queries).
+/// `CopyDepthFromImage`'s `Stencil8` mode bounces through a private internal staging buffer
+/// bracketed by its own `BufferMemoryBarrier2`s, never a title buffer.
+pub(crate) fn no_buffer_write(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::BeginTarget { .. }
+            | Command::BeginRendering { .. }
+            | Command::EndRendering
+            | Command::ClearTarget { .. }
+            | Command::CopyImageRegion(_)
+            | Command::CopyDepthFromImage(_)
+            | Command::CopyBufferToImage { .. }
+            | Command::CopyImage { .. }
+            | Command::ClearColorImage { .. }
+            | Command::BeginQuery { .. }
+            | Command::EndQuery { .. }
+            | Command::ResetQueries { .. }
+            | Command::WriteTimestamp { .. }
+    )
+}
+
+/// Strict subset of `copy_memory::record_run`'s post-run barrier (`ALL_TRANSFER -> gpu`).
+pub(crate) const COPY_POST: Barrier = Barrier::MemoryScoped {
+    src_stage: S::ALL_TRANSFER,
+    dst_stage: S::COMPUTE_SHADER,
+    src_access: A::TRANSFER_WRITE,
+    dst_access: A::from_raw(A::MEMORY_READ.as_raw() | A::MEMORY_WRITE.as_raw()),
+};
 
 impl Ahead {
     /// Nothing is known: earlier submissions may be running.
     pub fn new() -> Ahead {
-        Ahead::with(switches::pre_once(), switches::pre_ranges())
+        Ahead::with_tight(switches::pre_once(), switches::pre_ranges(), switches::pre_tight())
     }
 
     pub fn with(once: bool, ranges: bool) -> Ahead {
+        Ahead::with_tight(once, ranges, false)
+    }
+
+    pub fn with_tight(once: bool, ranges: bool, tight: bool) -> Ahead {
+        let since = Since::new();
         Ahead {
-            since: Since::new(),
+            since,
             ranged: Writers::default(),
             hint: None,
             pipeline: 0,
@@ -53,6 +91,8 @@ impl Ahead {
             null: Null::default(),
             once,
             ranges,
+            tight,
+            shadow_since: since,
         }
     }
 
@@ -61,15 +101,34 @@ impl Ahead {
         for step in steps {
             match step {
                 Step::Barrier(b) => self.barrier(b),
-                Step::Work(cols) => self.since.add(writers(columns::stages_of(*cols))),
+                Step::Work(cols) => {
+                    let s = writers(columns::stages_of(*cols));
+                    self.since.add(s);
+                    if self.tight {
+                        self.shadow_since.add(s);
+                    }
+                }
             }
         }
+    }
+
+    #[inline]
+    fn fallback_work(&mut self, command: &Command) {
+        if self.tight {
+            if no_buffer_write(command) {
+                super::log::PRE_TIGHT_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.shadow_since.work(command);
+                return;
+            }
+            self.shadow_since.work(command);
+        }
+        self.since.work(command);
     }
 
     /// A command was recorded.
     pub fn work(&mut self, command: &Command) {
         if !self.ranges {
-            return self.since.work(command);
+            return self.fallback_work(command);
         }
         self.null.note(command);
         match command {
@@ -96,7 +155,12 @@ impl Ahead {
                     Some(WriteSet::Known(_) | WriteSet::Heap(_) | WriteSet::Deep(_)) => {
                         self.ranged.note(may, hint.as_ref());
                     }
-                    _ if may => self.since.work(command),
+                    _ if may => {
+                        self.since.work(command);
+                        if self.tight {
+                            self.shadow_since.work(command);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -113,15 +177,18 @@ impl Ahead {
                 };
                 if may {
                     self.since.work(c);
+                    if self.tight {
+                        self.shadow_since.work(c);
+                    }
                 }
             }
-            _ => self.since.work(command),
+            _ => self.fallback_work(command),
         }
     }
 
     pub fn work_with(&mut self, command: &Command, may_write: &dyn Fn(u64) -> bool) {
         if !self.ranges {
-            return self.since.work(command);
+            return self.fallback_work(command);
         }
         self.null.note(command);
         match command {
@@ -141,7 +208,12 @@ impl Ahead {
                     Some(WriteSet::Known(_) | WriteSet::Heap(_) | WriteSet::Deep(_)) => {
                         self.ranged.note(may_write(self.pipeline), hint.as_ref());
                     }
-                    _ if may_write(self.pipeline) => self.since.work(command),
+                    _ if may_write(self.pipeline) => {
+                        self.since.work(command);
+                        if self.tight {
+                            self.shadow_since.work(command);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -150,20 +222,38 @@ impl Ahead {
                     return;
                 }
                 self.since.work(c);
+                if self.tight {
+                    self.shadow_since.work(c);
+                }
             }
-            _ => self.since.work(command),
+            _ => self.fallback_work(command),
         }
     }
 
     /// A barrier with this effect was recorded.
     pub fn barrier(&mut self, barrier: &Barrier) {
         self.since.barrier(barrier);
+        if self.tight {
+            self.shadow_since.barrier(barrier);
+        }
         if !self.ranged.is_empty() && covers_clamp_read(barrier) {
             let mut compute = Since::only(S::COMPUTE_SHADER);
             compute.barrier(barrier);
             if compute.stages().is_empty() {
                 self.ranged.clear();
             }
+        }
+    }
+
+    /// `copy_memory::record_run` just recorded its post-run barrier (`ALL_TRANSFER -> gpu`).
+    pub fn copy_post(&mut self) {
+        if !self.tight {
+            return;
+        }
+        let before = self.since.stages();
+        self.since.barrier(&COPY_POST);
+        if self.since.stages() != before {
+            super::log::PRE_TIGHT_COPY_NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -178,7 +268,7 @@ impl Ahead {
         if !written && !self.ranged.is_empty() {
             super::log::PRE_RANGE_FREE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let pre = if wrapped {
+        let maybe_pre = if wrapped {
             self.since.barrier_for_batch(true)
         } else {
             let mut since = self.since;
@@ -186,11 +276,23 @@ impl Ahead {
                 since.add(S::COMPUTE_SHADER);
             }
             since.barrier_for_batch(false)
-        }?;
+        };
+        let Some(pre) = maybe_pre else {
+            if self.tight && !self.shadow_since.stages().is_empty() {
+                super::log::PRE_TIGHT_ELIDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.once {
+                    self.shadow_since = Since::only(S::empty());
+                }
+            }
+            return None;
+        };
         if self.once {
             let compute = matches!(pre, Barrier::MemoryScoped { src_stage, .. }
                 if src_stage.intersects(S::COMPUTE_SHADER | S::ALL_COMMANDS));
             self.since = Since::only(S::empty());
+            if self.tight {
+                self.shadow_since = Since::only(S::empty());
+            }
             if compute {
                 self.ranged.clear();
             }

@@ -45,6 +45,14 @@ pub(super) static POST_SHARED: AtomicU64 = AtomicU64::new(0);
 /// Batches that did not wait for compute work whose write ranges miss their records
 /// ([`super::switches::pre_ranges`]).
 pub(super) static PRE_RANGE_FREE: AtomicU64 = AtomicU64::new(0);
+/// Clamp `pre` barriers turned into `None` by `VICTORY_CLAMP_PRE_TIGHT=1`.
+pub(super) static PRE_TIGHT_ELIDED: AtomicU64 = AtomicU64::new(0);
+/// `CopyMemory` post-run barriers fed back to `Ahead` that cleared `TRANSFER` bits.
+pub(super) static PRE_TIGHT_COPY_NOTED: AtomicU64 = AtomicU64::new(0);
+/// No-buffer-write commands skipped by `Ahead` under `VICTORY_CLAMP_PRE_TIGHT=1`.
+pub(super) static PRE_TIGHT_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Extra anchor merges enabled by `VICTORY_CLAMP_PRE_TIGHT=1` (each saves 1 dispatch + 2 barriers).
+pub(super) static PRE_TIGHT_MERGED: AtomicU64 = AtomicU64::new(0);
 static LOGGED: AtomicU64 = AtomicU64::new(0);
 static LOGGED_DRAW: AtomicU64 = AtomicU64::new(0);
 
@@ -75,6 +83,10 @@ pub fn fields() -> Vec<(&'static str, u64)> {
         ("indirect.clamp_pre_shared", PRE_SHARED.load(Relaxed)),
         ("indirect.clamp_post_shared", POST_SHARED.load(Relaxed)),
         ("indirect.clamp_pre_range_free", PRE_RANGE_FREE.load(Relaxed)),
+        ("indirect.clamp_pre_tight_elided", PRE_TIGHT_ELIDED.load(Relaxed)),
+        ("indirect.clamp_pre_tight_copy_noted", PRE_TIGHT_COPY_NOTED.load(Relaxed)),
+        ("indirect.clamp_pre_tight_skipped", PRE_TIGHT_SKIPPED.load(Relaxed)),
+        ("indirect.clamp_pre_tight_merged", PRE_TIGHT_MERGED.load(Relaxed)),
     ]
 }
 

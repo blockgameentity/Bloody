@@ -721,14 +721,19 @@ impl Stream {
                             pending: &mut crate::stream_opt::PendingBarriers,
                             dirty: &mut crate::stream_opt::WorkStages,
                             domains: &mut crate::title_barrier::narrow::DomainState,
-                            ledger: &mut crate::title_barrier::ledger::Ledger| {
+                            ledger: &mut crate::title_barrier::ledger::Ledger,
+                            clamp: &mut crate::indirect_clamp::gpu::Replay<'_>| {
             if !run.is_empty() {
                 pending.flush(commands);
                 ledger.flush();
-                if !commands.pass_is_open() && run.iter().any(|c| c.size != 0) {
+                let emitted = !commands.pass_is_open() && run.iter().any(|c| c.size != 0);
+                if emitted {
                     ledger.copies();
                 }
                 crate::copy_memory::record_run(commands, run);
+                if emitted {
+                    clamp.note_copy_post();
+                }
                 run.clear();
                 *dirty = dirty.union(crate::stream_opt::WorkStages::TRANSFER);
                 domains.note_stages(crate::stream_opt::WorkStages::TRANSFER);
@@ -796,7 +801,7 @@ impl Stream {
                             pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                         }
                         reopen_pending = last_begin;
-                        flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                        flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
                         crate::stream_clear::clear_outside_pass(
                             commands, *image, *format, *value, area, &mut open, &mut pending, coalesce,
                         );
@@ -808,7 +813,7 @@ impl Stream {
                     && crate::stream_clear::begin_holds(begin, *image, area, *value)
                 {
                     reopen_pending = None;
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
                     if let Some(b) =
                         indirect_exact.before_pass(&self.commands, command_index, &[], false, &mut ledger)
                     {
@@ -852,7 +857,7 @@ impl Stream {
                     dirty = dirty.union(crate::stream_opt::WorkStages::GRAPHICS);
                     domains.note_stages(crate::stream_opt::WorkStages::GRAPHICS);
                 } else {
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
                     crate::stream_clear::clear_outside_pass(
                         commands, *image, *format, *value, area, &mut open, &mut pending, coalesce,
                     );
@@ -872,7 +877,7 @@ impl Stream {
                 if kinds && let Some(t) = timing.as_deref_mut() {
                     t.mark(commands.raw(), crate::mark_kinds::COPY_RUN);
                 }
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
             }
             if let Command::Barrier(barriers) = command {
                 use crate::title_barrier::{NarrowCtx, has_draw_after_in_pass, is_noop_barrier, is_trailing_in_pass, kept, narrowed_full_cow};
@@ -909,7 +914,7 @@ impl Stream {
                         pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                     }
                     reopen_pending = last_begin;
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
                 }
                 let narrowed = narrowed_full_cow(
                     &barriers,
@@ -980,7 +985,7 @@ impl Stream {
                     }
                     reopen_pending = last_begin;
                 }
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
                 if !clamp.shares() {
                     pending.flush(commands);
                 }
@@ -1029,7 +1034,7 @@ impl Stream {
                         pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                     }
                     reopen_pending = last_begin;
-                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                    flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
                 }
                 if kinds && !pending.is_empty() && let Some(t) = timing.as_deref_mut() {
                     t.mark(commands.raw(), crate::mark_kinds::BARRIER);
@@ -1127,7 +1132,7 @@ impl Stream {
                 if !deferred_pass_barriers.is_empty() {
                     pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
                 }
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
                 // Only an `UNDEFINED` depth clear reads it: a pass with no depth is not scanned.
                 let pass_cmp = matches!(command, Command::BeginTarget { depth: Some(_), .. })
                     .then(|| pass_depth_compare(&self.commands, command_index))
@@ -1325,7 +1330,7 @@ impl Stream {
                 && !commands.pass_is_open()
                 && let Some(begin) = reopen_pending.take()
             {
-                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+                flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
                 if let Some(b) = indirect_exact.before_pass(
                     &self.commands,
                     command_index,
@@ -1502,7 +1507,7 @@ impl Stream {
             pending.push(commands, std::mem::take(&mut deferred_pass_barriers), coalesce);
         }
         if !run.is_empty() {
-            flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger);
+            flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
         }
         if let Some(b) = indirect_exact.at_end() {
             pending.push_slice(commands, &[b], coalesce);

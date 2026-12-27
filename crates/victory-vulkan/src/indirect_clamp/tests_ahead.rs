@@ -161,3 +161,138 @@ fn a_read_only_graphics_draw_needs_no_clamp_pre_drain() {
     assert!(b.drain(Some(&[record(0x100)]), false).is_some());
 }
 
+#[test]
+fn pre_tight_skips_image_and_query_ops_but_keeps_buffer_writes() {
+    let img = vk::Image::from_raw(11);
+    let img2 = vk::Image::from_raw(12);
+    let buf = vk::Buffer::from_raw(13);
+    let pool = vk::QueryPool::from_raw(14);
+    let no_write = [
+        Command::BeginTarget { color: Vec::new(), depth: None, extent: vk::Extent2D { width: 1, height: 1 }, clear: [0.0; 4] },
+        Command::BeginRendering { color: Vec::new(), depth: None, extent: vk::Extent2D { width: 1, height: 1 }, clears: Vec::new() },
+        Command::EndRendering,
+        Command::ClearTarget { image: img, format: vk::Format::R8G8B8A8_UNORM, value: crate::target_layout::ClearValue::Color([0.0; 4]), area: None },
+        Command::CopyImageRegion(crate::copy_region::ImageRegion {
+            from: img, to: img2,
+            from_format: vk::Format::R8G8B8A8_UNORM, to_format: vk::Format::R8G8B8A8_UNORM,
+            from_sub: (0, 0), to_sub: (0, 0), from_offset: (0, 0), to_offset: (0, 0), extent: (4, 4),
+        }),
+        Command::CopyDepthFromImage(crate::depth_copy::DepthCopy {
+            src_image: img, src_view: vk::ImageView::from_raw(1), src_format: vk::Format::D32_SFLOAT,
+            dst_image: img2, dst_view: vk::ImageView::from_raw(2), dst_format: vk::Format::D32_SFLOAT,
+            src_offset: (0, 0), dst_offset: (0, 0), extent: (4, 4), mode: crate::depth_copy::DepthCopyMode::Float,
+        }),
+        Command::CopyBufferToImage { src: buf, src_offset: 0, image: img, extent: vk::Extent2D { width: 4, height: 4 } },
+        Command::CopyImage { from: img, to: img2, extent: vk::Extent2D { width: 4, height: 4 } },
+        Command::ClearColorImage { image: img, layout: vk::ImageLayout::GENERAL, color: [0.0; 4] },
+        Command::BeginQuery { pool, index: 0, precise: false },
+        Command::EndQuery { pool, index: 0 },
+        Command::ResetQueries { pool, first: 0, count: 1 },
+        Command::WriteTimestamp { pool, index: 0 },
+    ];
+    for cmd in &no_write {
+        let mut tight = Ahead::with_tight(true, true, true);
+        tight.drain(None, false);
+        assert_eq!(waits(&mut tight, std::slice::from_ref(cmd), &[record(0x100)]), None, "{cmd:?} must not drain with tight");
+
+        let mut plain = Ahead::with_tight(true, true, false);
+        plain.drain(None, false);
+        assert!(waits(&mut plain, std::slice::from_ref(cmd), &[record(0x100)]).is_some(), "{cmd:?} drains without tight");
+    }
+
+    let must_drain = [
+        Command::CopyBuffer { src: buf, src_offset: 0, dst: buf, dst_offset: 16, size: 16 },
+        Command::CopyMemory(crate::copy_memory::MemoryCopy { src: buf, src_offset: 0, dst: buf, dst_offset: 16, size: 16, note: 0 }),
+        Command::CopyImageToBuffer(crate::copy_memory::ImageToBuffer::rect(img, vk::Format::R8G8B8A8_UNORM, (4, 4), buf, 0)),
+        Command::CopyQueryResults { pool, first: 0, count: 1, buffer: buf, offset: 0, stride: 8 },
+        Command::BeginConditional { buffer: buf, offset: 0, inverted: false },
+        Command::EndConditional,
+    ];
+    for cmd in &must_drain {
+        let mut tight = Ahead::with_tight(true, true, true);
+        tight.drain(None, false);
+        assert!(waits(&mut tight, std::slice::from_ref(cmd), &[record(0x100)]).is_some(), "{cmd:?} must still drain with tight");
+    }
+}
+
+#[test]
+fn pre_tight_copy_post_clears_transfer_only() {
+    let buf = vk::Buffer::from_raw(13);
+    let copy_mem = Command::CopyMemory(crate::copy_memory::MemoryCopy {
+        src: buf, src_offset: 0, dst: buf, dst_offset: 16, size: 16, note: 0,
+    });
+
+    // CopyMemory followed by copy_post leaves nothing dirty in tight mode.
+    let mut tight = Ahead::with_tight(true, true, true);
+    tight.drain(None, false);
+    tight.work_with(&copy_mem, &|_| true);
+    tight.copy_post();
+    assert_eq!(tight.drain(Some(&[record(0x100)]), false), None);
+
+    // Without tight, copy_post is a no-op so TRANSFER remains dirty.
+    let mut plain = Ahead::with_tight(true, true, false);
+    plain.drain(None, false);
+    plain.work_with(&copy_mem, &|_| true);
+    plain.copy_post();
+    assert_eq!(waits(&mut plain, &[], &[record(0x100)]), Some(S::ALL_TRANSFER));
+
+    // copy_post must NOT clear dirty compute or graphics stages.
+    let mut mixed = Ahead::with_tight(true, true, true);
+    mixed.drain(None, false);
+    mixed.work_with(&DIRECT, &|_| true);
+    mixed.work_with(&copy_mem, &|_| true);
+    mixed.copy_post();
+    assert_eq!(waits(&mut mixed, &[], &[record(0x100)]), Some(S::COMPUTE_SHADER));
+}
+
+#[test]
+fn pre_tight_merge_crosses_image_ops_and_stops_at_buffer_writes() {
+    let img = vk::Image::from_raw(11);
+    let img2 = vk::Image::from_raw(12);
+    let buf = vk::Buffer::from_raw(13);
+    let pool = vk::QueryPool::from_raw(14);
+    let mesh = Command::DrawMeshTasksIndirect { buffer: vk::Buffer::from_raw(7), offset: 0, count: 1 };
+    let begin = Command::BeginTarget { color: Vec::new(), depth: None, extent: vk::Extent2D { width: 1, height: 1 }, clear: [0.0; 4] };
+    let bind_c = Command::BindPipeline {
+        point: vk::PipelineBindPoint::COMPUTE,
+        pipeline: vk::Pipeline::from_raw(10),
+        layout: vk::PipelineLayout::null(),
+    };
+
+    let merge_across = [
+        Command::CopyBufferToImage { src: buf, src_offset: 0, image: img, extent: vk::Extent2D { width: 4, height: 4 } },
+        Command::CopyImage { from: img, to: img2, extent: vk::Extent2D { width: 4, height: 4 } },
+        Command::ClearColorImage { image: img, layout: vk::ImageLayout::GENERAL, color: [0.0; 4] },
+        Command::BeginRendering { color: Vec::new(), depth: None, extent: vk::Extent2D { width: 1, height: 1 }, clears: Vec::new() },
+    ];
+    for between in merge_across {
+        let cmds = [bind_c.clone(), hint(&[], false, Some((0x100, 12))), ind(0), between, begin.clone(), mesh.clone()];
+        let mut plain = crate::indirect_clamp::plan_unhoisted(&cmds, Barriers::Precise);
+        super::hoist::apply(&mut plain, &cmds);
+        super::hoist::merge_with(&mut plain, &cmds, Barriers::Precise, &|_| false, true, false);
+        assert_ne!(plain.batches[0].start, plain.batches[1].start, "plain must not merge");
+        assert_eq!(plain.tight_merged, 0);
+
+        let mut tight = crate::indirect_clamp::plan_unhoisted(&cmds, Barriers::Precise);
+        super::hoist::apply(&mut tight, &cmds);
+        super::hoist::merge_with(&mut tight, &cmds, Barriers::Precise, &|_| false, true, true);
+        assert_eq!(tight.batches[0].start, tight.batches[1].start, "tight merges across image/pass op");
+        assert_eq!(tight.tight_merged, 1);
+    }
+
+    let walls = [
+        Command::CopyMemory(crate::copy_memory::MemoryCopy { src: buf, src_offset: 0, dst: buf, dst_offset: 16, size: 16, note: 0 }),
+        Command::CopyImageToBuffer(crate::copy_memory::ImageToBuffer::rect(img, vk::Format::R8G8B8A8_UNORM, (4, 4), buf, 0)),
+        Command::CopyQueryResults { pool, first: 0, count: 1, buffer: buf, offset: 0, stride: 8 },
+    ];
+    for wall in walls {
+        let cmds = [bind_c.clone(), hint(&[], false, Some((0x100, 12))), ind(0), wall, begin.clone(), mesh.clone()];
+        let mut tight = crate::indirect_clamp::plan_unhoisted(&cmds, Barriers::Precise);
+        super::hoist::apply(&mut tight, &cmds);
+        super::hoist::merge_with(&mut tight, &cmds, Barriers::Precise, &|_| false, true, true);
+        assert_ne!(tight.batches[0].start, tight.batches[1].start, "tight must stop at buffer writer");
+        assert_eq!(tight.tight_merged, 0);
+    }
+}
+
+

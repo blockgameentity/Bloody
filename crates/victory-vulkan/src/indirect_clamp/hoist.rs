@@ -94,6 +94,17 @@ pub(crate) fn merge(
     may_write: &dyn Fn(u64) -> bool,
     through_null: bool,
 ) {
+    merge_with(plan, commands, mode, may_write, through_null, super::switches::pre_tight());
+}
+
+pub(crate) fn merge_with(
+    plan: &mut Plan,
+    commands: &[Command],
+    mode: super::Barriers,
+    may_write: &dyn Fn(u64) -> bool,
+    through_null: bool,
+    tight: bool,
+) {
     if plan.batches.len() < 2 {
         return;
     }
@@ -106,6 +117,7 @@ pub(crate) fn merge(
     let mut in_conditional = false;
     let mut anchor: Option<usize> = None;
     let mut anchor_bytes = 0u64;
+    let mut saw_tight = false;
     let mut wr = super::precise::Writers::default();
     let mut gfx_cache = (0u64, true);
 
@@ -141,6 +153,10 @@ pub(crate) fn merge(
                 });
                 if !merged.is_empty() {
                     plan.joined += merged.len() as u32;
+                    if saw_tight {
+                        plan.tight_merged += 1;
+                        saw_tight = false;
+                    }
                     let in_uav = merged.iter().flat_map(|&b| plan.batches[b].records.iter().flatten()).find(|r| r.in_uav).copied();
                     plan.deep_spared += u32::from(wr.spared(in_uav.as_ref()));
                     let entry = plan.at.entry(a).or_default();
@@ -153,6 +169,7 @@ pub(crate) fn merge(
             if !here.is_empty() {
                 anchor = Some(i);
                 anchor_bytes = here.iter().map(|&b| plan.batches[b].bytes).sum();
+                saw_tight = false;
                 wr.clear();
                 plan.at.insert(i, here);
             }
@@ -170,12 +187,14 @@ pub(crate) fn merge(
             Command::BeginConditional { .. } => {
                 in_conditional = true;
                 anchor = None;
+                saw_tight = false;
                 wr.clear();
                 hint = None;
             }
             Command::EndConditional => {
                 in_conditional = false;
                 anchor = None;
+                saw_tight = false;
                 wr.clear();
                 hint = None;
             }
@@ -198,6 +217,7 @@ pub(crate) fn merge(
                         wr.note(true, h);
                     } else {
                         anchor = None;
+                        saw_tight = false;
                         wr.clear();
                     }
                 }
@@ -216,6 +236,7 @@ pub(crate) fn merge(
                     };
                     if may {
                         anchor = None;
+                        saw_tight = false;
                         wr.clear();
                     }
                 }
@@ -232,10 +253,19 @@ pub(crate) fn merge(
             | Command::BindDescriptorSets { .. }
             | Command::PushDescriptorBuffer { .. }
             | Command::PushConstants { .. } => {}
+            Command::CopyBufferToImage { .. }
+            | Command::CopyImage { .. }
+            | Command::ClearColorImage { .. }
+            | Command::BeginRendering { .. }
+                if tight =>
+            {
+                saw_tight = true;
+            }
             c if crate::stream_opt::is_pure_state(c) => {}
-            // CopyMemory, CopyImageToBuffer, Accel, BeginRendering, or any unknown command.
+            // CopyMemory, CopyImageToBuffer, CopyQueryResults, Accel, or any unknown command.
             _ => {
                 anchor = None;
+                saw_tight = false;
                 wr.clear();
                 hint = None;
             }
