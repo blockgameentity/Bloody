@@ -29,10 +29,10 @@ fn main() {
         .unwrap_or_else(|_| format!("{}/.blood/bin/blood", std::env::var("HOME").unwrap()));
     let status = Command::new(&blood)
         .current_dir(&package)
-        .args(["build", "kernels", "--release", "--opt", "3", "--emit", "staticlib", "-o"])
+        .args(["build", "kernels", "--release", "--opt", "3", "--lto", "thin", "--emit", "staticlib", "-o"])
         .arg(out.join("libvictory_blood_kernels.a"))
         .status()
-        .unwrap_or_else(|e| panic!("{blood}: {e} (install Blood 0.0.23: `blood toolchain install 0.0.23`, then `blood toolchain default 0.0.23`, or set BLOOD)"));
+        .unwrap_or_else(|e| panic!("{blood}: {e} (install Blood 0.0.25: `blood toolchain install 0.0.25`, then `blood toolchain default 0.0.25`, or set BLOOD)"));
     assert!(status.success(), "blood build failed: {status}");
     println!("cargo::rustc-link-search=native={}", out.display());
     println!("cargo::rustc-link-lib=static=victory_blood_kernels");

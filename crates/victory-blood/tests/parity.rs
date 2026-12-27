@@ -56,7 +56,8 @@ fn every_mode_mip_and_slice_matches_rust() {
                             in_rust += 1;
                         }
                         tuned.fill(0xa5);
-                        if victory_blood::raw::detile(&layout, &tiled, mip as u32, slice, &mut tuned, row, plane) {
+                        let raw_ok = victory_blood::raw::detile(&layout, &tiled, mip as u32, slice, &mut tuned, row, plane);
+                        if raw_ok {
                             assert!(rust == tuned, "raw rust {swizzle:?} {dimension:?} bpe {element_bytes} mip {mip} slice {slice}");
                             tuned.fill(0xa5);
                             assert!(victory_blood::detile_raw(&layout, &tiled, mip as u32, slice, &mut tuned, row, plane));
@@ -64,7 +65,11 @@ fn every_mode_mip_and_slice_matches_rust() {
                             raw += 1;
                         }
                         tuned.fill(0xa5);
-                        if victory_blood::detile_fast(&layout, &tiled, mip as u32, slice, &mut tuned, row, plane) {
+                        let fast_ok = victory_blood::detile_fast(&layout, &tiled, mip as u32, slice, &mut tuned, row, plane);
+                        if raw_ok {
+                            assert!(fast_ok, "fast blood missed raw-supported {swizzle:?} {dimension:?} bpe {element_bytes} mip {mip} slice {slice}");
+                        }
+                        if fast_ok {
                             assert!(rust == tuned, "fast blood {swizzle:?} {dimension:?} bpe {element_bytes} mip {mip} slice {slice}");
                             fast += 1;
                         }
