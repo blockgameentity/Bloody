@@ -49,7 +49,9 @@ use runs::{FLUSH_AT, SCAN_CACHE, SCAN_EMPTY, SCAN_OUTSIDE, SCAN_VALID, TALLIES, 
 #[cfg(test)]
 pub(super) use runs::{clear, totals};
 mod low;
-pub(super) use low::{Rest, low_pass};
+pub(super) use low::{Rest, low_pass, stamp_fast_enabled};
+#[cfg(test)]
+pub(super) use low::TEST_STAMP_FAST;
 mod cover;
 pub(super) use cover::{fast_skip_tagged, scan_fast_keys, scan_fast_valid};
 use cover::{build, lookup_tagged, update_run_published};

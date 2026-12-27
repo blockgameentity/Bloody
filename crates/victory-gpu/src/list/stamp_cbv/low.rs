@@ -27,6 +27,32 @@ thread_local! {
     pub(in crate::list) static TEST_RACE: Cell<Option<fn()>> = const { Cell::new(None) };
     /// Tests: `Some(on)` overrides `VICTORY_LOW_KEYS_FAST` on this thread.
     pub(in crate::list) static TEST_KEYS_FAST: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Tests: `Some(on)` overrides `VICTORY_STAMP_FAST` on this thread.
+    pub(in crate::list) static TEST_STAMP_FAST: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// `VICTORY_STAMP_FAST=1` (default **off**; runtime, no warm): combines three low-overhead
+/// table-stamp wins:
+/// 1. Single-pass `stamp_cas::write_low_slot` (`cmpxchg16b` tail + batched `wrote_stamp_many`).
+/// 2. Batched `table_shared::note_texture_keys` (one TLS borrow per table instead of per slot).
+/// 3. Skip `low_pass`-completed slots directly inside `ahead::table_skip` and
+///    `scan_batch_record_fast_skip_raw`, plus per-walk 4 KiB page dedup of `note_unindexed`.
+#[inline]
+pub(in crate::list) fn stamp_fast_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_STAMP_FAST.with(Cell::get) {
+        return on;
+    }
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_STAMP_FAST").is_some_and(|v| v == "1");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 
 #[inline]
@@ -155,6 +181,11 @@ impl Rest {
     }
 
     #[inline]
+    pub(in crate::list) fn done_bits(&self) -> &[u64; 4] {
+        &self.done
+    }
+
+    #[inline]
     fn leave(&mut self, slot: usize) {
         self.first = self.first.min(slot);
         self.end = slot + 1;
@@ -217,9 +248,14 @@ fn walk(table: u64, max_slots: usize) -> Option<Rest> {
         let swizzled = component_mapping_enabled();
         let recording = super::super::table_shared::recording();
         let keys_fast = recording && keys_fast();
+        let stamp_fast = stamp_fast_enabled();
         let free = super::super::heap_transient::all_unindexed(table, max_slots as u64);
         let mut rest = Rest { done: [0; 4], first: max_slots, end: 0, len: max_slots, zeros: 0, foreign: false };
         let (mut stamped, mut written, mut left, mut bytes) = (0u32, 0u32, 0u32, 0u64);
+        let (mut wrote_events, mut wrote_bytes, mut wrote_at) = (0u64, 0u64, 0u64);
+        let mut last_unidx_page = u64::MAX;
+        let mut tex_keys = [(0usize, false); 16];
+        let mut tex_keys_len = 0usize;
         for i in 0..max_slots {
             let slot = table + i as u64 * 32;
             let words = words_of(table, i);
@@ -251,31 +287,72 @@ fn walk(table: u64, max_slots: usize) -> Option<Rest> {
                     crate::phys::vram_tiles_wait::note_view(buf, u64::from(size));
                     crate::phys::vram_tiles::written::note_range(buf, u64::from(size));
                 }
+                LeanKind::PlacedSrv if stamp_fast && keys_fast => {
+                    collect_keys_known(words, volatile, &mut tex_keys, &mut tex_keys_len);
+                }
                 LeanKind::PlacedSrv if keys_fast => note_keys_known(words, volatile),
                 LeanKind::PlacedSrv if recording => note_keys(words),
                 _ => {}
             }
-            if !stamp_cas::holds(slot, dev, size, word6) {
-                // The title may have put another record there meanwhile, whose seal the write below would accept.
-                if words_of(table, i) != words {
+            if stamp_fast {
+                match stamp_cas::write_low_slot(slot, words, dev, size, word6) {
+                    stamp_cas::LowWrite::Held => {
+                        if words_of(table, i) != words {
+                            rest.leave(i);
+                            left += 1;
+                            continue;
+                        }
+                    }
+                    stamp_cas::LowWrite::Written(wb) => {
+                        wrote_at = slot + 12;
+                        wrote_events += 1;
+                        wrote_bytes += wb;
+                        written += 1;
+                    }
+                    stamp_cas::LowWrite::Unsealed => {
+                        stamp::REFUSED_UNSEALED.fetch_add(1, Relaxed);
+                        written += 1;
+                    }
+                    stamp_cas::LowWrite::Changed => {
+                        rest.leave(i);
+                        left += 1;
+                        continue;
+                    }
+                }
+                let page = buf >> 12;
+                if page != last_unidx_page {
+                    stamp_memo::note_unindexed(buf);
+                    last_unidx_page = page;
+                }
+            } else {
+                if !stamp_cas::holds(slot, dev, size, word6) {
+                    // The title may have put another record there meanwhile, whose seal the write below would accept.
+                    if words_of(table, i) != words {
+                        rest.leave(i);
+                        left += 1;
+                        continue;
+                    }
+                    if !stamp::write_changed(slot, dev, size, word6) {
+                        stamp::REFUSED_UNSEALED.fetch_add(1, Relaxed);
+                    }
+                    written += 1;
+                } else if words_of(table, i) != words {
                     rest.leave(i);
                     left += 1;
                     continue;
                 }
-                if !stamp::write_changed(slot, dev, size, word6) {
-                    stamp::REFUSED_UNSEALED.fetch_add(1, Relaxed);
-                }
-                written += 1;
-            } else if words_of(table, i) != words {
-                rest.leave(i);
-                left += 1;
-                continue;
+                stamp_memo::note_unindexed_range(buf, 1, 0);
             }
-            stamp_memo::note_unindexed_range(buf, 1, 0);
             census::note(if kind == LeanKind::Constant { census::Class::Constants } else { census::Class::Buffers }, buf, dev, u64::from(size));
             rest.done[i >> 6] |= 1 << (i & 63);
             stamped += 1;
             bytes += u64::from(size);
+        }
+        if tex_keys_len != 0 {
+            super::super::table_shared::note_texture_keys(&tex_keys[..tex_keys_len]);
+        }
+        if wrote_events != 0 {
+            crate::counters::memory::wrote_stamp_many(wrote_at, wrote_events, wrote_bytes);
         }
         #[cfg(test)]
         if let Some(race) = TEST_RACE.with(Cell::take) {
@@ -318,6 +395,31 @@ fn placed_low(words: [u32; 3], swizzled: bool) -> Option<(u64, u32, u32, LeanKin
     }
     let kind = if shape.unordered { LeanKind::PlacedUav } else { LeanKind::PlacedSrv };
     Some((addr.wrapping_add(shape.off), shape.size, shape.word6, kind, shape.volatile))
+}
+
+/// Buffers `note_keys_known` entries for one table-wide `table_shared::note_texture_keys` flush.
+#[inline]
+fn collect_keys_known(words: [u32; 3], volatile: bool, buf: &mut [(usize, bool); 16], len: &mut usize) {
+    let Some((id, addr)) = crate::descriptor::placed_record(words) else { return };
+    let owner = addr as usize;
+    let push_key = |k: usize, buf: &mut [(usize, bool); 16], len: &mut usize| {
+        if buf[..*len].iter().any(|&(seen, _)| seen == k) {
+            return;
+        }
+        if *len == buf.len() {
+            super::super::table_shared::note_texture_keys(&buf[..*len]);
+            *len = 0;
+        }
+        buf[*len] = (k, volatile);
+        *len += 1;
+    };
+    push_key(owner, buf, len);
+    if crate::hazard::maybe_written(addr)
+        && let Some(key) = placed::with_desc(id, |desc| crate::hazard::placed_owner(addr, desc))
+        && key != owner
+    {
+        push_key(key, buf, len);
+    }
 }
 
 /// [`note_keys`] for a record whose shape was just looked up. `placed_owner` answers `addr` itself for an address the GPU

@@ -23,7 +23,7 @@ fn write(slot: u64, words: [u32; 3]) {
 fn pulled(at: u64, n: usize, kind0: bool) -> Vec<u32> {
     let mut seen = Vec::new();
     // SAFETY: every test passes slots it owns.
-    unsafe { walk(at, n, kind0, |w| seen.push(w[1])) };
+    unsafe { walk(at, n, kind0, None, |w| seen.push(w[1])) };
     seen
 }
 

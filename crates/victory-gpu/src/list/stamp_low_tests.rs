@@ -312,3 +312,70 @@ fn the_fast_keys_tell_the_key_of_a_written_alias() {
     placed::clear();
     switches_off();
 }
+
+#[test]
+fn stamp_fast_matches_off_on_mixed_tables() {
+    let _serial = crate::test_serial::lock();
+    let objects: Vec<usize> = (0..8).map(|_| resource::test_buffer(4096) as usize).collect();
+    TEST_KEYS_FAST.with(|t| t.set(Some(true)));
+    crate::counters::memory::STAMP_BATCH_TEST.with(|t| t.set(Some(true)));
+    for (round, seed) in [0x1234_5678_9abc_def0u64, 99, 7777].into_iter().enumerate() {
+        TEST_STAMP_FAST.with(|t| t.set(Some(false)));
+        let plain = transcript(true, true, seed, round as u64, &objects);
+        TEST_STAMP_FAST.with(|t| t.set(Some(true)));
+        let fast = transcript(true, true, seed, round as u64, &objects);
+        assert!(plain == fast, "seed {seed:#x}");
+    }
+    TEST_STAMP_FAST.with(|t| t.set(None));
+    TEST_KEYS_FAST.with(|t| t.set(None));
+    crate::counters::memory::STAMP_BATCH_TEST.with(|t| t.set(None));
+}
+
+#[test]
+fn write_low_slot_handles_held_unsealed_changed_and_unaligned() {
+    let _serial = crate::test_serial::lock();
+    for align_off in [0u64, 8u64, 4u64] {
+        let mem = vec![[0u64; 4]; 3];
+        let slot = ((mem.as_ptr() as u64 + 31) & !31) + align_off;
+        let view = View::Constant(LO, 256);
+        crate::descriptor::test_record(slot, view);
+        // SAFETY: record just written.
+        let words = unsafe { (slot as *const [u32; 3]).read_unaligned() };
+        assert_eq!(
+            stamp_cas::write_low_slot(slot, words, 0x7b40_0000, 256, 16),
+            stamp_cas::LowWrite::Written(16),
+            "off {align_off}"
+        );
+        // SAFETY: reading stamped words.
+        assert_eq!(unsafe { ((slot + 12) as *const u32).read_unaligned() }, 256);
+        assert_eq!(unsafe { ((slot + 16) as *const u64).read_unaligned() }, 0x7b40_0000);
+        assert_eq!(unsafe { ((slot + 24) as *const u32).read_unaligned() }, 16);
+        // Second call finds the exact stamped words on aligned slots; unaligned fallback writes again (matching `holds`).
+        let second = if align_off.is_multiple_of(8) {
+            stamp_cas::LowWrite::Held
+        } else {
+            stamp_cas::LowWrite::Written(16)
+        };
+        assert_eq!(
+            stamp_cas::write_low_slot(slot, words, 0x7b40_0000, 256, 16),
+            second,
+            "off {align_off}"
+        );
+        // Broken seal refuses write without modifying +16/+24.
+        unsafe { ((slot + 28) as *mut u32).write_unaligned(0xdead_beef) };
+        assert_eq!(
+            stamp_cas::write_low_slot(slot, words, 0x7b50_0000, 512, 32),
+            stamp_cas::LowWrite::Unsealed,
+            "off {align_off}"
+        );
+        assert_eq!(unsafe { ((slot + 16) as *const u64).read_unaligned() }, 0x7b40_0000);
+        // Changed header reports Changed.
+        let mut stale = words;
+        stale[1] ^= 1;
+        assert_eq!(
+            stamp_cas::write_low_slot(slot, stale, 0x7b50_0000, 512, 32),
+            stamp_cas::LowWrite::Changed,
+            "off {align_off}"
+        );
+    }
+}

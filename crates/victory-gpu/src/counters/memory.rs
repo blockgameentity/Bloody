@@ -313,7 +313,7 @@ pub fn read_many(who: Reader, at: u64, n: u64, each: u64) {
 }
 
 mod stamp_batch;
-pub use stamp_batch::wrote_stamp;
+pub use stamp_batch::{wrote_stamp, wrote_stamp_many};
 #[cfg(test)]
 pub(crate) use stamp_batch::TEST_ON as STAMP_BATCH_TEST;
 

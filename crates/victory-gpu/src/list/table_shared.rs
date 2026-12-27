@@ -245,6 +245,27 @@ pub(super) fn note_texture(key: usize, volatile: bool) {
     });
 }
 
+/// Batched [`note_texture`] for a slice of `(key, volatile)` pairs under one TLS borrow.
+#[inline]
+pub(super) fn note_texture_keys(keys: &[(usize, bool)]) {
+    if keys.is_empty() || !RECORDING.with(Cell::get) {
+        return;
+    }
+    USED.with(|u| {
+        let mut u = u.borrow_mut();
+        let avail = u.items.capacity().saturating_sub(u.items.len());
+        if avail < keys.len() {
+            u.items.reserve(keys.len() - avail);
+        }
+        for &(key, volatile) in keys {
+            if key != 0 && u.is_new(key) {
+                let epoch = KEY_EPOCH[bucket(key)].load(Ordering::Acquire);
+                u.items.push(Tex { key, epoch, volatile });
+            }
+        }
+    });
+}
+
 /// Stack 1024-bit Bloom filter (2 probes, zero heap alloc, zero TLS) to avoid
 /// O(N*M) linear scans when deduplicating wide texture dependency batches.
 struct TexBloom([u64; 16]);

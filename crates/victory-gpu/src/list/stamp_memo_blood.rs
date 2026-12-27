@@ -629,11 +629,27 @@ pub(in crate::list) unsafe fn scan_table_record_raw(
     out_slow_ptr: *mut u32,
     out_slow_cap: usize,
 ) -> Option<ScanStats> {
+    // SAFETY: caller guarantees `table_host` readability and `out_slow_cap`.
+    unsafe { scan_table_record_raw_skip(table_host, n_slots, out_slow_ptr, out_slow_cap, None) }
+}
+
+/// [`scan_table_record_raw`], skipping slots whose bit is set in `skip_done` (`(done_bits, first)`).
+///
+/// # Safety
+/// Same as [`scan_table_record_raw`], plus `first + n_slots <= 256` when `skip_done` is `Some`.
+#[inline]
+pub(in crate::list) unsafe fn scan_table_record_raw_skip(
+    table_host: u64,
+    n_slots: usize,
+    out_slow_ptr: *mut u32,
+    out_slow_cap: usize,
+    skip_done: Option<(&[u64; 4], usize)>,
+) -> Option<ScanStats> {
     if n_slots == 0 || n_slots > 256 || out_slow_cap < n_slots {
         return None;
     }
     // SAFETY: the caller guarantees `table_host` readability.
-    unsafe { super::ahead::table(table_host, n_slots) };
+    unsafe { super::ahead::table_skip(table_host, n_slots, skip_done) };
     let ctx = build_scan_ctx(table_host, n_slots, true);
     let use_reval = tile_revalidate_enabled() && ctx.params.tile_gen & 1 == 0;
     let use_frame = frame_inline_enabled();
@@ -645,7 +661,7 @@ pub(in crate::list) unsafe fn scan_table_record_raw(
         let renew_buf = &mut tls.renew_scratch;
         // SAFETY: static global arrays match exact constants; caller guarantees `table_host` readability.
         let stats = unsafe {
-            table.scan_batch_record_fast_raw(
+            table.scan_batch_record_fast_skip_raw(
                 crate::descriptor::frees_ptr(),
                 super::super::table_shared::key_epochs_ptr(),
                 ctx.dirty_bits_ptr,
@@ -661,6 +677,7 @@ pub(in crate::list) unsafe fn scan_table_record_raw(
                 tex_buf.len(),
                 renew_buf.as_mut_ptr(),
                 renew_buf.len(),
+                skip_done,
                 use_reval,
                 |target: u64, size: u64, dev: u64| {
                     crate::phys::vram_tiles::device_address_for(target, size) == Some(dev)

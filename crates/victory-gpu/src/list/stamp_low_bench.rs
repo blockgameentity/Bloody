@@ -185,3 +185,85 @@ fn bench_low_stamp_fast() {
     retire_imports(LO, HI);
     switches_off();
 }
+
+/// A/B `VICTORY_STAMP_FAST` off vs on (with `VICTORY_LOW_KEYS_FAST` and `VICTORY_STAMP_WRITE_BATCH`
+/// both ON, matching `main`) on 8-low tables and 12-slot interleaved mixed tables.
+#[test]
+#[ignore = "timing: ns per recorded root table, VICTORY_STAMP_FAST off vs on"]
+fn bench_stamp_fast() {
+    let _serial = crate::test_serial::lock();
+    retire_imports(LO, HI);
+    hold_import(LO, HI - LO, 61, 0x7b40_0000);
+    TEST_ON.with(|t| t.set(Some(true)));
+    TEST_MODE.with(|m| m.set(Some(Mode::Front)));
+    TEST_PLACED.with(|m| m.set(Some(Mode::Front)));
+    TEST_KEYS_FAST.with(|t| t.set(Some(true)));
+    crate::counters::memory::STAMP_BATCH_TEST.with(|t| t.set(Some(true)));
+    stamp_memo::TEST_ON.with(|t| t.set(Some(true)));
+    stamp_memo::blood::TEST_ON.with(|t| t.set(Some(true)));
+    stamp_memo::blood::TEST_BATCH.with(|t| t.set(Some(true)));
+    let objects: Vec<usize> = (0..16).map(|_| crate::resource::test_buffer(4096) as usize).collect();
+
+    const TABLES: usize = 4000;
+    const MIX: usize = 12;
+    let fill_mix = |table: u64, n: u64| {
+        for i in 0..MIX {
+            let addr = LO + (n * MIX as u64 + i as u64) * 256 % (HI - LO - 0x1_0000);
+            let view = if matches!(i, 0 | 5 | 10 | 11) {
+                View::Shader(objects[(n as usize * 7 + i) % objects.len()], None)
+            } else if i % 3 == 0 {
+                View::Constant(addr, 256)
+            } else {
+                View::Placed(false, buffer_res(1 << 16), buffer_view(false, addr, 0, 64, 16, false))
+            };
+            crate::descriptor::test_record(table + i as u64 * 32, view);
+        }
+    };
+
+    for (label, slots, mixed) in [("8 low (recorded)", SLOTS as usize, false), ("12 interleaved (4 obj + 8 low, recorded)", MIX, true)] {
+        let mem = vec![[0u64; 4]; TABLES * slots + 1];
+        let at = |n: usize| ((mem.as_ptr() as u64 + 31) & !31) + n as u64 * slots as u64 * 32;
+        if mixed {
+            // Warm memo entries for the object records before timing.
+            for n in 0..64 {
+                fill_mix(at(n), n as u64);
+                table_shared::set_recording_for_test(true);
+                std::hint::black_box(table_cache::stamp_table_with_fill(at(n), slots as u64, true, None));
+                table_shared::set_recording_for_test(false);
+            }
+        }
+        let mut ns = [Vec::new(), Vec::new()];
+        for r in 0..15u64 {
+            for k in 0..2 {
+                let side = if r % 2 == 0 { k } else { 1 - k };
+                TEST_STAMP_FAST.with(|t| t.set(Some(side == 1)));
+                for n in 0..TABLES {
+                    if mixed {
+                        fill_mix(at(n), (r * 2 + k as u64) * TABLES as u64 + n as u64);
+                    } else {
+                        fill(at(n), (r * 2 + k as u64) * TABLES as u64 + n as u64, &[]);
+                    }
+                }
+                let mut spent = std::time::Duration::ZERO;
+                for n in 0..TABLES {
+                    table_shared::set_recording_for_test(true);
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(table_cache::stamp_table_with_fill(at(n), slots as u64, true, None));
+                    spent += t.elapsed();
+                    table_shared::set_recording_for_test(false);
+                }
+                ns[side].push(spent.as_nanos() as f64 / TABLES as f64);
+            }
+        }
+        let [off, on] = ns.map(|mut v: Vec<f64>| {
+            v.sort_unstable_by(f64::total_cmp);
+            v[v.len() / 2]
+        });
+        println!("{label}: off {off:.0} ns, on {on:.0} ns (x{:.2}, {:+.0} ns)", off / on, on - off);
+    }
+    TEST_STAMP_FAST.with(|t| t.set(None));
+    TEST_KEYS_FAST.with(|t| t.set(None));
+    crate::counters::memory::STAMP_BATCH_TEST.with(|t| t.set(None));
+    retire_imports(LO, HI);
+    switches_off();
+}

@@ -476,11 +476,11 @@ mod ahead;
 pub(in crate::list) use policy::{NoPeek, Stale, heap_enabled, peek, refresh_keys};
 use policy::refresh_frame;
 
-pub(in crate::list) use unindexed::{note_unindexed_range, take_unindexed};
+pub(in crate::list) use unindexed::{note_unindexed, note_unindexed_range, take_unindexed};
 #[path = "stamp_unindexed.rs"]
 mod unindexed;
 #[cfg(test)]
-use unindexed::{GRANULE, GRANULES, UNINDEXED, note_unindexed};
+use unindexed::{GRANULE, GRANULES, UNINDEXED};
 
 #[path = "stamp_memo_fill.rs"]
 mod fill;

@@ -408,10 +408,24 @@ pub(crate) fn stamp_table_with_fill(
         };
         let mut slow = std::mem::MaybeUninit::<[u32; 256]>::uninit();
         let slow_ptr = slow.as_mut_ptr().cast::<u32>();
+        let use_skip_done = low.is_some() && super::stamp_cbv::stamp_fast_enabled();
         let scan_res = if super::table_shared::recording() && super::stamp_memo::blood::record_batch_enabled() {
+            let skip_done = if use_skip_done {
+                low.as_ref().map(|rest| (rest.done_bits(), rest.first))
+            } else {
+                None
+            };
             // SAFETY: `table_host..table_host + max_slots * 32` is readable (`max_slots_at`);
-            // `scan_table_record_raw` writes only `0..stats.slow_count`.
-            unsafe { super::stamp_memo::blood::scan_table_record_raw(table_host, max_slots as usize, slow_ptr, 256) }
+            // `scan_table_record_raw_skip` writes only `0..stats.slow_count`.
+            unsafe {
+                super::stamp_memo::blood::scan_table_record_raw_skip(
+                    table_host,
+                    max_slots as usize,
+                    slow_ptr,
+                    256,
+                    skip_done,
+                )
+            }
         } else {
             // SAFETY: `table_host..table_host + max_slots * 32` is readable (`max_slots_at`);
             // `scan_table_raw` writes only `0..stats.slow_count`.
@@ -419,7 +433,9 @@ pub(crate) fn stamp_table_with_fill(
         };
         if let Some(mut stats) = scan_res {
             dump_table(whole_table, whole_table + whole_slots * 32);
-            if let Some(rest) = &low {
+            if !use_skip_done
+                && let Some(rest) = &low
+            {
                 // SAFETY: the scan wrote the first `slow_count` entries.
                 let listed = unsafe { std::slice::from_raw_parts_mut(slow_ptr, stats.slow_count) };
                 let mut kept = 0;

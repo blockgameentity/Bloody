@@ -165,6 +165,160 @@ pub(super) fn set_owed(slot: u64) -> bool {
     false
 }
 
+/// Outcome of [`write_low_slot`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum LowWrite {
+    /// Slot already carried the desired stamp words under its valid seal.
+    Held,
+    /// Slot was updated in place; payload is the byte count changed (`4..=16`).
+    Written(u64),
+    /// Slot no longer carries a valid seal for `words` (or a title pointer was found at `+16`).
+    Unsealed,
+    /// Slot header words `0..12` changed before we could commit.
+    Changed,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_cx16() -> bool {
+    static HAS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match HAS.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::is_x86_feature_detected!("cmpxchg16b");
+            HAS.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// Atomically compares `(old_lo, old_hi)` against `*ptr` and swaps in `(new_lo, new_hi)` on match.
+///
+/// # Safety
+/// `ptr` must be 16-byte aligned and valid for atomic read/write of 16 bytes; CPU must support
+/// `cmpxchg16b`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "cmpxchg16b")]
+#[inline]
+unsafe fn cas16(ptr: *mut u64, old_lo: u64, old_hi: u64, new_lo: u64, new_hi: u64) -> bool {
+    let ok: u8;
+    // SAFETY: caller guarantees `ptr` is 16-byte aligned and writable; `rbx` is saved/restored
+    // across `lock cmpxchg16b` without touching the stack.
+    unsafe {
+        std::arch::asm!(
+            "xchg {new_lo:r}, rbx",
+            "lock cmpxchg16b [{ptr}]",
+            "sete {ok}",
+            "xchg {new_lo:r}, rbx",
+            ptr = in(reg) ptr,
+            new_lo = inout(reg) new_lo => _,
+            inout("rax") old_lo => _,
+            inout("rdx") old_hi => _,
+            in("rcx") new_hi,
+            ok = lateout(reg_byte) ok,
+        );
+    }
+    ok != 0
+}
+
+/// Single-pass compare-and-swap stamp for a low-arena slot (`VICTORY_STAMP_FAST=1`).
+///
+/// Fuses `holds`, the `words_of` re-check, `write_size_addr`, and `store_tex` into one load pass
+/// and (on 16-byte-aligned x86-64 slots with `cmpxchg16b`) replaces the separate `+16` and `+24`
+/// CASes with one 128-bit CAS, preserving the exact 24-byte list-node safety proof.
+/// Does not call `counters::memory::wrote_stamp`; the caller batches `LowWrite::Written(bytes)`
+/// across the table.
+pub(super) fn write_low_slot(slot: u64, words: [u32; 3], dev: u64, size: u32, word6: u32) -> LowWrite {
+    let (Some(q8), Some(q16), Some(q24)) = (q(slot, 8), q(slot, 16), q(slot, 24)) else {
+        // SAFETY: unaligned slots only occur in tests.
+        let now = unsafe { (slot as *const [u32; 3]).read_unaligned() };
+        if now != words {
+            return LowWrite::Changed;
+        }
+        if !super::stamp::owned(slot) {
+            return LowWrite::Unsealed;
+        }
+        unsafe {
+            ((slot + 12) as *mut u32).write_unaligned(size);
+            ((slot + 16) as *mut u64).write_unaligned(dev);
+            ((slot + 24) as *mut u32).write_unaligned(word6);
+        }
+        return LowWrite::Written(16);
+    };
+    let expected_seal = seal_of(words[1], words[2]);
+    let new8_hi = u64::from(size) << 32;
+    let new24_lo = u64::from(word6);
+    #[cfg(target_arch = "x86_64")]
+    let use_cx16 = slot.is_multiple_of(16) && has_cx16();
+    for _ in 0..TRIES {
+        let old24 = q24.load(Acquire);
+        let old8 = q8.load(Acquire);
+        // SAFETY: `slot..slot + 12` is readable.
+        let now = unsafe { (slot as *const [u32; 3]).read_unaligned() };
+        if now != words {
+            return LowWrite::Changed;
+        }
+        if (old24 >> 32) as u32 != expected_seal || (old8 as u32) != words[2] {
+            // SAFETY: re-read header to tell a concurrent record replacement from a broken seal.
+            if unsafe { (slot as *const [u32; 3]).read_unaligned() } != words {
+                return LowWrite::Changed;
+            }
+            return LowWrite::Unsealed;
+        }
+        let old16 = q16.load(Acquire);
+        // Re-validate record identity after reading `+16`, matching `write_size_addr`.
+        if q8.load(Acquire) != old8 || q24.load(Acquire) != old24 {
+            continue;
+        }
+        let new8 = (old8 & 0xffff_ffff) | new8_hi;
+        let same_addr = old16 == dev || crate::resource::title_stamp::stands_for(old16, dev);
+        if old8 == new8 && (old24 as u32) == word6 && same_addr {
+            return LowWrite::Held;
+        }
+        if title_pointer(old16) {
+            note_odd("low_slot", slot, old8, old16, old24);
+            if super::stamp::live_vulkan() {
+                return LowWrite::Unsealed;
+            }
+        }
+        let mut bytes = 0u64;
+        if old8 != new8 {
+            if q8.compare_exchange(old8, new8, AcqRel, Acquire).is_err() {
+                continue;
+            }
+            bytes += 4;
+        }
+        let need16 = old16 != dev;
+        let need24 = (old24 as u32) != word6;
+        if need16 || need24 {
+            let new24 = (old24 & !0xffff_ffff) | new24_lo;
+            #[cfg(target_arch = "x86_64")]
+            let tail_ok = if use_cx16 {
+                // SAFETY: `slot` is 16-byte aligned and `has_cx16()` is true; `slot + 16` is 16-byte aligned.
+                unsafe { cas16((slot + 16) as *mut u64, old16, old24, dev, new24) }
+            } else {
+                (!need16 || q16.compare_exchange(old16, dev, AcqRel, Acquire).is_ok())
+                    && (!need24 || q24.compare_exchange(old24, new24, AcqRel, Acquire).is_ok())
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let tail_ok = (!need16 || q16.compare_exchange(old16, dev, AcqRel, Acquire).is_ok())
+                && (!need24 || q24.compare_exchange(old24, new24, AcqRel, Acquire).is_ok());
+            if !tail_ok {
+                continue;
+            }
+            if need16 {
+                bytes += 8;
+            }
+            if need24 {
+                bytes += 4;
+            }
+        }
+        return if bytes == 0 { LowWrite::Held } else { LowWrite::Written(bytes) };
+    }
+    LowWrite::Unsealed
+}
+
 
 /// Whether `v` is shaped like a pointer into the title's own memory (its XMem
 /// arenas sit at 0xf0_0000_0000.., its heap at 0x200_0000_0000..) and so cannot be

@@ -50,9 +50,15 @@ impl Batch {
     /// Counts one write; `true` once a flush is due.
     #[inline]
     fn note(&mut self, class: usize, bytes: u64) -> bool {
-        self.n[class] += 1;
+        self.note_many(class, 1, bytes)
+    }
+
+    /// Counts `events` writes totaling `bytes`; `true` once a flush is due.
+    #[inline]
+    fn note_many(&mut self, class: usize, events: u64, bytes: u64) -> bool {
+        self.n[class] += events;
         self.bytes[class] += bytes;
-        self.calls += 1;
+        self.calls = self.calls.saturating_add(events.min(u64::from(u32::MAX)) as u32);
         self.calls >= FLUSH_AT
     }
 
@@ -97,6 +103,32 @@ pub fn wrote_stamp(at: u64, bytes: u64) {
     });
     if kept.is_err() {
         super::wrote(Writer::Stamp, at, bytes);
+    }
+}
+
+/// [`wrote_stamp`] for `events` writes totaling `bytes` in the same class as `at`.
+#[inline]
+pub fn wrote_stamp_many(at: u64, events: u64, bytes: u64) {
+    if events == 0 {
+        return;
+    }
+    if !enabled() {
+        let t = &WRITES[super::super::slot()].0[Writer::Stamp as usize][classify(at).index()];
+        t.n.fetch_add(events, Relaxed);
+        t.bytes.fetch_add(bytes, Relaxed);
+        return;
+    }
+    let class = classify(at).index();
+    let kept = BATCH.try_with(|b| {
+        let mut b = b.borrow_mut();
+        if b.note_many(class, events, bytes) {
+            b.flush();
+        }
+    });
+    if kept.is_err() {
+        let t = &WRITES[super::super::slot()].0[Writer::Stamp as usize][class];
+        t.n.fetch_add(events, Relaxed);
+        t.bytes.fetch_add(bytes, Relaxed);
     }
 }
 

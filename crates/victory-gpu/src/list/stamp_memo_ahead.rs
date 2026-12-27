@@ -20,15 +20,28 @@ const MIN_SLOTS: usize = 3;
 
 /// Calls `pull` with the words of each record the batch scan looks up in the memo and runs do not usually answer,
 /// among the first [`SLOTS`]; ends where the scan ends, at the first slot that is neither empty nor a record.
+/// Slots with their bit set in `skip_done` (`(bits, base)`) are skipped.
 ///
 /// # Safety
 /// `table_host..table_host + n_slots * 32` must be readable.
 #[inline]
-unsafe fn walk(table_host: u64, n_slots: usize, kind0: bool, mut pull: impl FnMut([u32; 3])) {
+unsafe fn walk(
+    table_host: u64,
+    n_slots: usize,
+    kind0: bool,
+    skip_done: Option<(&[u64; 4], usize)>,
+    mut pull: impl FnMut([u32; 3]),
+) {
     if n_slots < MIN_SLOTS {
         return;
     }
     for i in 0..n_slots.min(SLOTS) {
+        if let Some((bits, base)) = skip_done {
+            let abs = base + i;
+            if (bits[abs >> 6] >> (abs & 63)) & 1 != 0 {
+                continue;
+            }
+        }
         // SAFETY: `i < n_slots`.
         let words = unsafe { ((table_host + i as u64 * 32) as *const [u32; 3]).read_unaligned() };
         if words[0] != VIEW_TAG {
@@ -51,6 +64,16 @@ unsafe fn walk(table_host: u64, n_slots: usize, kind0: bool, mut pull: impl FnMu
 /// `table_host..table_host + n_slots * 32` must be readable.
 #[inline]
 pub(super) unsafe fn table(table_host: u64, n_slots: usize) {
+    // SAFETY: the caller's.
+    unsafe { table_skip(table_host, n_slots, None) };
+}
+
+/// [`table`], skipping slots already stamped by `low_pass` (`skip_done = Some((done_bits, first))`).
+///
+/// # Safety
+/// `table_host..table_host + n_slots * 32` must be readable, and `first + n_slots <= 256` when `skip_done` is `Some`.
+#[inline]
+pub(super) unsafe fn table_skip(table_host: u64, n_slots: usize, skip_done: Option<(&[u64; 4], usize)>) {
     if !super::prefetch::enabled() {
         return;
     }
@@ -58,7 +81,7 @@ pub(super) unsafe fn table(table_host: u64, n_slots: usize) {
     super::blood::with_memo(|memo| {
         // SAFETY: the caller's.
         unsafe {
-            walk(table_host, n_slots, kind0, |words| {
+            walk(table_host, n_slots, kind0, skip_done, |words| {
                 memo.prefetch_key(record_key(words[1], words[2]));
                 if words[2] >> 30 == 0 {
                     crate::descriptor::prefetch_frees(words[1]);
