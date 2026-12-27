@@ -11,16 +11,87 @@
 //! and the host then promotes nothing: a granule nobody watched cannot be called GPU-only.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::GRANULE;
 
 /// Page size the kernel reports in.
 pub const PAGE: u64 = 4096;
 
+/// `VICTORY_BLOOD_DIRTY_FOLD=0` disables the Blood v4 `dirty::fold` and `alias::merge` kernels.
+pub(crate) fn blood_dirty_fold_on() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = victory_blood::dirty_fold::supported()
+            && std::env::var_os("VICTORY_BLOOD_DIRTY_FOLD").is_none_or(|v| v != "0");
+        ON.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+        on
+    }
+    match ON.load(Ordering::Relaxed) {
+        0 => init(),
+        1 => true,
+        _ => false,
+    }
+}
+
 /// Canonical granules (index = address / `GRANULE`) hit by `dirty`: `(view index, start, end)`
 /// byte ranges of written pages inside `views[view index]`. `views[i].0` shows the same
 /// pages as canonical `va`, so a page at `p` in view `i` is canonical `va + (p - views[i].0)`.
 pub fn fold(va: u64, views: &[(u64, u64)], dirty: impl IntoIterator<Item = (usize, u64, u64)>) -> BTreeSet<u64> {
+    if !blood_dirty_fold_on() || views.is_empty() {
+        return fold_rust(va, views, dirty);
+    }
+    // Avoid heap allocation on small inputs (<= 16 pages) where the BTreeSet path wins.
+    let mut head = [(0usize, 0u64, 0u64); 17];
+    let mut len = 0usize;
+    let mut pages = 0u64;
+    let mut iter = dirty.into_iter();
+    for item in iter.by_ref() {
+        if item.2 > item.1 {
+            pages = pages.saturating_add((item.2 - item.1).div_ceil(PAGE));
+        }
+        head[len] = item;
+        len += 1;
+        if pages > 16 || len == head.len() {
+            break;
+        }
+    }
+    if pages <= 16 && len < head.len() {
+        return fold_rust(va, views, head[..len].iter().copied());
+    }
+    let mut hits = Vec::with_capacity(len + iter.size_hint().0);
+    hits.extend(head[..len].iter().map(|&(i, s, e)| [i as u64, s, e]));
+    hits.extend(iter.map(|(i, s, e)| [i as u64, s, e]));
+    fold_blood(va, views, &hits)
+        .unwrap_or_else(|| fold_rust(va, views, hits.into_iter().map(|[i, s, e]| (i as usize, s, e))))
+}
+
+fn fold_blood(va: u64, views: &[(u64, u64)], hits: &[[u64; 3]]) -> Option<BTreeSet<u64>> {
+    const MAX_COUNT: u64 = 1 << 20;
+    let first = va / GRANULE;
+    let mut count = 0u64;
+    for &(b, l) in views {
+        b.checked_add(l)?;
+        let end = va.checked_add(l)?;
+        count = count.max(end.div_ceil(GRANULE).saturating_sub(first));
+    }
+    if count == 0 {
+        return Some(BTreeSet::new());
+    }
+    if count > MAX_COUNT {
+        return None;
+    }
+    let v: Vec<[u64; 2]> = views.iter().map(|&(a, l)| [a, l]).collect();
+    let count = count as usize;
+    let mut words = vec![0u64; count.div_ceil(64)];
+    let mut out = vec![0u64; count];
+    let n = victory_blood::dirty_fold::fold(va, first, &v, hits, &mut words, &mut out)?;
+    out.truncate(n);
+    Some(out.into_iter().collect())
+}
+
+fn fold_rust(va: u64, views: &[(u64, u64)], dirty: impl IntoIterator<Item = (usize, u64, u64)>) -> BTreeSet<u64> {
     let mut out = BTreeSet::new();
     for (i, start, end) in dirty {
         let Some(&(base, len)) = views.get(i) else { continue };
@@ -311,6 +382,28 @@ mod tests {
     fn dirty_pages_outside_the_view_are_ignored() {
         let g = fold(V, &[(V, GRANULE)], [(0, V + 2 * GRANULE, V + 3 * GRANULE), (9, V, V + 1)]);
         assert!(g.is_empty());
+    }
+
+    #[test]
+    fn fold_matches_rust_above_small_page_threshold() {
+        let views = [(V, 512 * GRANULE), (A, 512 * GRANULE)];
+        let mut hits = Vec::new();
+        for k in 0..40u64 {
+            let v = (k % 2) as usize;
+            let base = views[v].0;
+            hits.push((v, base + k * 7 * GRANULE + 4096, base + k * 7 * GRANULE + 8192));
+        }
+        hits.push((0, V + 20 * GRANULE, V + 200 * GRANULE)); // spans multiple u64 words
+        hits.push((1, A + 500 * GRANULE, A + 600 * GRANULE)); // clamped past end
+        hits.push((9, V, V + GRANULE)); // bad view
+        assert_eq!(fold(V, &views, hits.iter().copied()), fold_rust(V, &views, hits.iter().copied()));
+        // Also verify unaligned va maps consistently.
+        let unaligned_views = [(V + 4096, 256 * GRANULE), (A, 256 * GRANULE)];
+        let uhits: Vec<_> = (0..24u64).map(|k| (1, A + k * 3 * GRANULE, A + k * 3 * GRANULE + 4096)).collect();
+        assert_eq!(
+            fold(V + 4096, &unaligned_views, uhits.iter().copied()),
+            fold_rust(V + 4096, &unaligned_views, uhits.iter().copied())
+        );
     }
 
     #[test]

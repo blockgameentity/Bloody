@@ -31,6 +31,13 @@ pub(crate) fn starts_of(views: &[(u64, u64)]) -> Vec<u64> {
 pub(crate) fn merge(starts: impl IntoIterator<Item = u64>) -> Vec<(u64, u64)> {
     let mut all: Vec<u64> = starts.into_iter().collect();
     all.sort_unstable();
+    if crate::dirty::blood_dirty_fold_on() && !all.is_empty() {
+        let mut out = vec![[0u64; 2]; all.len()];
+        if let Some(n) = victory_blood::dirty_fold::merge(&all, &mut out) {
+            out.truncate(n);
+            return out.into_iter().map(|[a, l]| (a, l)).collect();
+        }
+    }
     all.dedup();
     let mut out: Vec<(u64, u64)> = Vec::new();
     for a in all {
@@ -128,6 +135,10 @@ mod tests {
     fn starts_split_merged_views_into_granules() {
         assert_eq!(starts_of(&[(10 * G, 2 * G), (3 * G, G)]), vec![3 * G, 10 * G, 11 * G]);
         assert_eq!(merge([5 * G, 3 * G, 4 * G, 9 * G]), vec![(3 * G, 3 * G), (9 * G, G)]);
+        assert_eq!(
+            merge([0, G, 2 * G, 3 * G, 4 * G, 5 * G, 5 * G, 9 * G, 10 * G, 20 * G]),
+            vec![(0, 6 * G), (9 * G, 2 * G), (20 * G, G)]
+        );
     }
 
     #[test]
