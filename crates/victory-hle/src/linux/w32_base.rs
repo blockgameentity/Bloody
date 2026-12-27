@@ -41,6 +41,8 @@ use victory_loader::linux::teb;
 use crate::{HleModule, hle_export};
 
 mod clock;
+#[path = "w32_base/sleep0_backoff.rs"]
+mod sleep0_backoff;
 
 /// Windows' epoch is 1601-01-01; Unix's is 1970-01-01. The gap, in seconds.
 const EPOCH: u64 = 11_644_473_600;
@@ -358,7 +360,11 @@ pub extern "win64" fn SwitchToThread() -> c_int {
 /// With `VICTORY_FRAME_CLOCK`, after the first world frame, it does wait (`world_clock::sleep`): the title's hang
 /// watchdog counts thirty `Sleep(1000)` without a frame.
 pub extern "win64" fn Sleep(milliseconds: u32) {
-    if milliseconds == 0 || locked() {
+    if milliseconds == 0 {
+        sleep0_backoff::yield_or_backoff();
+        return;
+    }
+    if locked() {
         std::thread::yield_now();
         return;
     }

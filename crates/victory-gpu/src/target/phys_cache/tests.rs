@@ -146,3 +146,14 @@ fn canonical_desc_ignores_alignment_for_aliasing() {
     let writable = a.with_mips_and_flags(1, 1);
     assert_ne!(PhysDescKey::from_desc(&a), PhysDescKey::from_desc(&writable));
 }
+
+#[test]
+fn skip_ro_defaults_off_and_parses_truthy() {
+    assert!(!counters::skip_ro_from(None));
+    assert!(!counters::skip_ro_from(Some("")));
+    assert!(!counters::skip_ro_from(Some("0")));
+    assert!(!counters::skip_ro_from(Some("off")));
+    assert!(counters::skip_ro_from(Some("1")));
+    assert!(counters::skip_ro_from(Some(" true ")));
+    assert!(counters::skip_ro_from(Some("on")));
+}

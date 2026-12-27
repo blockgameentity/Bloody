@@ -89,7 +89,7 @@ pub(super) fn early(serial: &mut Option<parking_lot::MutexGuard<'static, ()>>, s
     if dev == 0 {
         return;
     }
-    FAST_NEXT_SWEEP_MS.store(fast_now_ms().saturating_add(SWEEP_INTERVAL.as_millis() as u64), Ordering::Relaxed);
+    FAST_NEXT_SWEEP_MS.store(fast_now_ms().saturating_add(sweep_ms()), Ordering::Relaxed);
     FAST_DEV_ADDR.store(dev, Ordering::Release);
     EARLY.fetch_add(1, Ordering::Relaxed);
     *serial = None;

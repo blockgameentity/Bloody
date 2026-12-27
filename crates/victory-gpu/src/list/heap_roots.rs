@@ -50,6 +50,54 @@ const FAST_WINDOW: usize = 1024;
 const FAST_MARGIN: usize = 4096;
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(4);
 const PUBLISH_COALESCE_MS: u64 = 2;
+
+pub(super) fn parse_coalesce_ms(val: Option<&str>) -> u64 {
+    val.and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(PUBLISH_COALESCE_MS, |n| n.min(100))
+}
+
+pub(super) fn parse_sweep_ms(val: Option<&str>) -> u64 {
+    val.and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or(SWEEP_INTERVAL.as_millis() as u64, |n| n.clamp(1, 250))
+}
+
+#[cold]
+fn init_coalesce_ms(slot: &AtomicU64) -> u64 {
+    let ms = parse_coalesce_ms(std::env::var("VICTORY_HEAP_PUBLISH_COALESCE_MS").ok().as_deref());
+    // Encode as `ms + 1` so `0` remains the uninitialized sentinel.
+    slot.store(ms + 1, Ordering::Relaxed);
+    ms
+}
+
+#[inline]
+pub(super) fn publish_coalesce_ms() -> u64 {
+    static MS: AtomicU64 = AtomicU64::new(0);
+    match MS.load(Ordering::Relaxed) {
+        0 => init_coalesce_ms(&MS),
+        enc => enc - 1,
+    }
+}
+
+#[cold]
+fn init_sweep_ms(slot: &AtomicU64) -> u64 {
+    let ms = parse_sweep_ms(std::env::var("VICTORY_HEAP_SWEEP_MS").ok().as_deref());
+    slot.store(ms, Ordering::Relaxed);
+    ms
+}
+
+#[inline]
+pub(super) fn sweep_ms() -> u64 {
+    static MS: AtomicU64 = AtomicU64::new(0);
+    match MS.load(Ordering::Relaxed) {
+        0 => init_sweep_ms(&MS),
+        ms => ms,
+    }
+}
+
+#[inline]
+pub(super) fn sweep_interval() -> std::time::Duration {
+    std::time::Duration::from_millis(sweep_ms())
+}
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(25);
 const MAX_RETRIES: u8 = 40;
 const RETRY_MOST: usize = 8192;
@@ -236,7 +284,7 @@ fn should_wake_worker() -> bool {
     }
     let now = fast_now_ms();
     if FAST_NEEDS_WORK.load(Ordering::Relaxed) {
-        now >= LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(PUBLISH_COALESCE_MS)
+        now >= LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(publish_coalesce_ms())
     } else {
         now >= FAST_NEXT_SWEEP_MS.load(Ordering::Relaxed)
     }
@@ -256,11 +304,11 @@ fn worker_loop() {
             let mut g = WORKER_PENDING.lock();
             if !*g && !FAST_NEEDS_WORK.load(Ordering::Acquire) && !heap_stamp::urgent_pending() {
                 if RANGE.1.load(Ordering::Acquire) == 0 { WORKER_CV.wait(&mut g); }
-                else { WORKER_CV.wait_for(&mut g, SWEEP_INTERVAL); }
+                else { WORKER_CV.wait_for(&mut g, sweep_interval()); }
             }
         }
         if FAST_DEV_ADDR.load(Ordering::Acquire) != 0 && !heap_stamp::urgent_pending() {
-            let until = LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(PUBLISH_COALESCE_MS);
+            let until = LAST_PUBLISH_MS.load(Ordering::Relaxed).saturating_add(publish_coalesce_ms());
             let now = fast_now_ms();
             if now < until {
                 let mut g = WORKER_PENDING.lock();
@@ -695,7 +743,7 @@ impl Heap {
             if fast_scan() {
                 let due = self
                     .last_sweep
-                    .is_none_or(|t| now.saturating_duration_since(t) >= SWEEP_INTERVAL);
+                    .is_none_or(|t| now.saturating_duration_since(t) >= sweep_interval());
                 if due {
                     self.last_sweep = Some(now);
                     let span = (self.high_written + FAST_MARGIN).min(readable).max(1);
@@ -952,7 +1000,7 @@ fn publish_once(allow_cached: bool) -> Option<(u32, u64)> {
     LAST_PUBLISH_MS.store(now_ms, Ordering::Relaxed);
     let dev_addr = crate::resource::device_address_of(start);
     if dev_addr != 0 && fast_scan() {
-        FAST_NEXT_SWEEP_MS.store(now_ms.saturating_add(SWEEP_INTERVAL.as_millis() as u64), Ordering::Relaxed);
+        FAST_NEXT_SWEEP_MS.store(now_ms.saturating_add(sweep_ms()), Ordering::Relaxed);
         FAST_DEV_ADDR.store(dev_addr, Ordering::Release);
         light::mark_published();
         if async_publish() { worker_ensure_started(); }

@@ -44,6 +44,27 @@ const SETS_PER_POOL: u32 = 2048;
 const MAX_BATCH_JOBS: usize = 16;
 const MAX_BATCH_SETS: u32 = 1024;
 
+pub(super) fn parse_max_batch_jobs(val: Option<&str>) -> usize {
+    val.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(MAX_BATCH_JOBS, |n| n.clamp(1, 128))
+}
+
+#[cold]
+fn init_max_batch_jobs(slot: &AtomicU64) -> usize {
+    let n = parse_max_batch_jobs(std::env::var("VICTORY_DETILE_BATCH_MAX").ok().as_deref());
+    slot.store(n as u64, Relaxed);
+    n
+}
+
+#[inline]
+fn max_batch_jobs() -> usize {
+    static MAX: AtomicU64 = AtomicU64::new(0);
+    match MAX.load(Relaxed) {
+        0 => init_max_batch_jobs(&MAX),
+        n => n as usize,
+    }
+}
+
 /// Recording and submitting one thread's batch (`dur.detile_flush.*`). It is outside the
 /// `detile_run` timer when a batch ends on its own, so read the two together.
 static FLUSH: crate::waitstat::Stat = crate::waitstat::Stat::dur_named("detile_flush");
@@ -348,7 +369,7 @@ pub(super) fn run(
         let b = b.borrow();
         b.depth > 0
             && b.work.st.as_ref().is_some_and(|queued| {
-                b.work.items.len() >= MAX_BATCH_JOBS
+                b.work.items.len() >= max_batch_jobs()
                     || b.pending_sets + n > MAX_BATCH_SETS
                     || queued.device_raw != st.device_raw
                     || (!page_bdas.is_empty() && b.pending_pages >= 8)
@@ -504,7 +525,7 @@ pub(super) fn batch_stats() -> (u64, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::enabled_with;
+    use super::{MAX_BATCH_JOBS, enabled_with, parse_max_batch_jobs};
 
     #[test]
     fn batched_detile_defaults_on_and_respects_zero_rollback() {
@@ -512,5 +533,15 @@ mod tests {
         assert!(enabled_with(Some("")));
         assert!(enabled_with(Some("1")));
         assert!(!enabled_with(Some("0")));
+    }
+
+    #[test]
+    fn max_batch_jobs_defaults_and_clamps() {
+        assert_eq!(parse_max_batch_jobs(None), MAX_BATCH_JOBS);
+        assert_eq!(parse_max_batch_jobs(Some("")), MAX_BATCH_JOBS);
+        assert_eq!(parse_max_batch_jobs(Some("bad")), MAX_BATCH_JOBS);
+        assert_eq!(parse_max_batch_jobs(Some("0")), 1);
+        assert_eq!(parse_max_batch_jobs(Some(" 64 ")), 64);
+        assert_eq!(parse_max_batch_jobs(Some("512")), 128);
     }
 }

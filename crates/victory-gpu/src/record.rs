@@ -505,20 +505,33 @@ impl Handoff {
 /// it, and the queue itself is locked by the device (`Device::queue_access`).
 static SHARED_QUEUE: std::sync::OnceLock<Option<Shared>> = std::sync::OnceLock::new();
 
+pub(crate) fn init_driver_name_enabled(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1" | "on" | "true"))
+}
+
 pub fn shared() -> Option<&'static Shared> {
     SHARED_QUEUE
-        .get_or_init(|| match Recorder::open(c"victory", &[], 64) {
-            Ok(Some(recorder)) => Some(Shared::new(recorder)),
-            Ok(None) => {
-                tracing::warn!(
-                    "no Vulkan device on this machine: the console's command \
-                     stream is recorded and not submitted"
-                );
-                None
-            }
-            Err(e) => {
-                tracing::warn!(%e, "the Vulkan queue could not be opened");
-                None
+        .get_or_init(|| {
+            let opened = {
+                let _drv_name = init_driver_name_enabled(
+                    std::env::var("VICTORY_VULKAN_INIT_DRIVER_NAME").ok().as_deref(),
+                )
+                .then(|| crate::pipeline::thread_name::ScopedThreadName::enter(c"vk-drv-init"));
+                Recorder::open(c"victory", &[], 64)
+            };
+            match opened {
+                Ok(Some(recorder)) => Some(Shared::new(recorder)),
+                Ok(None) => {
+                    tracing::warn!(
+                        "no Vulkan device on this machine: the console's command \
+                         stream is recorded and not submitted"
+                    );
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(%e, "the Vulkan queue could not be opened");
+                    None
+                }
             }
         })
         .as_ref()

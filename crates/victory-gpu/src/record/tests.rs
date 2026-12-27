@@ -161,3 +161,14 @@ fn parallel_record_gate_checks_non_empty_streams_and_command_threshold() {
     assert!(!should_parallel_record(&[small.clone(), small.clone()]));
     assert!(should_parallel_record(&[big.clone(), big]));
 }
+
+#[test]
+fn init_driver_name_defaults_off_and_parses_truthy() {
+    assert!(!init_driver_name_enabled(None));
+    assert!(!init_driver_name_enabled(Some("")));
+    assert!(!init_driver_name_enabled(Some("0")));
+    assert!(!init_driver_name_enabled(Some("off")));
+    assert!(init_driver_name_enabled(Some("1")));
+    assert!(init_driver_name_enabled(Some(" on ")));
+    assert!(init_driver_name_enabled(Some("true")));
+}

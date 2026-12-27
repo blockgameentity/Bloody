@@ -19,7 +19,7 @@ use victory_vulkan::image::{Image, Memory};
 use crate::resource::ResourceDesc;
 
 mod counters;
-use counters::{fast_write_enabled, register_counters};
+use counters::{fast_write_enabled, register_counters, skip_ro_enabled};
 
 /// A reference-counted `Image` whose lifetime drives `image.live` counters.
 pub(crate) struct TrackedImage {
@@ -369,6 +369,12 @@ pub(crate) fn lookup_for(
     } else {
         LOOKUPS_TARGET.add(1);
     }
+    if skip_ro_enabled() && want_read_only == Some(true) {
+        if !is_placed {
+            MISS_ABSENT_TARGET.add(1);
+        }
+        return None;
+    }
     if !HAS_ENTRIES.load(Relaxed) {
         if !is_placed {
             MISS_ABSENT_TARGET.add(1);
@@ -449,6 +455,9 @@ pub(crate) fn record(
 ) {
     register_counters();
     if shader_read_only {
+        if skip_ro_enabled() {
+            return;
+        }
         RECORDS_RO.add(1);
     } else {
         RECORDS_RW.add(1);

@@ -4,7 +4,7 @@
 /// Temporarily renames the calling thread on Linux and restores its previous
 /// name on drop. Any thread created via `clone()` while this guard is held
 /// inherits `temp` instead of the caller's original name.
-pub(super) struct ScopedThreadName {
+pub(crate) struct ScopedThreadName {
     #[cfg(target_os = "linux")]
     prev: [libc::c_char; 16],
     #[cfg(target_os = "linux")]
@@ -13,7 +13,7 @@ pub(super) struct ScopedThreadName {
 
 impl ScopedThreadName {
     #[inline]
-    pub(super) fn enter(temp: &std::ffi::CStr) -> Self {
+    pub(crate) fn enter(temp: &std::ffi::CStr) -> Self {
         #[cfg(target_os = "linux")]
         {
             let mut prev = [0 as libc::c_char; 16];

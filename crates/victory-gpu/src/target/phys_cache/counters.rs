@@ -22,6 +22,29 @@ pub(super) fn fast_write_enabled() -> bool {
     }
 }
 
+pub(super) fn skip_ro_from(val: Option<&str>) -> bool {
+    matches!(val.map(str::trim), Some("1" | "on" | "true"))
+}
+
+#[cold]
+fn init_skip_ro(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = skip_ro_from(std::env::var("VICTORY_PHYS_CACHE_SKIP_RO").ok().as_deref());
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// Whether read-only placed textures bypass `phys_cache` recording/lookup
+/// (default OFF; `VICTORY_PHYS_CACHE_SKIP_RO=1` enables).
+#[inline]
+pub(super) fn skip_ro_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_skip_ro(&ON),
+    }
+}
+
 #[cold]
 fn register_counters_slow() {
     static REGISTERED: Once = Once::new();

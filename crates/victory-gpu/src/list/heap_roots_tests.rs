@@ -695,3 +695,22 @@ mod wave10_heap_publish_tests {
         assert!(out.is_empty());
     }
 }
+
+#[test]
+fn parse_timing_overrides_default_and_clamp() {
+    assert_eq!(parse_coalesce_ms(None), PUBLISH_COALESCE_MS);
+    assert_eq!(parse_coalesce_ms(Some("")), PUBLISH_COALESCE_MS);
+    assert_eq!(parse_coalesce_ms(Some("bad")), PUBLISH_COALESCE_MS);
+    assert_eq!(parse_coalesce_ms(Some("0")), 0);
+    assert_eq!(parse_coalesce_ms(Some(" 8 ")), 8);
+    assert_eq!(parse_coalesce_ms(Some("999")), 100);
+
+    let default_sweep = SWEEP_INTERVAL.as_millis() as u64;
+    assert_eq!(parse_sweep_ms(None), default_sweep);
+    assert_eq!(parse_sweep_ms(Some("")), default_sweep);
+    assert_eq!(parse_sweep_ms(Some("bad")), default_sweep);
+    assert_eq!(parse_sweep_ms(Some("0")), 1);
+    assert_eq!(parse_sweep_ms(Some(" 16 ")), 16);
+    assert_eq!(parse_sweep_ms(Some("999")), 250);
+}
+
