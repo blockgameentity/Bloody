@@ -28,8 +28,9 @@ pub fn declare(program: &NativeProgram, windows: &[(u64, u64, u64)]) {
 
 /// With [`DECLARED`]: whether `word0` of a V# is no descriptor of a table window (a descriptor index past the table reads
 /// data). The translation finds no stamp there and answers as for a null view.
-pub(super) fn no_view(word0: u32) -> bool {
-    DECLARED.get() && word0 != super::fake::MAGIC
+pub(super) fn no_view(word0: u32, word1: u32) -> bool {
+    let root_desc = (0x20..0x40).contains(&(word1 & 0xffff)) && (word0 & 0x0fff_ffff) == 0;
+    DECLARED.get() && word0 != super::fake::MAGIC && !root_desc
 }
 
 /// The stride declared for the view whose descriptor is at `descriptor`.

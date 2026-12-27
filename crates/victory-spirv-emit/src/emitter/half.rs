@@ -256,7 +256,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Two singles as two halves of one `u32`, rounded to nearest even (`PackHalf2x16`).
-    fn pack_halves_rne(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
+    pub(super) fn pack_halves_rne(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
         let pair = b.composite_construct(self.types.f32_2, &[low, high]);
         self.glsl(b, self.types.u32_, Glsl::PackHalf2x16, &[pair])
     }
@@ -323,6 +323,35 @@ impl<'a> Emitter<'a> {
             }
         } else {
             low
+        };
+        Ok(b.bitcast(self.types.i32_, out))
+    }
+
+    /// A 16-bit result that preserves the unwritten half in both `op_sel[3]`
+    /// positions (`v_interp_p2_f16`, RDNA2 ISA section 12.12).
+    pub(super) fn finish_half_field_keep(
+        &mut self,
+        b: &mut Builder,
+        inst: &Inst,
+        v: &Valu,
+        dst: Reg,
+        field: Id,
+    ) -> Result<Id, Error> {
+        if v.opsel & 8 != 0 && v.sdwa.is_none() {
+            return self.finish_half_field(b, inst, v, dst, field);
+        }
+        let u32_ = self.types.u32_;
+        let low_mask = b.constant_u32(0xFFFF);
+        let low = b.bitwise_and(u32_, field, low_mask);
+        let old = inst.read(dst).and_then(|value| self.load_i32(b, value));
+        let out = match old {
+            Some(old) => {
+                let old = b.bitcast(u32_, old);
+                let high_mask = b.constant_u32(0xFFFF_0000);
+                let kept = b.bitwise_and(u32_, old, high_mask);
+                b.bitwise_or(u32_, kept, low)
+            }
+            None => low,
         };
         Ok(b.bitcast(self.types.i32_, out))
     }

@@ -50,12 +50,17 @@ pub(crate) struct Prep<'m> {
     /// Pointee type ID of pointer-producing instructions (`OpAccessChain`,
     /// `OpInBoundsAccessChain`, `OpConvertUToPtr`, `OpBitcast`).
     pub ptr_pointee: HashMap<u32, u32>,
+    /// A `Fragment` entry point: every invocation has outputs of its own.
+    pub fragment: bool,
 }
 
 impl Prep<'_> {
     /// Whether every invocation of the workgroup sees one copy of `var`.
     pub fn shared(&self, var: u32) -> bool {
-        matches!(self.class.get(&var), Some(&(OUTPUT | WORKGROUP | STORAGE_BUFFER)))
+        match self.class.get(&var) {
+            Some(&OUTPUT) => !self.fragment,
+            class => matches!(class, Some(&(WORKGROUP | STORAGE_BUFFER))),
+        }
     }
 }
 
@@ -73,12 +78,14 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
     let mut var_types = HashMap::new();
     let mut body = None;
     let mut ftz32 = false;
+    let mut fragment = false;
     let mut array_strides: HashMap<u32, u32> = HashMap::new();
     let mut member_offsets: HashMap<(u32, u32), u32> = HashMap::new();
     for (at, i) in insts.iter().enumerate() {
         let o = &i.operands;
         match i.op {
             11 => glsl_sets.push(o[0]),
+            15 => fragment = o[0] == 4,
             // `OpExecutionMode %main DenormFlushToZero 32`.
             16 if o.get(1) == Some(&4460) && o.get(2) == Some(&32) => ftz32 = true,
             71 if o.get(1) == Some(&6) => {
@@ -245,5 +252,6 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
         array_strides,
         member_offsets,
         ptr_pointee,
+        fragment,
     }
 }

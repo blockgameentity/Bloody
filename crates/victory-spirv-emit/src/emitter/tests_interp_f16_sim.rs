@@ -76,9 +76,10 @@ fn program(preset_v5: Option<u32>, m: Mods) -> Vec<u32> {
 #[test]
 fn p2_f16_makes_a_half_in_the_low_dword_half() {
     let got = run(&program(Some(0xFFFF_FFFF), Mods::default()), 1.5, &[Reg::V(5), Reg::V(6)]);
-    // The low half is f16(1.5) = 0x3e00 and the high half is cleared (a 16-bit result); the
-    // consumer reads 1.5 back.
-    assert_eq!(got, [0x0000_3E00, 1.5f32.to_bits()]);
+    // The low half is f16(1.5) = 0x3e00 and the high half is kept when VICTORY_INTERP_F16_KEEP
+    // is on (RDNA2 §12.12), cleared with =0; the consumer reads 1.5 back.
+    let expected = if super::interp::keep_high() { 0xFFFF_3E00 } else { 0x0000_3E00 };
+    assert_eq!(got, [expected, 1.5f32.to_bits()]);
 }
 
 #[test]
@@ -102,4 +103,13 @@ fn p2_f16_with_op_sel_3_writes_the_high_half_and_keeps_the_low() {
     let high = Mods { opsel: 8, ..Mods::default() };
     let got = run(&program(Some(0x0000_ABCD), high), 1.5, &[Reg::V(5)]);
     assert_eq!(got, [0x3E00_ABCD]);
+}
+
+#[test]
+fn mov_f32_on_fp16_row_writes_half() {
+    // VINTRP: (0b110010 << 26) | (v5 << 18) | (v_interp_mov_f32=2 << 16) | (attr0.x=0 << 8) | p0=2.
+    let v_interp_mov_f32 = (0b110010u32 << 26) | (5 << 18) | (2 << 16) | 2;
+    let got = run(&[v_interp_mov_f32, S_ENDPGM], 1.5, &[Reg::V(5)]);
+    let expected = if super::interp::mov_f16() { 0x0000_3E00 } else { 1.5f32.to_bits() };
+    assert_eq!(got, [expected]);
 }

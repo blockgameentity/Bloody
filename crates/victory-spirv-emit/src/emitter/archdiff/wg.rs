@@ -45,7 +45,7 @@ pub(super) struct WaveRun {
     masks: BTreeSet<Key>,
     written: BTreeMap<Key, u64>,
     pub(super) exports: Vec<(usize, u8, [Option<u32>; 4])>,
-    sent: Option<u32>,
+    pub(super) sent: Option<u32>,
     state: u8,
 }
 
@@ -473,11 +473,9 @@ fn compare_once(
             out.add(format!("mem:{kind}:{tag}"), format!("{addr:#x} native {x:x?} translated {y:x?}"), 0);
         }
     }
-    if mesh {
-        mesh_outputs(&runs, &g, width, subgroup as usize, &mut out);
-    }
+    let outputs = if mesh { super::mesh_outputs::compare(program, p, runs, &g, width, subgroup as usize, &mut out) } else { 0 };
     Ok(if out.classes.is_empty() {
-        WgVerdict::Match { invocations: total, registers: compared, stores: native_mem.log.len() + texels }
+        WgVerdict::Match { invocations: total, registers: compared, stores: native_mem.log.len() + texels + outputs }
     } else {
         WgVerdict::Mismatch(out.finish())
     })
@@ -495,7 +493,7 @@ impl Tally {
         *e.0.entry(sg).or_default() += 1;
     }
 
-    fn finish(self) -> Vec<(String, String)> {
+    pub(super) fn finish(self) -> Vec<(String, String)> {
         self.classes
             .into_iter()
             .map(|(c, (by, ex))| {
@@ -503,83 +501,6 @@ impl Tally {
                 (c, format!("[{}] e.g. {ex}", sgs.join(" ")))
             })
             .collect()
-    }
-}
-
-/// Allocation counts, positions and primitives of a mesh workgroup.
-fn mesh_outputs(runs: &[WaveRun], g: &group::Group, width: usize, subgroup: usize, out: &mut Tally) {
-    let sent: Vec<u32> = runs.iter().filter_map(|r| r.sent).collect();
-    let Some(&m0) = sent.first() else { return };
-    let (nv, np) = ((m0 & 0xfff) as usize, (m0 >> 12 & 0xfff) as usize);
-    for (k, c) in g.mesh.iter().enumerate() {
-        if *c != Some((nv as u32, np as u32)) {
-            out.add("mesh:counts".into(), format!("inv {k}: native ({nv}, {np}) translated {c:?}"), k / subgroup);
-        }
-    }
-    // Native exports by thread: the last of each target.
-    let mut pos: HashMap<usize, [Option<u32>; 4]> = HashMap::new();
-    let mut prim: HashMap<usize, u32> = HashMap::new();
-    for (w, r) in runs.iter().enumerate() {
-        for (lane, target, ch) in &r.exports {
-            match target {
-                12 => {
-                    pos.insert(w * width + lane, *ch);
-                }
-                20 => {
-                    prim.insert(w * width + lane, ch[0].unwrap_or(0));
-                }
-                _ => {}
-            }
-        }
-    }
-    if std::env::var_os("ARCHDIFF_WG_VERBOSE").is_some() {
-        eprintln!("mesh outputs: native counts ({nv}, {np}), {} native position exports, {} primitive exports, {} waves sent", pos.len(), prim.len(), sent.len());
-    }
-    let prim_var = g.builtins.iter().find(|b| b.1 == 5296).and_then(|b| g.shared.get(&b.0));
-    let vert_var = g.shared.values().find(|v| matches!(v, Val::Comp(items) if items.first().is_some_and(is_vertex_block)));
-    if let Some(Val::Comp(verts)) = vert_var {
-        for t in 0..nv.min(verts.len()) {
-            let Some(want) = pos.get(&t) else { continue };
-            let got = match &verts[t] {
-                Val::Comp(m) => vec4_bits(&m[0]),
-                _ => None,
-            };
-            let ok = got.is_some_and(|g| want.iter().zip(g).all(|(w, g)| w.is_none_or(|w| near(w, g))));
-            if !ok {
-                out.add("mesh:position".into(), format!("vertex {t}: native {want:x?} translated {got:x?}"), t / subgroup);
-            }
-        }
-    }
-    if let Some(Val::Comp(tris)) = prim_var {
-        let written_limit = nv.min(g.mesh.len()).min(128) as u32;
-        for t in 0..np.min(tris.len()) {
-            let Some(&raw) = prim.get(&t) else { continue };
-            let indices = [0, 10, 20].map(|shift| (raw >> shift) & 0x1ffu32);
-            let want = if raw >> 31 != 0 || indices.iter().any(|&i| i >= written_limit) { [0; 3] } else { indices };
-            let got: Vec<u32> = match &tris[t] {
-                Val::Comp(c) => c.iter().map(|x| if let Val::Int(i) = x { *i } else { u32::MAX }).collect(),
-                _ => vec![],
-            };
-            if got != want {
-                out.add("mesh:primitive".into(), format!("prim {t}: native {want:?} (raw {raw:#x}) translated {got:?}"), t / subgroup);
-            }
-        }
-    }
-}
-
-fn is_vertex_block(v: &Val) -> bool {
-    matches!(v, Val::Comp(m) if m.first().is_some_and(|p| vec4_bits(p).is_some()))
-}
-
-fn vec4_bits(v: &Val) -> Option<[u32; 4]> {
-    let Val::Comp(c) = v else { return None };
-    let f = |x: &Val| match x {
-        Val::Float(f) => Some(f.to_bits()),
-        _ => None,
-    };
-    match c.as_slice() {
-        [a, b, c, d] => Some([f(a)?, f(b)?, f(c)?, f(d)?]),
-        _ => None,
     }
 }
 

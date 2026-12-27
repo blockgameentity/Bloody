@@ -133,6 +133,8 @@ thread_local! {
     /// Every seeded word is an integer under 64: for programs whose loops count to a loaded word, which a float's bits
     /// (`0x40xx_xxxx` trips) never lets end.
     pub static SMALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// As `ARCHDIFF_FLOATS=1`: every seeded word is a float.
+    pub static FLOATS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// SplitMix64: a seeded, address-keyed hash.
@@ -181,7 +183,7 @@ impl Mem {
         // a program feeds loaded words back into addresses; a minority are floats.
         // `ARCHDIFF_FLOATS=1`: every datum a float (constant buffers of a pixel program are
         // floats; small integers read as floats are denormals the console flushes).
-        let floats = std::env::var_os("ARCHDIFF_FLOATS").is_some();
+        let floats = FLOATS.get() || std::env::var_os("ARCHDIFF_FLOATS").is_some();
         match h & 7 {
             _ if floats => {
                 let sign = (lo >> 31) << 31;
