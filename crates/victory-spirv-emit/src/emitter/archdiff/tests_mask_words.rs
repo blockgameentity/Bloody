@@ -218,3 +218,46 @@ fn masks_read_as_data_are_the_waves() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+const BOTH: &str = "moved, counted and select";
+
+/// A pair put together from two moved halves is a lane mask again: each lane has its own bit of it.
+#[test]
+fn two_moved_halves_are_a_lane_mask_again() {
+    let mask = [sop1(W64.bcnt, 10, EXEC), vopc(LT, int(4), 0), sop2(W64.and, 4, VCC, EXEC)];
+    let scc_1 = sop2(W32.and, 9, int(1), int(1));
+    let halves = |dst: u32| [sop1(W32.mov, dst, 4), sop1(W32.mov, dst + 1, 5)];
+    let chosen = [scc_1, sop2(0x0A, 6, 4, int(0)), sop2(0x0A, 7, 5, int(0))]; // s_cselect_b32
+    let pick = [0xD501_0003, int(9) | int(7) << 9 | 6 << 18, END]; // v_cndmask_b32 v3, 9, 7, s[6:7]
+    let under = |save: u32| [mov(3, int(9)), save, mov(3, int(7)), sop1(W64.mov, EXEC, 8), END];
+    let programs: Vec<(&str, Vec<u32>)> = vec![
+        ("moved, select", [&mask[..], &halves(6), &pick].concat()),
+        ("chosen, select", [&mask[..], &chosen, &pick].concat()),
+        ("moved, exec", [&mask[..], &halves(6), &under(sop1(W64.and_save, 8, 6))].concat()),
+        ("chosen, exec", [&mask[..], &chosen, &under(sop1(W64.and_save, 8, 6))].concat()),
+        ("moved, vcc", [&mask[..], &halves(VCC), &[mov(1, int(7)), 0x0200_0000 | 3 << 17 | 1 << 9 | int(9), END]].concat()),
+        ("moved, and, select", [&mask[..], &halves(6), &[sop2(W64.and, 6, 6, EXEC)], &pick].concat()),
+        // Known gap, with the switch off too: one register cannot be the word and the bit. The bit is kept, the count is wrong.
+        (BOTH,  [&mask[..], &halves(6), &[sop1(W32.bcnt, 2, 6), mov(2, 2)], &pick].concat()),
+    ];
+    // SAFETY: nextest runs each test in its own process; this test is single-threaded.
+    unsafe { std::env::set_var("ARCHDIFF_NO_UB", "1") };
+    // SAFETY: as above.
+    unsafe { std::env::set_var("ARCHDIFF_IGNORE", "S4,S5,S6,S7,S8,S9,S106,S107,Scc") };
+    let mut bad = Vec::new();
+    for on in ["0", "1"] {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_MASK_HALVES", on) };
+        for (what, words) in &programs {
+            for host in [32, 64] {
+                let v = wg::compare(&make(words, true), 7, host, None);
+                println!("halves {on} host {host} {what}: {v:?}");
+                let selects = *what == BOTH && matches!(&v, WgVerdict::Mismatch(m) if !format!("{m:?}").contains("v_cndmask"));
+                if on == "1" && !selects && !matches!(v, WgVerdict::Match { registers: 1.., .. }) {
+                    bad.push(format!("host {host} {what}: {v:?}"));
+                }
+            }
+        }
+    }
+    assert_eq!(bad, Vec::<String>::new());
+}

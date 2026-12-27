@@ -8,10 +8,12 @@
 //! lanes whose light had passed and 0 in the others: a cluster kept no light but the first of each 32.
 //!
 //! A move counts as a read of the word if nothing made from it is a mask again (half of a pair that structurisation
-//! knows, EXEC, a `v_writelane_b32` that may spill it) and something else than such moves reads it.
+//! knows, EXEC, a `v_writelane_b32` that may spill it, a register read as a lane mask: [`reads_mask`]) and something
+//! else than such moves reads it. A copy read both ways stays the lane's bit, so its number is wrong, as before.
 //! On a 32-lane host the other half's word needs the exact plan (`lane_exact`), which this rule does not ask for: the two
 //! archive programs it changes (993228c8, e7f24940) have it.
 
+use victory_shader::gfx10::{Fields, Operand};
 use victory_shader::ir::{EXEC, Inst, Program, Reg, Value};
 use victory_shader::structure::Structured;
 use victory_spirv::builder::Builder;
@@ -23,6 +25,24 @@ use super::mask_words::mask_op;
 
 fn enabled() -> bool {
     std::env::var_os("VICTORY_MASK_HALVES").is_none_or(|v| v != "0")
+}
+
+/// Whether `inst` takes `v` for lane bits: two halves moved apart and used as a pair again (`v_cndmask_b32 .., s[6:7]`,
+/// `s_and_saveexec_b64 .., s[6:7]`) are no mask structurisation lists, and such a reader asks if the register is 0.
+fn reads_mask(inst: &Inst, v: Value) -> bool {
+    let name = inst.name();
+    if name.starts_with("s_cbranch_vcc") || mask_op(name, true).is_some() {
+        return true;
+    }
+    let Fields::Valu(f) = &inst.fields else { return false };
+    let fmas = name.starts_with("v_div_fmas");
+    if !(fmas || name.starts_with("v_cndmask") || name.contains("_co_ci_")) {
+        return false;
+    }
+    // The other operands are numbers; `v_div_fmas` has three and reads VCC.
+    let numbers = if fmas { 3 } else { 2 };
+    let number = |r: Reg| f.src.iter().take(numbers).any(|o| matches!(*o, Operand::Scalar { code, .. } if Reg::S(code) == r));
+    inst.reads.iter().any(|r| r.1 == v && !number(r.0))
 }
 
 /// `(block, instruction)` of each `_b32` move of half a mask whose result is only ever a number.
@@ -65,7 +85,7 @@ pub(super) fn read_as_numbers(ir: &Program, st: &Structured) -> HashSet<(usize, 
             work.extend(joins.get(&v).into_iter().flatten());
             for &at in readers.get(&v).into_iter().flatten() {
                 let inst = &ir.blocks[at.0].insts[at.1];
-                if inst.name() == "v_writelane_b32" {
+                if inst.name() == "v_writelane_b32" || reads_mask(inst, v) {
                     continue 'moves;
                 }
                 if mask_op(inst.name(), false).is_none() {
