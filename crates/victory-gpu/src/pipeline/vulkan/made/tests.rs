@@ -211,3 +211,26 @@ fn a_cached_make_that_does_not_come_costs_one_share_and_no_more() {
     assert!(slot.wait_shared(&share), "it had its time: not the old wait either");
     assert!(again.elapsed() < limit / 2, "took {:?}", again.elapsed());
 }
+
+/// w405: the first world frame and a cut ask for many cached pipelines at once.
+#[test]
+fn many_cached_makes_under_way_are_a_burst_until_they_are_done() {
+    let _serial = crate::test_serial::lock();
+    let slots: Vec<Arc<Slot>> = (0..8).map(|_| Arc::default()).collect();
+    for slot in &slots {
+        assert!(!super::draw_wait::burst());
+        slot.set_known(false);
+        slot.set_known(true);
+        slot.set_known(true);
+    }
+    assert!(super::draw_wait::burst());
+    drop(slots[0].completion());
+    assert!(!super::draw_wait::burst(), "seven are left");
+    for slot in &slots {
+        drop(slot.completion());
+        drop(slot.completion());
+    }
+    slots[0].set_known(true);
+    assert!(!super::draw_wait::burst(), "each was counted once and left once");
+    drop(slots[0].completion());
+}

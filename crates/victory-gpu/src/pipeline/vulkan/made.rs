@@ -11,6 +11,7 @@ use victory_vulkan::pipeline::Pipeline;
 use victory_vulkan::stream::Command;
 
 use super::super::Shader;
+use super::super::cold_evict::now_ms;
 use super::super::draw_wait;
 use super::super::cold_evict::{STATE_EMPTY, STATE_EVICTING, STATE_READY, STATE_REFUSED};
 use super::{COUNTS, MADE_US, layout_with_sets};
@@ -47,7 +48,8 @@ pub(super) struct Slot {
     /// A bind of a draw made once outlived its wait (`super::super::bind_wait`).
     pub(super) bind_waited: AtomicBool,
     /// The warm book holds it: a cached make, which a submission waits for (`super::super::draw_wait`), and how long they did (us).
-    pub(super) known: AtomicBool,
+    known: AtomicBool,
+    open: draw_wait::Open,
     draw_waited_us: AtomicU64,
     /// A fast-linked pipeline's optimised relink (`super::super::linked::relinks`),
     /// bound instead once it is made. The fast one stays in `live`: lists
@@ -62,12 +64,6 @@ pub(super) struct Slot {
     running: AtomicBool,
     /// A submission found it queued and did not wait ([`Slot::wait_for_mode`]).
     skipped_queued: AtomicBool,
-}
-
-/// Milliseconds since the first call, plus one (0 stays "never").
-fn now_ms() -> u64 {
-    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
-    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
 impl Slot {
@@ -100,7 +96,7 @@ impl Slot {
         let now = crate::frame::current();
         if self.last_used_frame.load(Ordering::Relaxed) != now {
             self.last_used_frame.store(now, Ordering::Relaxed);
-            self.last_used_ms.store(super::super::cold_evict::now_ms(), Ordering::Relaxed);
+            self.last_used_ms.store(now_ms(), Ordering::Relaxed);
             super::super::cold_evict::maybe_sweep(now);
         }
     }
@@ -147,7 +143,7 @@ impl Slot {
             Some(pipeline) => {
                 self.store_backed.store(store_backed, Ordering::Release);
                 self.last_used_frame.store(crate::frame::current(), Ordering::Release);
-                self.last_used_ms.store(super::super::cold_evict::now_ms(), Ordering::Release);
+                self.last_used_ms.store(now_ms(), Ordering::Release);
                 self.live.store(Some(pipeline));
                 self.state.store(STATE_READY, Ordering::Release);
                 if self.evicted.swap(false, Ordering::AcqRel) {
@@ -281,13 +277,7 @@ impl Slot {
     /// Waits only for a compile that was actually started, and at most
     /// [`wait_limit`]; a compile that outlived that once is not waited for
     /// again (its binds are null until it lands, as on a recording thread).
-    ///
-    /// Submission runs on the title's own thread (`ExecuteCommandLists`). An
-    /// unbounded wait there sat behind a 10-17 s compute compile on the shared
-    /// worker pool, the title's frame heartbeat stopped, and its hang watchdog
-    /// wrote to null 30 s later (`+0x23cf683`, `target/loop/mips-3`: the
-    /// submitting thread in this wait at both `--stacks-at 42,52`, `pipeline-0`
-    /// inside `create_compute_pipelines`).
+    /// Unbounded, this wait on the title's submitting thread ended in its hang watchdog (`+0x23cf683`, `target/loop/mips-3`).
     pub(super) fn wait(&self) {
         if self.known.load(Ordering::Acquire) && self.started.load(Ordering::Acquire) && self.wait_shared(draw_wait::share()) {
             return;
@@ -298,7 +288,7 @@ impl Slot {
     /// Waits for a cached make, queued or not, out of the frame's share. `true`: it waited, or did in an earlier frame for as long as one may.
     fn wait_shared(&self, share: &draw_wait::Share) -> bool {
         let spent = std::time::Duration::from_micros(self.draw_waited_us.load(Ordering::Acquire));
-        let Some(limit) = share.left(crate::frame::current(), std::time::Instant::now(), spent) else { return false };
+        let Some(limit) = share.left(crate::frame::current(), std::time::Instant::now(), spent, draw_wait::burst()) else { return false };
         if limit.is_zero() {
             return true;
         }
@@ -314,6 +304,14 @@ impl Slot {
         self.draw_waited_us.fetch_add(took.as_micros() as u64, Ordering::AcqRel);
         share.spent(took, made);
         true
+    }
+
+    /// `cached`: the warm book holds it.
+    pub(super) fn set_known(&self, cached: bool) {
+        self.known.store(cached, Ordering::Release);
+        if cached {
+            self.open.begin();
+        }
     }
 
     /// A worker takes the compile up (`true`), or it goes back to a queue
@@ -393,6 +391,7 @@ impl Drop for Complete {
     fn drop(&mut self) {
         let mut done = self.0.done.lock();
         *done = true;
+        self.0.open.end();
         self.0.finished.notify_all();
     }
 }

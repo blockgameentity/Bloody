@@ -514,7 +514,9 @@ fn bind_or_queue_plain(
             if first {
                 super::hot_pipelines::note_graphics(shaders, color, depth, topology, &draw.elements, dual);
                 super::counters::miss(draw, shaders, color, depth, topology);
-                if let Some(command) = prelink::consume(&slot, topology, shaders) {
+                if let Some(command) = prelink::consume(&slot, topology, shaders)
+                    .or_else(|| inline_link::link(&slot, shaders, color, depth, topology, &draw.elements, dual))
+                {
                     return Some(command);
                 }
             }
@@ -535,7 +537,7 @@ fn bind_or_queue_plain(
                 let (shaders, color, elements) = (shaders.to_vec(), color.to_vec(), draw.elements.clone());
                 // In the warm book: a cache hit another lane may borrow (`lane_borrow`).
                 let cheap = super::known_hot::graphics(&shaders, &color, depth, topology, &elements, dual);
-                slot.known.store(cheap, Ordering::Release);
+                slot.set_known(cheap);
                 let slot_job = slot.clone();
                 let initial_lane = if non_mesh {
                     super::async_make::Lane::FastGraphics
@@ -717,6 +719,9 @@ fn build_async(
     if ok {
         // A compile that took seconds is not a cheap hit next run (`slow_list`).
         super::slow_list::note(&entry.format(), compile_began.elapsed());
+        if parts_ready {
+            inline_link::measured(compile_began.elapsed());
+        }
     }
     super::waits::worked(super::waits::id_of(&slot), picked_up.elapsed());
     let mut complete = Some(complete);
@@ -966,6 +971,7 @@ pub(super) fn warm(
 }
 
 mod whole;
+mod inline_link;
 mod prelink;
 pub(super) use prelink::prefetch;
 

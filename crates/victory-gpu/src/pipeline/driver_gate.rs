@@ -173,6 +173,11 @@ fn init_enabled(cell: &std::sync::atomic::AtomicU8) -> bool {
     on
 }
 
+/// Whether the driver is refusing builds now: nothing may enter it on a thread of the title then.
+pub(crate) fn storming() -> bool {
+    enabled() && STATE.lock().active(Instant::now())
+}
+
 fn cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| env_u64("VICTORY_DRIVER_CREATES").unwrap_or(0) as usize)
