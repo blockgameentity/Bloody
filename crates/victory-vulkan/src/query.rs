@@ -160,7 +160,7 @@ fn outcome(result: Result<(), vk::Result>) -> Result<bool, String> {
 /// the buffer asks for 64-bit results, so what a title reads is the shape it
 /// expects rather than whatever the driver would have written.
 pub struct Pool {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     pool: vk::QueryPool,
     kind: Kind,
     count: u32,
@@ -193,7 +193,7 @@ impl Pool {
         let pool = unsafe { device.device().create_query_pool(&info, None) }
             .map_err(|e| format!("vkCreateQueryPool({count} of {kind:?}): {e}"))?;
         Ok(Pool {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             pool,
             kind,
             count,

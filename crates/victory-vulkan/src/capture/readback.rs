@@ -51,7 +51,7 @@ pub fn tracked_layout(image: &Image) -> i32 {
 
 /// One submitted batch of copies.
 pub struct Pending {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     pool: vk::CommandPool,
     fence: Fence,
     heap: Heap,
@@ -233,7 +233,7 @@ fn submit_batch(
         let _queue = device.queue_access();
         crate::submit2::submit(device, &[cb], waits, &[], fence.handle()).map_err(&fail)?;
     }
-    Ok(Pending { device: raw.clone(), pool, fence, heap, buffer, items })
+    Ok(Pending { device: crate::device::DeviceTable::of(&raw), pool, fence, heap, buffer, items })
 }
 
 impl Pending {

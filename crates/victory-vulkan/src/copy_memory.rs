@@ -175,7 +175,7 @@ pub fn record_run(commands: &CommandBuffer<'_>, copies: &[&MemoryCopy]) {
 /// the host reads once the queue has completed the copy: a snapshot of a
 /// range of title memory taken at one point of the card's work.
 pub struct Staging {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     heap: crate::heap::Heap,
     buffer: vk::Buffer,
     /// Whether this made `buffer` (a device-class heap's own spanning buffer is the heap's to free).
@@ -235,7 +235,7 @@ impl Staging {
         })();
         match made {
             Ok((buffer, owned)) => Ok(Staging {
-                device: device.device().clone(),
+                device: crate::device::DeviceTable::of(device.device()),
                 heap,
                 buffer,
                 owned,

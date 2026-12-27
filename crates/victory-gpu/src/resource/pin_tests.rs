@@ -160,3 +160,22 @@ fn readers_with_a_pin_race_releases() {
         assert!(freed.iter().filter(|&&k| k == key).count() >= times, "a texture was never freed");
     }
 }
+
+/// A resource was 1,848 bytes: a mirrored heap's `Buffer` holds its device's function table, by value (1,640 bytes) until
+/// 2026-12-27, and `Backing` has the room for it inline whether the resource is mirrored or only placed in a heap.
+#[test]
+fn a_resource_takes_216_bytes_and_the_counter_follows_it() {
+    let _serial = crate::test_serial::lock();
+    assert_eq!(size_of::<Resource>(), 1848 - 1632);
+    let read = || {
+        let mut out = Vec::new();
+        fields(&mut out);
+        let of = |name: &str| out.iter().find(|(n, _)| n == name).unwrap().1;
+        (of("resource.live"), of("resource.live_bytes"))
+    };
+    let before = read().0;
+    let buffer = test_buffer(0x100);
+    assert_eq!(read(), (before + 1, (before + 1) * 216));
+    assert_eq!(resource_release(buffer), 0);
+    assert_eq!(read().0, before);
+}

@@ -76,7 +76,7 @@ pub fn is_heap(pipeline: vk::Pipeline) -> bool {
 
 /// A made heap compute pipeline: destroyed on drop.
 pub struct HeapPipeline {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     api: ext::Device,
     pipeline: vk::Pipeline,
 }
@@ -88,7 +88,7 @@ impl HeapPipeline {
         let api = super::loader(device)?;
         let raw = device.device().clone();
         let pipeline = make_raw(&raw, module.handle())?;
-        Ok(HeapPipeline { device: raw, api, pipeline })
+        Ok(HeapPipeline { device: crate::device::DeviceTable::of(&raw), api, pipeline })
     }
 }
 

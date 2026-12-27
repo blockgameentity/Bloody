@@ -28,7 +28,7 @@ use crate::vram_ledger::Ledger as _;
 /// unmaps the page: unbind it first ([`retire_host_page`]) and let the GPU pass its last use.
 pub struct HostPage {
     memory: vk::DeviceMemory,
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     map: *mut c_void,
     len: usize,
     /// The memory type the import used.
@@ -120,7 +120,7 @@ pub fn import_page(device: &Device, fd: i32, offset: u64, len: u64) -> Result<Ho
     alloc.p_next = std::ptr::from_mut(&mut import).cast();
     // SAFETY: a live, page-aligned host range of `len` bytes in a type the driver offered for it.
     match unsafe { device.device().import_counted(&alloc) } {
-        Ok(memory) => Ok(HostPage { memory, device: device.device().clone(), map, len: len as usize, memory_type: ty, conforming }),
+        Ok(memory) => Ok(HostPage { memory, device: crate::device::DeviceTable::of(device.device()), map, len: len as usize, memory_type: ty, conforming }),
         Err(e) => unmap(format!("vkAllocateMemory(import {len}): {e}")),
     }
 }

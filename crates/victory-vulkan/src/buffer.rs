@@ -85,7 +85,7 @@ impl Usage {
 
 /// A buffer suballocated from a heap, with the address a shader reads.
 pub struct Buffer {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     buffer: vk::Buffer,
     address: u64,
     offset: u64,
@@ -150,7 +150,7 @@ impl Buffer {
             .pointer()
             .map(|base| unsafe { base.as_ptr().add(offset as usize) });
         Ok(Buffer {
-            device: device.clone(),
+            device: crate::device::DeviceTable::of(&device),
             buffer,
             address,
             offset,

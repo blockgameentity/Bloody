@@ -211,7 +211,7 @@ pub(crate) fn title_push_ranges(
 /// A pipeline layout: the descriptor sets and push constants a pipeline
 /// binds.
 pub struct Layout {
-    pub(super) device: ash::Device,
+    pub(super) device: crate::device::DeviceTable,
     pub(super) layout: vk::PipelineLayout,
     pub(super) sets: Vec<vk::DescriptorSetLayout>,
     pub(super) push_parameters: bool,
@@ -290,7 +290,7 @@ impl Layout {
             }
         };
         Ok(Layout {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             layout,
             sets,
             push_parameters,
@@ -367,7 +367,7 @@ impl Layout {
             }
         };
         Ok(Layout {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             layout,
             sets,
             push_parameters: false,

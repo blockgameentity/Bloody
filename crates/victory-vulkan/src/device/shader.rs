@@ -16,7 +16,7 @@ const SPIRV_MAGIC: u32 = 0x0723_0203;
 /// A SPIR-V shader ready for pipeline creation: either inline words (Vulkan
 /// 1.4 `maintenance5`) or a `VkShaderModule` destroyed on drop.
 pub struct ShaderModule {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     handle: vk::ShaderModule,
     words: Vec<u32>,
     inline: bool,
@@ -100,7 +100,7 @@ impl Device {
                 "shader module prepared inline (Vulkan 1.4 maintenance5)"
             );
             return Ok(ShaderModule {
-                device: self.device().clone(),
+                device: crate::device::DeviceTable::of(self.device()),
                 handle: vk::ShaderModule::null(),
                 spec: Spec::of(&words),
                 words,
@@ -116,7 +116,7 @@ impl Device {
         })?;
         tracing::debug!(words = words.len(), "shader module created");
         Ok(ShaderModule {
-            device: self.device().clone(),
+            device: crate::device::DeviceTable::of(self.device()),
             handle,
             spec: Spec::of(&words),
             words,

@@ -55,7 +55,7 @@ impl HdrCaps {
 pub struct Surface {
     loader: ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     hdr_caps: HdrCaps,
     /// The window's `HWND` on Windows (exclusive full screen needs its monitor).
     hwnd: Option<isize>,
@@ -149,7 +149,7 @@ impl Surface {
         Ok(Surface {
             loader: surface_loader,
             surface,
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             hdr_caps: HdrCaps::default(),
             hwnd: None,
         })
@@ -240,7 +240,7 @@ impl Surface {
         Ok(Surface {
             loader,
             surface,
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             hdr_caps,
             hwnd,
         })

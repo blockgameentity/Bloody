@@ -45,7 +45,7 @@ pub struct Surface {
 
 /// The swapchain and the images behind it.
 pub struct Swapchain {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     loader: ash::khr::swapchain::Device,
     handle: vk::SwapchainKHR,
     images: Vec<vk::Image>,
@@ -290,7 +290,7 @@ impl Swapchain {
         }
         crate::vram_ledger::swapchain_made(device, handle, images.len(), extent);
         Ok(Swapchain {
-            device: device.clone(),
+            device: crate::device::DeviceTable::of(&device),
             loader,
             handle,
             images,

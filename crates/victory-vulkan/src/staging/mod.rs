@@ -201,7 +201,7 @@ impl Staged {
 
 /// The staging ring and everything that submits from it.
 pub struct Uploads {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     limits: Limits,
     ring: HostBuffer,
     overflow_max: u64,
@@ -277,7 +277,7 @@ impl Uploads {
             "texture uploads: staging ring (vkCmdCopyBufferToImage, no HOST_TRANSFER)"
         );
         Ok(Uploads {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             limits,
             state: Mutex::new(State {
                 ring: Ring::new(capacity),

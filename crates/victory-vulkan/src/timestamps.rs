@@ -173,7 +173,7 @@ pub(crate) static HOST_RESET: std::sync::atomic::AtomicBool = std::sync::atomic:
 
 /// Owned `VkQueryPool` of marks for one command buffer.
 pub struct TimestampPool {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     pool: vk::QueryPool,
     period_ns: f32,
     /// What each written mark opens: a pipeline handle, or [`START`].
@@ -200,7 +200,7 @@ impl TimestampPool {
         // SAFETY: `physical()` belongs to `instance()`.
         let props = unsafe { device.instance().get_physical_device_properties(device.physical()) };
         Ok(Self {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             pool,
             period_ns: props.limits.timestamp_period,
             labels: Vec::new(),

@@ -15,7 +15,7 @@ use crate::sync::Fence;
 
 /// A submitted buffer-to-window copy whose bytes are not usable yet.
 pub struct Drain {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     pool: vk::CommandPool,
     fence: Option<Fence>,
 }
@@ -48,7 +48,7 @@ pub fn begin(device: &Device, src: vk::Buffer, src_offset: u64, window: &Staging
     let raw_pool = pool.raw();
     // The pool is destroyed by `Drain` once the fence has passed, never earlier.
     std::mem::forget(pool);
-    let mut drain = Drain { device: device.device().clone(), pool: raw_pool, fence: Some(fence) };
+    let mut drain = Drain { device: crate::device::DeviceTable::of(device.device()), pool: raw_pool, fence: Some(fence) };
     if let Err(e) = result {
         // Nothing (or an unknown amount) was submitted: do not free what the card may use.
         drain.leak();

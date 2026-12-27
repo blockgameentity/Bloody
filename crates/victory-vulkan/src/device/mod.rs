@@ -26,6 +26,7 @@ mod tile_queue;
 mod ray_tracing;
 mod shader;
 mod sparse_caps;
+mod table;
 
 pub use shader::ShaderModule;
 
@@ -49,6 +50,7 @@ pub use queue::{
 };
 pub use ray_tracing::RayTracing;
 pub use sparse_caps::SparseCaps;
+pub(crate) use table::DeviceTable;
 
 #[cfg(test)]
 mod tests;

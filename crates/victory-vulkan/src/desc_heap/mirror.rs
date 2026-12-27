@@ -289,7 +289,7 @@ impl Slab {
 /// one where `VICTORY_CAPS_MASK=descriptor_heap` hid it: today's
 /// descriptor-buffer path is then untouched.
 pub struct Mirror {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     api: ext::Device,
     sizes: Sizes,
     resources: Slab,
@@ -359,7 +359,7 @@ impl Mirror {
             "VICTORY_DESC_HEAP: the title's descriptor heap is mirrored index for index"
         );
         Ok(Some(Mirror {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             api,
             sizes,
             resources,

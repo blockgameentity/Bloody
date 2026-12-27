@@ -755,6 +755,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   twins are found in the boot index, not by hashing every kept container on the binding thread, which left 185 MiB resident; read `shader_bytes.twin_{found,missed}` and the `shaders.rpf.containers` entry of `smaps: top file VMAs`.
   A fifth is still off (not measured, its bench is not settled): `VICTORY_SCRATCH_POOL=1` (tile upload buffers in one pool of `VICTORY_SCRATCH_POOL_MIB`, 32, instead of four of up to 16 MiB a thread: 112-118 MiB in w361;
   `phys.scratch.{held_bytes,held_peak_bytes,made_bytes}`, counted with it off too).
+- **Our Vulkan objects hold a reference to the device's function table, not a copy (2026-12-27; no switch, no warm, CPU-proved only, never loaded).** `ash::Device` is 1,640 bytes by value and sat in every buffer, module,
+  pipeline, import and title resource (1,848 -> 216 bytes); `Target` 624 -> 272. About 26 MiB of known objects, plus 1.6 MB a thousand title resources: read `resource.{live,live_bytes}`.
+  A new wrapper keeps `crate::device::DeviceTable::of(device.device())`, never `device.device().clone()`. What else holds our heap (tile upload buffers: 161 MiB): `docs/status/own-structs-2026-12-27.md`.
 - **mimalloc's "rss" is not memory (2026-12-26).** On Linux it is its commit counter, which a purge never lowers (w361: 4,351 MiB against 1,445 in smaps). Read `smaps.t<N>.other.mimalloc.{pss_kb,swap_kb}`; every
   smaps class has `swap_kb` now, and PSS alone shrinks when the machine swaps. `VICTORY_MI_STATS=1` or `VICTORY_HEAP_SAMPLE=256` logs `heap-walk split` every 10 s: live, never touched, free inside held
   pages, outside pages, abandoned; `heap-sample` lines carry `res_mib` (what the kernel holds of a site's blocks).

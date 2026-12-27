@@ -250,9 +250,9 @@ pub(super) fn storage_view_for_depth(
     }
     let cached = TARGETS.with_ref(key, |target| {
         let twin = if stencil {
-            target.stencil_uav_twin.as_ref()
+            target.stencil_uav_twin.as_deref()
         } else {
-            target.depth_uav_twin.as_ref()
+            target.depth_uav_twin.as_deref()
         }?;
         Some(select_storage_view(twin, view_dxgi, kind))
     });
@@ -265,9 +265,9 @@ pub(super) fn storage_view_for_depth(
         let upgraded = TARGETS
             .with_mut(key, |target| {
                 let twin = if stencil {
-                    target.stencil_uav_twin.as_mut()
+                    target.stencil_uav_twin.as_deref_mut()
                 } else {
-                    target.depth_uav_twin.as_mut()
+                    target.depth_uav_twin.as_deref_mut()
                 }?;
                 if twin.array_storage_views.is_none() {
                     let views = ImageView::depth_twin_array_storage_views(device, &twin.image, twin.mode)
@@ -396,7 +396,7 @@ pub(super) fn storage_view_for_depth(
                 }
                 existing
             }
-            None => slot.insert(candidate),
+            None => slot.insert(Box::new(candidate)),
         };
         (select_storage_view(twin, view_dxgi, kind), installed)
     })?;
@@ -469,7 +469,7 @@ pub(crate) fn depth_uav_twin_copy(resource: This, planes: u8) -> Vec<DepthCopy> 
             if d.mip_levels() != 1 {
                 return Vec::new();
             }
-            [target.depth_uav_twin.as_ref(), target.stencil_uav_twin.as_ref()]
+            [target.depth_uav_twin.as_deref(), target.stencil_uav_twin.as_deref()]
                 .into_iter()
                 .flatten()
                 .filter(|t| t.slices.len() + 1 == d.array_layers() as usize)

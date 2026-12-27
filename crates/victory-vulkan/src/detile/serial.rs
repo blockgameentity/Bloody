@@ -306,7 +306,7 @@ fn create_runner(device: &Device, shaders: DetileShaders<'_>) -> Result<DetileRu
     let table = alloc_bda_buffer(device, TABLE_BUF_BYTES, "detile tables")?;
     let shared = Arc::new(DetileStatic {
         device_raw: dev.handle().as_raw(),
-        device: dev,
+        device: crate::device::DeviceTable::of(&dev),
         set_layout,
         pipe_layout,
         pipe_1b,

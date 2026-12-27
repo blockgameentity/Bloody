@@ -39,7 +39,7 @@ use crate::device::Device;
 
 /// A pipeline cache, its file, and what it takes to trust the file.
 pub struct Cache {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     cache: vk::PipelineCache,
     /// The fingerprint the file was written for, so `save` writes the same
     /// one `open` checked rather than recomputing it from handles that no
@@ -143,7 +143,7 @@ impl Cache {
         let cache = unsafe { device.device().create_pipeline_cache(&creating, None) }
             .map_err(|e| format!("vkCreatePipelineCache: {e}"))?;
         Ok(Cache {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             cache,
             fingerprint: fingerprint(device),
             path: None,
@@ -236,7 +236,7 @@ impl Cache {
         }
         remove_orphans(directory);
         Ok(Cache {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             cache,
             fingerprint: want,
             path: Some(path),

@@ -148,7 +148,7 @@ pub(super) struct SlabGpu {
 
 /// Thread-safe pool of 8 MiB `DEVICE_LOCAL && !HOST_VISIBLE` slabs and a cached staging buffer.
 pub struct TileSlabPool {
-    pub(super) raw: ash::Device,
+    pub(super) raw: crate::device::DeviceTable,
     table: Mutex<SlabTable<SlabGpu>>,
     staging: Mutex<Option<(HostBuffer, u64)>>,
     copies: CopyCache,
@@ -172,7 +172,7 @@ fn available_slots(budget: u64, pressure: bool, allocated: usize, occupied: usiz
 impl TileSlabPool {
     pub fn new(device: &Device) -> Self {
         Self {
-            raw: device.device().clone(),
+            raw: crate::device::DeviceTable::of(device.device()),
             table: Mutex::new(SlabTable::new(TILES_PER_SLAB)),
             staging: Mutex::new(None),
             copies: CopyCache::default(),

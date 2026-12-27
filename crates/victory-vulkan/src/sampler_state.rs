@@ -149,7 +149,7 @@ pub fn reduction_mode(w: [u32; 4], compare: bool, caps: Caps) -> Option<vk::Samp
 
 /// The samplers made for the S# seen so far.
 pub struct Registry {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     caps: Caps,
     made: parking_lot::RwLock<State>,
 }
@@ -171,7 +171,7 @@ const MAX_MADE: usize = 1500;
 impl Registry {
     pub fn new(device: &crate::device::Device) -> Registry {
         Registry {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             caps: Caps::query(device),
             made: parking_lot::RwLock::new(State::default()),
         }

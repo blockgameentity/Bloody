@@ -188,7 +188,7 @@ impl Graphics {
 /// A created pipeline. Dropping it destroys the `VkPipeline` and nothing
 /// else: the layout and the modules belong to their own owners.
 pub struct Pipeline {
-    pub(super) device: ash::Device,
+    pub(super) device: crate::device::DeviceTable,
     pub(super) pipeline: vk::Pipeline,
     /// The layout the pipeline was made against: binding a pipeline without
     /// its set is never what a caller means, so `bind` does both.

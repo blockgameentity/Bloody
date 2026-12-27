@@ -23,7 +23,8 @@
 //! Not covered: the *title's* memory behind a resource made at an address. It may be unmapped once `Release` returned,
 //! as for a placed view; `prep::dying` waits for a maker reading it, as before.
 //!
-//! Counter: `resource.free_deferred`, releases that found a pin.
+//! Counters: `resource.free_deferred`, releases that found a pin; `resource.live`, resources that exist now, and
+//! `resource.live_bytes`, what their boxes take of our heap.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -36,7 +37,10 @@ use crate::object::{self, This};
 pub(super) struct Pins(AtomicU32);
 
 impl Pins {
-    pub(super) const fn new() -> Self {
+    pub(super) fn new() -> Self {
+        if LIVE.fetch_add(1, Ordering::Relaxed) == 0 {
+            crate::counters::register_provider(fields);
+        }
         Pins(AtomicU32::new(1))
     }
 
@@ -45,6 +49,15 @@ impl Pins {
         self.0.fetch_sub(1, Ordering::AcqRel) == 1
     }
 }
+
+impl Drop for Pins {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Resources that exist now.
+static LIVE: AtomicU64 = AtomicU64::new(0);
 
 /// A resource that is not freed while this lives, released or not.
 pub(crate) struct Pin(This);
@@ -160,6 +173,9 @@ fn free_deferred() {
 
 fn fields(out: &mut Vec<(String, u64)>) {
     out.push(("resource.free_deferred".to_owned(), FOUND_PINNED.load(Ordering::Relaxed)));
+    let live = LIVE.load(Ordering::Relaxed);
+    out.push(("resource.live".to_owned(), live));
+    out.push(("resource.live_bytes".to_owned(), live * size_of::<Resource>() as u64));
 }
 
 #[cfg(test)]

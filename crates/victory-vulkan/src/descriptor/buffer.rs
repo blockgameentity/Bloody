@@ -301,7 +301,7 @@ fn write_descriptor_with(
 
 /// A descriptor buffer: the heap's bytes, plus its device address.
 pub struct Buffer {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     memory: vk::DeviceMemory,
     buffer: vk::Buffer,
     address: u64,
@@ -521,7 +521,7 @@ impl Buffer {
         }
 
         Ok(Buffer {
-            device: device.clone(),
+            device: crate::device::DeviceTable::of(&device),
             memory,
             buffer,
             address,

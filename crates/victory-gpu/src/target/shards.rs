@@ -458,3 +458,17 @@ mod image_index_tests {
         println!("36k entries, per lookup: scan {:?}, index {:?}", scan / 200, index / 200);
     }
 }
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// 624 bytes with the two depth twins inline (184 each), which a handful of targets have.
+    #[test]
+    fn a_target_is_272_bytes() {
+        assert_eq!(size_of::<Target>(), 272);
+        // A map slot holds the key beside it. The 48,314 live images of the 2026-12-27 load (`image.live`):
+        let slots = 48_314 * (624 - size_of::<Target>());
+        assert_eq!(slots, 17_006_528, "bytes saved in full slots alone; the maps' empty slots come on top");
+    }
+}

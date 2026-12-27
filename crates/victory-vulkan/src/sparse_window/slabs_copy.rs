@@ -229,7 +229,7 @@ pub(super) unsafe fn record_grouped_copies(
 pub(super) struct CopyCache(parking_lot::Mutex<Option<CopyCommands>>);
 
 pub(super) struct CopyCommands {
-    pub(super) raw: ash::Device,
+    pub(super) raw: crate::device::DeviceTable,
     pub(super) family: u32,
     pool: vk::CommandPool,
     pub(super) cb: vk::CommandBuffer,
@@ -253,7 +253,7 @@ impl CopyCommands {
         unsafe {
             let pool = d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family), None)?;
             let mut slot = Self {
-                raw: d.clone(), family, pool, cb: vk::CommandBuffer::null(), fence: vk::Fence::null(),
+                raw: crate::device::DeviceTable::of(d), family, pool, cb: vk::CommandBuffer::null(), fence: vk::Fence::null(),
             };
             slot.cb = d.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1),

@@ -14,7 +14,7 @@ use super::*;
 /// `descriptor::Buffer` already writes, so pointing the set at it is the
 /// whole of "bind the root parameters".
 pub struct Sets {
-    pub(super) device: ash::Device,
+    pub(super) device: crate::device::DeviceTable,
     pub(super) pool: vk::DescriptorPool,
     pub(super) sets: Vec<vk::DescriptorSet>,
 }
@@ -68,7 +68,7 @@ impl Sets {
             }
         };
         Ok(Sets {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             pool,
             sets,
         })

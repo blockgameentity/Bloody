@@ -66,8 +66,9 @@ pub(crate) struct Target {
     /// Set 2 (`STORAGE_IMAGE`) descriptor slots that point to views of this target.
     pub(crate) bound_storage_slots: Vec<u32>,
     /// Colour storage twins of a depth target bound as a UAV: depth plane, stencil plane.
-    pub(crate) depth_uav_twin: Option<depth_twin::DepthUavTwin>,
-    pub(crate) stencil_uav_twin: Option<depth_twin::DepthUavTwin>,
+    /// Boxed: a handful of targets have one, and two of them inline were 368 bytes in each of 50,000.
+    pub(crate) depth_uav_twin: Option<Box<depth_twin::DepthUavTwin>>,
+    pub(crate) stencil_uav_twin: Option<Box<depth_twin::DepthUavTwin>>,
 }
 
 impl Target {

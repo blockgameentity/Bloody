@@ -64,7 +64,7 @@ pub fn host_import_limits(device: &Device) -> Option<HostImportLimits> {
 
 /// A heap of memory the CPU writes and the GPU reads, with no copy.
 pub struct Mirror {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     heap: Heap,
 }
 
@@ -171,7 +171,7 @@ impl Mirror {
             "a title heap is mirrored to the device"
         );
         Ok(Mirror {
-            device: device.clone(),
+            device: crate::device::DeviceTable::of(&device),
             heap,
         })
     }
@@ -457,7 +457,7 @@ pub struct Held(crate::guarded::Guarded<HeldMemory>);
 
 /// What a [`Held`] owns; its drop frees at once.
 struct HeldMemory {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     memory: ash::vk::DeviceMemory,
     buffer: ash::vk::Buffer,
     /// The device address [`import`] gave this buffer, which is the base of
@@ -474,7 +474,7 @@ impl Held {
         buffer: ash::vk::Buffer,
         base: u64,
     ) -> Held {
-        Held(crate::guarded::Guarded::new(HeldMemory { device: device.device().clone(), memory, buffer, base }))
+        Held(crate::guarded::Guarded::new(HeldMemory { device: crate::device::DeviceTable::of(device.device()), memory, buffer, base }))
     }
 }
 

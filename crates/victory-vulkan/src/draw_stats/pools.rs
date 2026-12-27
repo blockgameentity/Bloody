@@ -32,7 +32,7 @@ pub(super) fn capacity(need: u32) -> u32 {
 
 /// The draw queries of one timestamp pool.
 pub struct DrawStats {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     pools: [Option<Pool>; 2],
     scopes: Scopes,
     /// The slot's recording belongs to a measured frame.
@@ -176,7 +176,7 @@ impl TimestampPool {
     pub fn sample_draws(&mut self, frame: u64) {
         let on = super::enabled() && frame.is_multiple_of(super::every()) && (Kind::Vertex.granted() || Kind::Mesh.granted());
         if on && self.draws.is_none() {
-            let device = self.raw_device().clone();
+            let device = crate::device::DeviceTable::of(self.raw_device());
             self.draws = Some(Box::new(DrawStats { device, pools: [None, None], scopes: Scopes::default(), on }));
         }
         if let Some(d) = &mut self.draws {

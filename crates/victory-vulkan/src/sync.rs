@@ -32,7 +32,7 @@ use crate::device::Device;
 /// which is the order a frame loop needs, and the order Vulkan refuses to
 /// guess for you.
 pub struct Fence {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     fence: vk::Fence,
 }
 
@@ -44,7 +44,7 @@ impl Fence {
         let fence = unsafe { device.device().create_fence(&info, None) }
             .map_err(|e| format!("vkCreateFence: {e}"))?;
         Ok(Fence {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             fence,
         })
     }
@@ -59,7 +59,7 @@ impl Fence {
         let fence = unsafe { device.device().create_fence(&info, None) }
             .map_err(|e| format!("vkCreateFence: {e}"))?;
         Ok(Fence {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             fence,
         })
     }
@@ -112,7 +112,7 @@ impl Drop for Fence {
 /// only move forward, so [`Timeline::signal`] takes the next value and
 /// [`Timeline::wait`] takes what to reach.
 pub struct Timeline {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     semaphore: vk::Semaphore,
     /// The value this object has signalled, so callers do not track it.
     next: AtomicU64,
@@ -143,7 +143,7 @@ impl Timeline {
         let semaphore = unsafe { device.device().create_semaphore(&info, None) }
             .map_err(|e| format!("vkCreateSemaphore (timeline): {e}"))?;
         Ok(Timeline {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             semaphore,
             next: AtomicU64::new(0),
             reached: AtomicU64::new(0),

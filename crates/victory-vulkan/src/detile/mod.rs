@@ -82,7 +82,7 @@ pub(in crate::detile) struct BufferPipes {
 /// readable via `STATIC` RwLock with zero global `RUNNER` mutex contention.
 pub(in crate::detile) struct DetileStatic {
     pub(in crate::detile) device_raw: u64,
-    pub(in crate::detile) device: ash::Device,
+    pub(in crate::detile) device: crate::device::DeviceTable,
     pub(in crate::detile) set_layout: vk::DescriptorSetLayout,
     pub(in crate::detile) pipe_layout: vk::PipelineLayout,
     pub(in crate::detile) pipe_1b: vk::Pipeline,

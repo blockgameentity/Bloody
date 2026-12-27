@@ -66,7 +66,7 @@ pub struct DeviceHeap(crate::guarded::Guarded<HeapMemory>);
 
 /// What a [`DeviceHeap`] owns; its drop frees at once.
 pub struct HeapMemory {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     heap: Heap,
     memory_type: u32,
 }
@@ -137,7 +137,7 @@ impl DeviceHeap {
             return Err(e);
         }
         crate::sanitize::imported(address, heap.size());
-        Ok(DeviceHeap(crate::guarded::Guarded::new(HeapMemory { device: device.device().clone(), heap, memory_type })))
+        Ok(DeviceHeap(crate::guarded::Guarded::new(HeapMemory { device: crate::device::DeviceTable::of(device.device()), heap, memory_type })))
     }
 
     /// The heap's `VkDeviceMemory` and its memory type index (`VICTORY_VRAM_SPARSE` binds it into

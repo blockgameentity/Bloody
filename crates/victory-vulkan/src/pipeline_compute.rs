@@ -53,7 +53,7 @@ impl Pipeline {
         let binary_bytes = crate::pipeline_binary::take_import_bytes();
         crate::pipeline_live::note_made(pipeline, kind, binary_bytes);
         Pipeline {
-            device: device.device().clone(),
+            device: crate::device::DeviceTable::of(device.device()),
             pipeline,
             layout,
             point,

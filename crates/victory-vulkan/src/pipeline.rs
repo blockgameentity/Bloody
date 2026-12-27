@@ -151,7 +151,7 @@ pub struct Bound {
     desc_buffers: Option<crate::descriptor::bound::BoundDescriptorBuffers>,
     /// Taken in `Drop` before the memory the sets name goes away (fallback path).
     sets: Option<Sets>,
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     /// Set 1's stand-in texture & sampler, outliving `desc_buffers` and `sets`.
@@ -324,7 +324,7 @@ impl Bound {
             return Ok(Bound {
                 desc_buffers: Some(desc_buffers),
                 sets: None,
-                device: raw.clone(),
+                device: crate::device::DeviceTable::of(&raw),
                 buffer,
                 memory,
                 _stand_in: stand_in,
@@ -389,7 +389,7 @@ impl Bound {
         Ok(Bound {
             desc_buffers: None,
             sets: Some(sets),
-            device: raw.clone(),
+            device: crate::device::DeviceTable::of(&raw),
             buffer,
             memory,
             _stand_in: stand_in,

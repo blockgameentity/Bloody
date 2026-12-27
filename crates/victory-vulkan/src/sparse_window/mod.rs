@@ -147,7 +147,7 @@ struct Window {
     pending_hint: AtomicBool,
     /// Submissions since `sparse-ahead` last looked ([`ahead`]).
     since_pass: AtomicU32,
-    raw: ash::Device,
+    raw: crate::device::DeviceTable,
     /// Lock ordering: ALWAYS `queue_lock` -> `inner`, never reverse; never hold either across `timeline.wait`.
     queue_lock: Mutex<()>,
     inner: Mutex<PendingQueue>,
@@ -332,7 +332,7 @@ fn create(device: &Device) -> Option<Window> {
         completed_signal: AtomicU64::new(0),
         pending_hint: AtomicBool::new(false),
         since_pass: AtomicU32::new(0),
-        raw: raw.clone(),
+        raw: crate::device::DeviceTable::of(&raw),
         queue_lock: Mutex::new(()),
         inner: Mutex::new(PendingQueue::default()),
         edge: edge::EdgePool::default(),

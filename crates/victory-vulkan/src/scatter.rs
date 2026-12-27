@@ -25,7 +25,7 @@ pub struct Put<'a> {
 }
 
 pub struct Scatter {
-    raw: ash::Device,
+    raw: crate::device::DeviceTable,
     staging: HostBuffer,
     pool: vk::CommandPool,
     cb: vk::CommandBuffer,
@@ -64,7 +64,7 @@ impl Scatter {
                     .inspect_err(|_| d.destroy_command_pool(pool, None))
             });
             match made {
-                Ok((pool, cb, fence)) => Ok(Scatter { raw: d.clone(), staging, pool, cb, fence, stuck: false }),
+                Ok((pool, cb, fence)) => Ok(Scatter { raw: crate::device::DeviceTable::of(d), staging, pool, cb, fence, stuck: false }),
                 Err(e) => {
                     staging.destroy_in_place(d);
                     Err(e.to_string())

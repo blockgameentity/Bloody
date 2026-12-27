@@ -19,7 +19,7 @@ use crate::upload::copy_for;
 
 /// A submitted image-to-buffer copy whose bytes are not read yet.
 pub struct Pending {
-    device: ash::Device,
+    device: crate::device::DeviceTable,
     pool: vk::CommandPool,
     fence: Option<Fence>,
     buffer: Option<Buffer>,
@@ -115,7 +115,7 @@ pub fn begin(
     // The pool is destroyed by `Pending` once the fence has passed, never earlier.
     std::mem::forget(pool);
     let mut pending = Pending {
-        device: device.device().clone(),
+        device: crate::device::DeviceTable::of(device.device()),
         pool: raw_pool,
         fence: Some(fence),
         buffer: Some(buffer),

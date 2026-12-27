@@ -103,7 +103,7 @@ pub(crate) fn info_of_key(key: usize) -> Option<ImageInfo> {
 pub(crate) fn twin_info_of_key(key: usize, stencil: bool) -> Option<ImageInfo> {
     TARGETS
         .with_ref(key, |t| {
-            let twin = if stencil { t.stencil_uav_twin.as_ref() } else { t.depth_uav_twin.as_ref() }?;
+            let twin = if stencil { t.stencil_uav_twin.as_deref() } else { t.depth_uav_twin.as_deref() }?;
             let d = twin.image.description();
             Some(ImageInfo { raw: twin.image.raw(), bits: twin.image.format_bits(), width: d.width, height: d.height, mips: d.mips, layers: d.layers, depth: slices_of(&d) })
         })

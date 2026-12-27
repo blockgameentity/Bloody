@@ -31,7 +31,7 @@ pub(super) struct Used {
 /// One worker thread's pools.
 pub(super) struct ThreadCtx {
     pub(super) device_raw: u64,
-    pub(super) dev: ash::Device,
+    pub(super) dev: crate::device::DeviceTable,
     timeline: Arc<Timeline>,
     cmd_pool: vk::CommandPool,
     pub(super) free_cbs: Vec<vk::CommandBuffer>,
@@ -44,7 +44,7 @@ pub(super) struct ThreadCtx {
 
 /// A thread's pools after it exited, freed once the GPU passed its last batch.
 struct Orphan {
-    dev: ash::Device,
+    dev: crate::device::DeviceTable,
     timeline: Arc<Timeline>,
     cmd_pool: vk::CommandPool,
     pools: Vec<vk::DescriptorPool>,
@@ -74,7 +74,7 @@ impl Drop for ThreadCtx {
             .unwrap_or(0)
             .max(self.gens.last_value());
         let orphan = Orphan {
-            dev: self.dev.clone(),
+            dev: crate::device::DeviceTable::of(&self.dev),
             timeline: Arc::clone(&self.timeline),
             cmd_pool: self.cmd_pool,
             pools: self.gens.pools().collect(),
@@ -110,7 +110,7 @@ impl ThreadCtx {
             .map_err(|e| format!("vkCreateCommandPool (detile batch): {e}"))?;
         Ok(ThreadCtx {
             device_raw: st.device_raw,
-            dev: st.device.clone(),
+            dev: crate::device::DeviceTable::of(&st.device),
             timeline: Arc::clone(&st.timeline),
             cmd_pool,
             free_cbs: Vec::new(),
