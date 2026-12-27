@@ -65,7 +65,7 @@ fn a_broken_batch_keeps_its_ranges_as_candidates_and_halves_the_next() {
 fn a_batch_is_as_large_as_the_measured_rate_allows() {
     let at = |bytes, us| Bounds::halved(64, 0, (bytes, us)).bytes;
     assert_eq!(at(100, 90_000), BYTES, "nothing worth measuring was copied yet");
-    assert_eq!(at(100 << 20, 100_000), 12 << 20, "1 MiB a ms");
+    assert_eq!(at(100 << 20, 100_000), 40 << 20, "1 MiB a ms");
     assert_eq!(at(100 << 20, 1_000), BYTES);
     assert_eq!(at(4 << 20, 4_000_000), BYTES_LEAST);
 }
@@ -78,4 +78,21 @@ fn few_small_ranges_wait_for_company_but_not_for_long() {
     assert!(waits_for_more(&mut since, 2, false, t) && waits_for_more(&mut since, 3, false, t + GATHER / 2));
     assert!(!waits_for_more(&mut since, 3, false, t + GATHER));
     assert!(waits_for_more(&mut since, 1, false, t + GATHER), "the next few wait anew");
+}
+
+#[test]
+fn ranges_behind_a_long_batch_stay_looked_at() {
+    if !counters::enabled() {
+        return; // a switch of the environment
+    }
+    let _serial = crate::test_serial::lock();
+    let _on = large_move::tests::Off::new(false);
+    let (first, second) = (0x6ca0_0000_0000, 0x6ca1_0000_0000);
+    let rest = VecDeque::from([(first, 1 << 20, false), (second, 1 << 20, false)]);
+    keep_looked(rest.iter());
+    let before = [first, second].map(|r| counters::asked_last(r, 1 << 20).expect("in the watch"));
+    std::thread::sleep(MS(5));
+    keep_looked(rest.iter());
+    let after = [first, second].map(|r| counters::asked_last(r, 1 << 20).expect("in the watch"));
+    assert!(after[0] > before[0] && after[1] > before[1], "{before:?} {after:?}");
 }

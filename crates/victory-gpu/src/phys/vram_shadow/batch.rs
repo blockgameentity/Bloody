@@ -12,7 +12,7 @@
 //! takes [`COPY_AIM`]; past [`COPY_MOST`] of copying the rest waits for the next batch (`Why::Later`). It takes no further member once its preparation took [`PREPARE`].
 //! It starts in a calm moment (`calm.rs`), and between two batches the title has [`GAP`] to itself. A submission waits at most [`SHARED_HOLD`] for a
 //! batch, `seal::HOLD` for a batch of one; then the whole batch gives up with nothing moved, its members stay candidates, and the next one is half as large; each that goes
-//! through doubles them again. A batch of one that breaks counts against the range (`wide::broke`), so this ends after a few tries. The budget is asked for each member, and counts those before it.
+//! through doubles them again. While one batch moves, the lists of the ranges behind it go on being looked at ([`keep_looked`]). A batch of one that breaks counts against the range (`wide::broke`), so this ends after a few tries. The budget is asked for each member, and counts those before it.
 //!
 //! **Few and small ones are gathered**: under [`FEW`] ranges, none of them large, wait up to [`GATHER`] for company, as every batch costs the GPU a drain
 //! (w407: 13 of the first 17 batches had one to eight members).
@@ -36,14 +36,15 @@ const BYTES: u64 = 64 << 20;
 /// The pages of the first member stay trapped while the others are prepared.
 const PREPARE: Duration = Duration::from_millis(100);
 /// What the copy of a batch should take, by the rate of those before it, and what it may.
-const COPY_AIM: Duration = Duration::from_millis(12);
-const COPY_MOST: Duration = Duration::from_millis(25);
+/// w419: 12 and 25 ms (460 MB/s) cut the 600 MB of the start into 83 batches, and the GPU ran at 60-90 ms a frame for 15 s instead of 5.
+const COPY_AIM: Duration = Duration::from_millis(40);
+const COPY_MOST: Duration = Duration::from_millis(60);
 /// The least a batch may hold whatever the rate.
 const BYTES_LEAST: u64 = 2 << 20;
 /// The longest a submission waits for a batch of several.
-const SHARED_HOLD: Duration = Duration::from_millis(100);
+const SHARED_HOLD: Duration = Duration::from_millis(150);
 /// Between two batches of a tick.
-const GAP: Duration = Duration::from_millis(50);
+const GAP: Duration = Duration::from_millis(10);
 /// Fewer ranges than this wait [`GATHER`] for others.
 const FEW: usize = 8;
 const GATHER: Duration = Duration::from_millis(900);
@@ -103,6 +104,8 @@ impl Bounds {
 enum Go {
     /// Not now.
     No,
+    /// Large, and its lists are not looked at for long enough yet: the next tick asks again.
+    Wait,
     /// To the creation, which refuses it.
     Refuse,
     Move(Option<Moving>),
@@ -116,7 +119,7 @@ fn go((start, len, wide): Range) -> Go {
         return match large_move::step(start, len) {
             Step::Wait => {
                 notes::keep(start, len);
-                Go::No
+                Go::Wait
             }
             Step::Drop => Go::No,
             Step::Refuse => Go::Refuse,
@@ -154,7 +157,7 @@ fn ended((start, len, _): Range, moved: bool, result: &Result<(), Why>) {
 
 fn alone(r: Range) {
     let (moved, held) = match go(r) {
-        Go::No => return,
+        Go::No | Go::Wait => return,
         Go::Refuse => (false, None),
         Go::Move(held) => (true, held),
     };
@@ -174,7 +177,7 @@ pub(super) fn take(ripe: Vec<Range>) {
         shared.drain(..).for_each(again);
     }
     let mut rest = VecDeque::from(shared);
-    let mut first = true;
+    let (mut first, mut waiting) = (true, Vec::new());
     while !rest.is_empty() {
         if !std::mem::take(&mut first) {
             std::thread::sleep(GAP);
@@ -183,9 +186,26 @@ pub(super) fn take(ripe: Vec<Range>) {
             rest.drain(..).for_each(again);
             break;
         }
-        together(&mut rest, Bounds::halved(members(), HALVED.load(Relaxed), making::copied()));
+        together(&mut rest, &mut waiting, Bounds::halved(members(), HALVED.load(Relaxed), making::copied()));
+        keep_looked(rest.iter().chain(&waiting));
     }
     single.into_iter().for_each(alone);
+}
+
+/// The ranges still to come in this tick, and those that wait for the next, stay in the watch: it forgets one nobody asked for in 4 s, and a tick of many batches takes longer
+/// (w419: 34 large ranges fell out, were not let go for 10 s and then moved unseen, `large_move.forced`).
+fn keep_looked<'a>(rest: impl Iterator<Item = &'a Range>) {
+    for &(start, len, _) in rest {
+        look(start, len);
+    }
+}
+
+fn look(start: u64, len: u64) {
+    if large_move::watches(len) {
+        counters::look_at_large(start, len);
+    } else {
+        counters::still_waiting(start, len);
+    }
 }
 
 /// Whether `n` ranges stay candidates for now; `since`: when the first such few came.
@@ -203,15 +223,11 @@ fn waits_for_more(since: &mut Option<Instant>, n: usize, large: bool, now: Insta
 /// The range stays a candidate, and looked at.
 fn again((start, len, wide): Range) {
     notes::keep_as(start, len, wide);
-    if large_move::watches(len) {
-        counters::look_at_large(start, len);
-    } else {
-        counters::still_waiting(start, len);
-    }
+    look(start, len);
 }
 
-/// One batch off the front of `rest`.
-fn together(rest: &mut VecDeque<Range>, most: Bounds) {
+/// One batch off the front of `rest`; `waiting` gets the ranges that wait for the next tick.
+fn together(rest: &mut VecDeque<Range>, waiting: &mut Vec<Range>, most: Bounds) {
     let began = Instant::now();
     // Dropped together at the end: the first one dropped says that no move is under way.
     let mut held = Vec::new();
@@ -223,6 +239,7 @@ fn together(rest: &mut VecDeque<Range>, most: Bounds) {
         rest.pop_front();
         match go(r) {
             Go::No => continue,
+            Go::Wait => waiting.push(r),
             // Not while another range's move is under way: the creation asks for that.
             Go::Refuse => refused.push(r),
             Go::Move(m) => {

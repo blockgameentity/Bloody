@@ -330,6 +330,12 @@ pub(super) fn look_at_large(start: u64, len: u64) {
     arm(now, AFTER_MS);
 }
 
+/// Tests: when the large range was asked for last (ms).
+#[cfg(test)]
+pub(super) fn asked_last(start: u64, len: u64) -> Option<u64> {
+    WATCH.load().large.iter().find(|w| (w.start, w.end) == (start, start + len)).map(|w| w.last)
+}
+
 /// `all` with `[start, end)` asked for at `now`, without those nobody asked for lately. `None`: no room.
 fn with_large(all: &[Watched], start: u64, end: u64, now: u64) -> Option<Vec<Watched>> {
     let mut v: Vec<Watched> = all.iter().copied().filter(|w| (w.start, w.end) == (start, end) || w.last + 2 * AFTER_MS >= now).collect();

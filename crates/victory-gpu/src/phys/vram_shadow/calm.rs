@@ -16,7 +16,7 @@ use super::{gpu_wait, seal};
 /// A GPU that finishes what it has within this is not deep in work.
 const CALM: Duration = Duration::from_millis(35);
 /// The longest search for a calm moment.
-const MOST: Duration = Duration::from_millis(300);
+const MOST: Duration = Duration::from_millis(100);
 
 static WAITS: AtomicU64 = AtomicU64::new(0);
 static US: AtomicU64 = AtomicU64::new(0);
