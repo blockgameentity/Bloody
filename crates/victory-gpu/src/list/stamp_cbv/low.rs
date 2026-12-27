@@ -25,6 +25,8 @@ thread_local! {
     pub(in crate::list) static TEST_ON: Cell<Option<bool>> = const { Cell::new(None) };
     /// Tests: called between the walk and its last check (a change that lands during a walk).
     pub(in crate::list) static TEST_RACE: Cell<Option<fn()>> = const { Cell::new(None) };
+    /// Tests: `Some(on)` overrides `VICTORY_LOW_KEYS_FAST` on this thread.
+    pub(in crate::list) static TEST_KEYS_FAST: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[inline]
@@ -42,6 +44,26 @@ fn enabled() -> bool {
         2 => true,
         _ => {
             let on = std::env::var_os("VICTORY_LOW_STAMP").is_none_or(|v| v != "0");
+            ON.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+/// `VICTORY_LOW_KEYS_FAST=1` (off, runtime, no warm): a buffer SRV's table key is told with the shape the walk already
+/// has, and the description is read for an alias only when the GPU may have written its address.
+#[inline]
+fn keys_fast() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_KEYS_FAST.with(Cell::get) {
+        return on;
+    }
+    static ON: AtomicU8 = AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_LOW_KEYS_FAST").is_some_and(|v| v != "0");
             ON.store(if on { 2 } else { 1 }, Relaxed);
             on
         }
@@ -194,6 +216,7 @@ fn walk(table: u64, max_slots: usize) -> Option<Rest> {
         }
         let swizzled = component_mapping_enabled();
         let recording = super::super::table_shared::recording();
+        let keys_fast = recording && keys_fast();
         let free = super::super::heap_transient::all_unindexed(table, max_slots as u64);
         let mut rest = Rest { done: [0; 4], first: max_slots, end: 0, len: max_slots, zeros: 0, foreign: false };
         let (mut stamped, mut written, mut left, mut bytes) = (0u32, 0u32, 0u32, 0u64);
@@ -211,12 +234,14 @@ fn walk(table: u64, max_slots: usize) -> Option<Rest> {
             }
             let lean = match words[2] >> 30 {
                 1 if constants => crate::descriptor::constant_view(words)
-                    .map(|(buf, size)| (buf, size, crate::list::stamp_view::cbv_stride(), LeanKind::Constant)),
+                    .map(|(buf, size)| (buf, size, crate::list::stamp_view::cbv_stride(), LeanKind::Constant, false)),
                 2 if placed_on => placed_low(words, swizzled),
                 _ => None,
             };
-            let at = lean.and_then(|(buf, size, word6, kind)| Some((buf, size, word6, kind, here.pieces.device(buf, size)?)));
-            let Some((buf, size, word6, kind, dev)) = at.filter(|_| free || !super::super::heap_transient::indexed(slot)) else {
+            let at = lean.and_then(|(buf, size, word6, kind, volatile)| {
+                Some((buf, size, word6, kind, volatile, here.pieces.device(buf, size)?))
+            });
+            let Some((buf, size, word6, kind, volatile, dev)) = at.filter(|_| free || !super::super::heap_transient::indexed(slot)) else {
                 rest.leave(i);
                 left += 1;
                 continue;
@@ -226,6 +251,7 @@ fn walk(table: u64, max_slots: usize) -> Option<Rest> {
                     crate::phys::vram_tiles_wait::note_view(buf, u64::from(size));
                     crate::phys::vram_tiles::written::note_range(buf, u64::from(size));
                 }
+                LeanKind::PlacedSrv if keys_fast => note_keys_known(words, volatile),
                 LeanKind::PlacedSrv if recording => note_keys(words),
                 _ => {}
             }
@@ -278,9 +304,9 @@ fn walk(table: u64, max_slots: usize) -> Option<Rest> {
 
 const TAG: u32 = 0x4549_5676;
 
-/// The placed buffer view `words` names: address, size, word 6 and which of the two it is.
+/// The placed buffer view `words` names: address, size, word 6, which of the two it is and whether it is volatile.
 #[inline(always)]
-fn placed_low(words: [u32; 3], swizzled: bool) -> Option<(u64, u32, u32, LeanKind)> {
+fn placed_low(words: [u32; 3], swizzled: bool) -> Option<(u64, u32, u32, LeanKind, bool)> {
     let (id, addr) = crate::descriptor::placed_record(words)?;
     // A high view is left without its shape being looked up (an offset is inside one resource).
     if addr == 0 || addr >> 32 != 0 {
@@ -291,7 +317,21 @@ fn placed_low(words: [u32; 3], swizzled: bool) -> Option<(u64, u32, u32, LeanKin
         return None;
     }
     let kind = if shape.unordered { LeanKind::PlacedUav } else { LeanKind::PlacedSrv };
-    Some((addr.wrapping_add(shape.off), shape.size, shape.word6, kind))
+    Some((addr.wrapping_add(shape.off), shape.size, shape.word6, kind, shape.volatile))
+}
+
+/// [`note_keys`] for a record whose shape was just looked up. `placed_owner` answers `addr` itself for an address the GPU
+/// did not write, so the description is read only for the others.
+fn note_keys_known(words: [u32; 3], volatile: bool) {
+    let Some((id, addr)) = crate::descriptor::placed_record(words) else { return };
+    let owner = addr as usize;
+    super::super::table_shared::note_texture(owner, volatile);
+    if crate::hazard::maybe_written(addr)
+        && let Some(key) = placed::with_desc(id, |desc| crate::hazard::placed_owner(addr, desc))
+        && key != owner
+    {
+        super::super::table_shared::note_texture(key, volatile);
+    }
 }
 
 /// The table cache's keys of a buffer SRV ([`super::finish`]).

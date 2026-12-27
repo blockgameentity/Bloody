@@ -137,3 +137,51 @@ fn parts() {
     }
     println!("the walk over 8 low views, best: new {:.0} ns, bound again {:.0} ns, decode and map alone {:.0} ns", best[0], best[1], best[2]);
 }
+
+/// `VICTORY_LOW_KEYS_FAST` and `VICTORY_STAMP_WRITE_BATCH`, each off and on, sides alternating: tables of 8 low views
+/// bound new while the table cache records their keys.
+#[test]
+#[ignore = "timing: ns per recorded root table of 8 low slots"]
+fn bench_low_stamp_fast() {
+    let _serial = crate::test_serial::lock();
+    retire_imports(LO, HI);
+    hold_import(LO, HI - LO, 61, 0x7b40_0000);
+    TEST_ON.with(|t| t.set(Some(true)));
+    TEST_MODE.with(|m| m.set(Some(Mode::Front)));
+    TEST_PLACED.with(|m| m.set(Some(Mode::Front)));
+    stamp_memo::TEST_ON.with(|t| t.set(Some(true)));
+    stamp_memo::blood::TEST_ON.with(|t| t.set(Some(true)));
+    stamp_memo::blood::TEST_BATCH.with(|t| t.set(Some(true)));
+    const TABLES: usize = 4000;
+    let mem = vec![[0u64; 4]; TABLES * SLOTS as usize + 1];
+    let at = |n: usize| ((mem.as_ptr() as u64 + 31) & !31) + n as u64 * SLOTS * 32;
+    let names = ["both off", "keys fast", "write batch", "both on"];
+    let mut ns = [const { Vec::new() }; 4];
+    for r in 0..12u64 {
+        for k in 0..4 {
+            let side = if r % 2 == 0 { k } else { 3 - k };
+            TEST_KEYS_FAST.with(|t| t.set(Some(side & 1 != 0)));
+            crate::counters::memory::STAMP_BATCH_TEST.with(|t| t.set(Some(side & 2 != 0)));
+            for n in 0..TABLES {
+                fill(at(n), (r * 4 + k as u64) * TABLES as u64 + n as u64, &[]);
+            }
+            let mut spent = std::time::Duration::ZERO;
+            for n in 0..TABLES {
+                table_shared::set_recording_for_test(true);
+                let t = std::time::Instant::now();
+                std::hint::black_box(table_cache::stamp_table_with_fill(at(n), SLOTS, true, None));
+                spent += t.elapsed();
+                table_shared::set_recording_for_test(false);
+            }
+            ns[side].push(spent.as_nanos() as f64 / TABLES as f64);
+        }
+    }
+    for (name, v) in names.iter().zip(&mut ns) {
+        v.sort_unstable_by(f64::total_cmp);
+        println!("{name}: {:.0} ns a table (median of 12)", v[v.len() / 2]);
+    }
+    TEST_KEYS_FAST.with(|t| t.set(None));
+    crate::counters::memory::STAMP_BATCH_TEST.with(|t| t.set(None));
+    retire_imports(LO, HI);
+    switches_off();
+}

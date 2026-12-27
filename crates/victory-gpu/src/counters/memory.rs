@@ -312,6 +312,11 @@ pub fn read_many(who: Reader, at: u64, n: u64, each: u64) {
     t.bytes.fetch_add(n * each, Relaxed);
 }
 
+mod stamp_batch;
+pub use stamp_batch::wrote_stamp;
+#[cfg(test)]
+pub(crate) use stamp_batch::TEST_ON as STAMP_BATCH_TEST;
+
 /// Our code wrote `bytes` of title memory at `at`.
 pub fn wrote(who: Writer, at: u64, bytes: u64) {
     WRITES[super::slot()].0[who as usize][classify(at).index()].add(bytes);

@@ -93,7 +93,7 @@ pub(super) fn write_size_addr(slot: u64, addr: u64, size: u32) -> bool {
         {
             continue;
         }
-        crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot + 12, 12);
+        crate::counters::memory::wrote_stamp(slot + 12, 12);
         return true;
     }
     false
@@ -131,7 +131,7 @@ pub(super) fn store_tex(slot: u64, value: u32, only_if_zero: bool) -> bool {
             .compare_exchange(old, (old & !0xffff_ffff) | u64::from(value), AcqRel, Acquire)
             .is_ok()
         {
-            crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot + 24, 4);
+            crate::counters::memory::wrote_stamp(slot + 24, 4);
             return true;
         }
     }
@@ -158,7 +158,7 @@ pub(super) fn set_owed(slot: u64) -> bool {
         }
         let owed = old & !0xffff_ffff;
         if q24.compare_exchange(old, owed, AcqRel, Acquire).is_ok() {
-            crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, slot + 24, 8);
+            crate::counters::memory::wrote_stamp(slot + 24, 8);
             return true;
         }
     }

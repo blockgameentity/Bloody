@@ -589,7 +589,7 @@ fn rebuild_written_bloom(t: &Tracker) {
 }
 
 #[inline]
-fn maybe_written(v: u64) -> bool {
+pub(crate) fn maybe_written(v: u64) -> bool {
     let g1 = WRITTEN_GEN.load(std::sync::atomic::Ordering::Acquire);
     if g1 & 1 != 0 { return true; }
     if WRITTEN_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 { return false; }

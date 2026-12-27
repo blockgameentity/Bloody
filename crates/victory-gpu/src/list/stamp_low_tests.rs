@@ -251,3 +251,64 @@ fn a_range_taken_out_during_the_walk_goes_the_old_way_and_one_taken_out_later_ma
     stamp_memo::clear();
     switches_off();
 }
+
+#[test]
+fn the_fast_keys_are_the_keys_and_the_bytes_of_the_plain_ones() {
+    let _serial = crate::test_serial::lock();
+    let objects: Vec<usize> = (0..6).map(|_| resource::test_buffer(4096) as usize).collect();
+    for (round, seed) in [0x9e37_79b9_7f4a_7c15u64, 77, 4242].into_iter().enumerate() {
+        TEST_KEYS_FAST.with(|t| t.set(Some(false)));
+        let plain = transcript(true, true, seed, round as u64, &objects);
+        TEST_KEYS_FAST.with(|t| t.set(Some(true)));
+        let fast = transcript(true, true, seed, round as u64, &objects);
+        assert!(plain == fast, "seed {seed:#x}");
+    }
+    TEST_KEYS_FAST.with(|t| t.set(None));
+}
+
+/// A buffer SRV over an address the GPU wrote: both ways tell the writer's key beside the address.
+#[test]
+fn the_fast_keys_tell_the_key_of_a_written_alias() {
+    let _serial = crate::test_serial::lock();
+    lay_out(1);
+    on();
+    stamp_memo::TEST_ON.with(|t| t.set(Some(true)));
+    stamp_memo::blood::TEST_ON.with(|t| t.set(Some(true)));
+    stamp_memo::blood::TEST_BATCH.with(|t| t.set(Some(true)));
+    stamp_memo::clear();
+    let stamped = low_totals()[STAMPED];
+    const AT: u64 = LO + 0x5_0000;
+    const KEY: usize = 0x0bad_5eed_0000;
+    let mem = vec![[0u64; 4]; 3];
+    let table = (mem.as_ptr() as u64 + 31) & !31;
+    let view = View::Placed(false, buffer_res(1 << 16), buffer_view(false, AT, 0, 64, 16, false));
+    crate::descriptor::test_record(table, view);
+    // SAFETY: the record just written.
+    let words = unsafe { (table as *const [u32; 3]).read_unaligned() };
+    let id = crate::descriptor::placed_record(words).expect("a placed record").0;
+    let desc = placed::shape(id).expect("a buffer shape").desc;
+    crate::hazard::note_bind(crate::hazard::Side::Storage, KEY, AT, &desc, "test");
+    assert_eq!(crate::hazard::placed_owner(AT, &desc), KEY);
+    for fast in [false, true] {
+        TEST_KEYS_FAST.with(|t| t.set(Some(fast)));
+        let view = View::Placed(false, buffer_res(1 << 16), buffer_view(false, AT, 0, 64, 16, false));
+        crate::descriptor::test_record(table, view);
+        table_shared::set_recording_for_test(true);
+        table_cache::stamp_table_with_fill(table, 1, true, None);
+        let mut keys = table_shared::used_for_test();
+        keys.sort_unstable();
+        table_shared::set_recording_for_test(false);
+        let mut want = vec![AT as usize, KEY];
+        want.sort_unstable();
+        assert_eq!(keys, want, "fast {fast}");
+    }
+    assert!(low_totals()[STAMPED] >= stamped + 2, "the low pass stamped both");
+    TEST_KEYS_FAST.with(|t| t.set(None));
+    crate::hazard::forget(KEY);
+    retire_imports(LO - (1 << 20), HI + (1 << 20));
+    retire_imports(HIGH, HIGH + (8 << 20));
+    clear();
+    clear_low();
+    placed::clear();
+    switches_off();
+}

@@ -773,6 +773,11 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **`VICTORY_STAMP_FRAME_KEEP` (default on since 2026-12-26, `=0` = old; runtime, no warm, flippable; w370 paired: `t.stamp` -51 % [-65, -31], `table_stamp` -10 % [-18, -2], frame not told apart):** the first stamp of a frame for a texture of a
   resource object (`stamp_memo.miss_frame`, ~950 a frame in w359, 16 % of `table_stamp`) touches the image and gives the kept answer instead of going the whole way. Read `stamp_frame_keep.{hit,absent,changed,no_image}`,
   `t.stamp.*` and `t.table_stamp.*`; `stamp_memo.whole_entry` counts its hits too. A global "nothing changed since" epoch was priced first: it moves ~46 times a frame, so no table would pass. `list/stamp_frame_keep.rs`.
+- **`VICTORY_STAMP_WRITE_BATCH=1`, `VICTORY_LOW_KEYS_FAST=1` (2026-12-27, both off, runtime, no warm, CPU-proved only, never loaded):** the first keeps the `mem.write.stamp.*`
+  tally per thread (it cost two locked adds a written slot, between the stamp's own compare-and-swaps; a dump lags by under 1,024 writes a thread); the second tells a low buffer
+  SRV's table key with the shape the walk already has and reads the description only when the GPU may have written the address. Same bytes and keys (tests). They are small
+  (leaf samples of w423/w433: the counters and `note_keys` are about a tenth of `table_stamp`, and not all of it goes). Stack-scanned *inclusive* shares of `profile-*.folded`
+  hold stale frames: use leaf samples (`maybe_request_promote` read 5.6 % and has 8 of 19,268).
 - **`VICTORY_STAMP_LATE=1` (2026-12-26, off, runtime, no warm; flippable with `--ab-switches`; w404 paired: hooks on the critical path -20 % [-28, -11], GPU wait +2.7 ms, frame -1.1 % [-3.9, +1.8], not told apart: the
   scene was GPU-bound; try again when the GPU is cheaper):** the hook only queues a root table; one helper thread a recording thread (`stamp-late-N`, E cores, `VICTORY_STAMP_LATE_CPUS=p` = P cores) stamps behind it in the same order.
   Submissions, copies, depth-twin barriers, the shadow trace, unmaps and last releases, and the `Reset` of a list never submitted wait for what is queued; clears and new targets only when their image is not there.

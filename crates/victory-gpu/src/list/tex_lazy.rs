@@ -566,7 +566,7 @@ fn cas_slot_from_owed(slot: u64, value: u32) -> bool {
         }
     };
     if ok {
-        crate::counters::memory::wrote(crate::counters::memory::Writer::Stamp, at, 8);
+        crate::counters::memory::wrote_stamp(at, 8);
     }
     ok
 }
