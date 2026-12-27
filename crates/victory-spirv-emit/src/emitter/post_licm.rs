@@ -118,6 +118,7 @@ fn finish(
     super::root_load_cse::apply(&mut spirv);
     if !super::read_load_cse::wants_fresh(program) {
         super::read_load_cse::apply(&mut spirv);
+        super::psb_load_hoist::apply(&mut spirv);
     }
     super::pick_reuse::apply(&mut spirv, super::read_load_cse::wants_fresh(program));
     super::wave_butterfly::apply(&mut spirv);
