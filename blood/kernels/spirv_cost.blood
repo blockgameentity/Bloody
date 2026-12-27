@@ -1,0 +1,890 @@
+/// Zero-`setjmp`, 100%-safe Blood kernels for:
+/// 1. Single-pass SPIR-V cost/opcode/function/guard classification (`victory-shaders/src/spirv_cost.rs`).
+/// 2. Branchless pow2 binary search over `shaders.pack` 24-byte index (`victory-shaders/src/packfile.rs`).
+///
+/// Zero heap allocation, zero `std.Unsafe`, zero inner-loop bounds-check traps.
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)` and rooted by
+/// `victory_blood_spirv_cost_anchor`.
+namespace kernels
+
+const SPIRV_MAGIC: u32 = 0x0723_0203
+const OP_NAME: u32 = 5
+const OP_LINE: u32 = 8
+const OP_ENTRY_POINT: u32 = 15
+const OP_FUNCTION: u32 = 54
+const OP_FUNCTION_END: u32 = 56
+const OP_FUNCTION_CALL: u32 = 57
+const OP_LOOP_MERGE: u32 = 246
+const OP_SELECTION_MERGE: u32 = 247
+const OP_LABEL: u32 = 248
+const OP_NO_LINE: u32 = 317
+const DONT_INLINE: u32 = 0x2
+
+// Bitmasks for opcodes < 64:
+// Non-code: OP_LINE (8), OP_FUNCTION (54), OP_FUNCTION_END (56)
+const NONCODE_LO: u64 = 0x0140_0000_0000_0100
+// Special event opcodes < 64: OP_NAME (5), OP_ENTRY_POINT (15), OP_FUNCTION (54), OP_FUNCTION_END (56), OP_FUNCTION_CALL (57)
+const SPECIAL_LO: u64 = 0x0340_0000_0000_8020
+
+// Little-endian u32 words for OP_NAME prefixes:
+// "guarded_" = [0x67,0x75,0x61,0x72, 0x64,0x65,0x64,0x5f]
+const NAME_GUAR: u32 = 0x7261_7567
+const NAME_DED_: u32 = 0x5f64_6564
+// "ptr_check" = [0x70,0x74,0x72,0x5f, 0x63,0x68,0x65,0x63, 0x6b]
+const NAME_PTR_: u32 = 0x5f72_7470
+const NAME_CHEC: u32 = 0x6365_6863
+const NAME_K: u32 = 0x6b
+// "resolve_" = [0x72,0x65,0x73,0x6f, 0x6c,0x76,0x65,0x5f]
+const NAME_RESO: u32 = 0x6f73_6572
+const NAME_LVE_: u32 = 0x5f65_766c
+
+const FLAG_GUARD: u32 = 1
+const FLAG_RESOLVE: u32 = 2
+const FLAG_DONT_INLINE: u32 = 4
+const FLAG_SEEN_FUNC: u32 = 8
+
+const PACK_HASH_STRIDE_U64: u64 = 3
+const PACK_BASE_U64: u64 = 2
+
+const HASH_MIX: u32 = 0x9e37_79b9
+
+/// Branchless check: returns 1 if `op` is a real code instruction (not structural, not OpFunction/End), else 0.
+@inline(always) @overflow(wrap)
+fn spirv_is_code(op: u32) -> u64 {
+    let lo_hit = op < 64 && (((NONCODE_LO >> (op & 63)) & 1) != 0)
+    let hi_hit = (op - 246) <= 2 || op == 317
+    std.core.select_u64(lo_hit || hi_hit, 0, 1)
+}
+
+/// Branchless check: returns true if `op` needs special handling beyond counting `insts`.
+@inline(always) @overflow(wrap)
+fn spirv_is_special(op: u32) -> bool {
+    let lo_hit = op < 64 && (((SPECIAL_LO >> (op & 63)) & 1) != 0)
+    let hi_hit = op == OP_LOOP_MERGE || op == OP_LABEL
+    lo_hit || hi_hit
+}
+
+/// Classifies an `OP_NAME` string starting at `words[str_at..at+wc]`.
+/// Returns `FLAG_GUARD` (1), `FLAG_RESOLVE` (2), or 0.
+@inline(always) @overflow(wrap)
+fn classify_name(words: [u32], str_at: u64, wc: u64) -> u32 {
+    let n = words.len()
+    if wc < 4 || n < 2 || str_at > n - 2 {
+        return 0
+    }
+    let w0 = words[str_at]
+    let w1 = words[str_at + 1]
+    if w0 == NAME_GUAR && w1 == NAME_DED_ {
+        return FLAG_GUARD
+    }
+    if w0 == NAME_RESO && w1 == NAME_LVE_ {
+        return FLAG_RESOLVE
+    }
+    if w0 == NAME_PTR_ && w1 == NAME_CHEC && wc >= 5 && n >= 3 && str_at <= n - 3 && (words[str_at + 2] & 0xff) == NAME_K {
+        return FLAG_GUARD
+    }
+    0
+}
+
+/// Stamped open-addressed table lookup for `id -> vals[slot]`.
+/// Caller guarantees `keys.len() == stamp_arr.len() == vals.len() == cap` (power of 2).
+/// Returns `vals[slot]` if found, else `0`.
+@inline(always) @overflow(wrap)
+fn id_map_get(
+    keys: [u32],
+    stamps: [u32],
+    vals: [u32],
+    mask: u64,
+    stamp: u32,
+    key: u32,
+) -> u32 {
+    let slot = ((key * HASH_MIX) >> 16).to_u64() & mask
+    let probes: u64 = 0
+    while probes <= mask {
+        let st = stamps[slot]
+        if st != stamp {
+            return 0
+        }
+        if keys[slot] == key {
+            return vals[slot]
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    0
+}
+
+/// Stamped open-addressed table upsert for `OP_NAME` flags (replaces bits 0..=1, keeps bits 2..=3).
+/// Returns 1 on success, 0 if full.
+@inline(always) @overflow(wrap)
+fn id_map_set_name(
+    mut keys: [u32],
+    mut stamps: [u32],
+    mut vals: [u32],
+    mask: u64,
+    stamp: u32,
+    key: u32,
+    name_flag: u32,
+) -> u32 {
+    let slot = ((key * HASH_MIX) >> 16).to_u64() & mask
+    let probes: u64 = 0
+    while probes <= mask {
+        if stamps[slot] != stamp {
+            stamps[slot] = stamp
+            keys[slot] = key
+            vals[slot] = name_flag
+            return 1
+        }
+        if keys[slot] == key {
+            vals[slot] = (vals[slot] & 0xffff_fffc) | name_flag
+            return 1
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    0
+}
+
+/// Stamped open-addressed table upsert for `OP_FUNCTION` flags (sets SEEN_FUNC, replaces DONT_INLINE).
+/// Returns 1 if inserted new func, 2 if duplicate func id, 0 if full.
+@inline(always) @overflow(wrap)
+fn id_map_set_func(
+    mut keys: [u32],
+    mut stamps: [u32],
+    mut vals: [u32],
+    mask: u64,
+    stamp: u32,
+    key: u32,
+    di_flag: u32,
+) -> u32 {
+    let slot = ((key * HASH_MIX) >> 16).to_u64() & mask
+    let probes: u64 = 0
+    while probes <= mask {
+        if stamps[slot] != stamp {
+            stamps[slot] = stamp
+            keys[slot] = key
+            vals[slot] = FLAG_SEEN_FUNC | di_flag
+            return 1
+        }
+        if keys[slot] == key {
+            let prev = vals[slot]
+            vals[slot] = (prev & 0xffff_fff3) | FLAG_SEEN_FUNC | di_flag
+            return if (prev & FLAG_SEEN_FUNC) != 0 { 2 } else { 1 }
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    0
+}
+
+/// Stamped open-addressed table upsert for `OP_LABEL`: `label_id -> (inst_idx, code_count)`.
+/// Returns 1 on success, 0 if full.
+@inline(always) @overflow(wrap)
+fn label_map_set(
+    mut keys: [u32],
+    mut stamps: [u32],
+    mut insts: [u32],
+    mut codes: [u32],
+    mask: u64,
+    stamp: u32,
+    key: u32,
+    inst_idx: u32,
+    code_cnt: u32,
+) -> u32 {
+    let slot = ((key * HASH_MIX) >> 16).to_u64() & mask
+    let probes: u64 = 0
+    while probes <= mask {
+        if stamps[slot] != stamp {
+            stamps[slot] = stamp
+            keys[slot] = key
+            insts[slot] = inst_idx
+            codes[slot] = code_cnt
+            return 1
+        }
+        if keys[slot] == key {
+            insts[slot] = inst_idx
+            codes[slot] = code_cnt
+            return 1
+        }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    0
+}
+
+/// Single-pass zero-allocation SPIR-V classifier over `words: [u32]`.
+/// Uses branchless opcode classification and direct u32-word prefix checks for `OpName`.
+/// Writes 10 summary fields to `out`:
+/// `[bytes, insts, functions, calls, entry_loops, entry_labels, guard_names, resolve_names, dont_inline_funcs, entry_id]`.
+/// Returns 1 on valid SPIR-V, 0 on invalid header/instruction length or short `out`.
+@c_fn("victory_blood_spirv_cost_scan", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_spirv_cost_scan(words: [u32], mut out: [u64]) -> u32 {
+    let n = words.len()
+    if n < 5 || out.len() < 10 || words[0] != SPIRV_MAGIC {
+        return 0
+    }
+    let insts: u64 = 0
+    let functions: u64 = 0
+    let calls: u64 = 0
+    let entry_loops: u64 = 0
+    let entry_labels: u64 = 0
+    let guard_names: u64 = 0
+    let resolve_names: u64 = 0
+    let di_funcs: u64 = 0
+    let has_entry: u32 = 0
+    let entry_id: u32 = 0
+    let in_func: u64 = 0
+    let in_entry: u64 = 0
+
+    let at: u64 = 5
+    while at < n {
+        let word = words[at]
+        let wc = (word >> 16).to_u64()
+        let op = word & 0xffff
+        if wc == 0 || wc > n - at {
+            return 0
+        }
+        // Fast path: opcodes 58..=245 are always non-structural, non-special code instructions.
+        // Covers ~90-95% of instructions in a real SPIR-V module in one unsigned compare.
+        if op - 58 < 188 {
+            insts += in_func
+            at += wc
+            continue
+        }
+        insts += in_func & spirv_is_code(op)
+        if spirv_is_special(op) {
+            if op == OP_FUNCTION {
+                let fid = if wc > 2 && at + 2 < n { words[at + 2] } else { 0 }
+                let ctrl = if wc > 3 && at + 3 < n { words[at + 3] } else { 0 }
+                functions += 1
+                di_funcs += ((ctrl & DONT_INLINE) >> 1).to_u64()
+                in_func = 1
+                in_entry = if has_entry != 0 && fid == entry_id { 1 } else { 0 }
+            } else if op == OP_FUNCTION_END {
+                in_func = 0
+                in_entry = 0
+            } else if op == OP_FUNCTION_CALL {
+                calls += in_func
+            } else if op == OP_LABEL {
+                entry_labels += in_entry
+            } else if op == OP_LOOP_MERGE {
+                entry_loops += in_entry
+            } else if op == OP_NAME {
+                let tag = classify_name(words, at + 2, wc)
+                guard_names += (tag & FLAG_GUARD).to_u64()
+                resolve_names += ((tag & FLAG_RESOLVE) >> 1).to_u64()
+            } else if op == OP_ENTRY_POINT && has_entry == 0 {
+                entry_id = if wc > 2 && at + 2 < n { words[at + 2] } else { 0 }
+                has_entry = 1
+            }
+        }
+        at += wc
+    }
+    out[0] = n << 2
+    out[1] = insts
+    out[2] = functions
+    out[3] = calls
+    out[4] = entry_loops
+    out[5] = entry_labels
+    out[6] = guard_names
+    out[7] = resolve_names
+    out[8] = di_funcs
+    out[9] = entry_id.to_u64()
+    1
+}
+
+/// Pure single-pass exact `SpirvCost` analyser over `words: [u32]` using caller-provided
+/// stamped scratch buffers (zero heap allocation inside Blood, zero per-call `memset`).
+///
+/// Writes 11 fields to `out`:
+/// `[bytes, insts, functions, loops, loop_calls, loop_dont_inline, loop_insts, calls, dont_inline, guard, resolve]`.
+///
+/// Returns:
+/// - `0`: invalid SPIR-V module
+/// - `1`: exact `SpirvCost` written to `out[0..11]`
+/// - `2`: scratch too small or rare ordering/overlap case (caller falls back to Rust)
+@c_fn("victory_blood_spirv_cost_analyse", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_spirv_cost_analyse(
+    words: [u32],
+    stamp: u32,
+    mut id_keys: [u32],
+    mut id_stamps: [u32],
+    mut id_vals: [u32],
+    mut lbl_keys: [u32],
+    mut lbl_stamps: [u32],
+    mut lbl_insts: [u32],
+    mut lbl_codes: [u32],
+    mut loop_hdr_inst: [u32],
+    mut loop_hdr_code: [u32],
+    mut loop_merge_id: [u32],
+    mut loop_aux: [u32],
+    mut call_inst: [u32],
+    mut call_callee: [u32],
+    mut fwd_callee: [u32],
+    mut out: [u64],
+) -> u32 {
+    let n = words.len()
+    if n < 5 || out.len() < 11 || words[0] != SPIRV_MAGIC {
+        return 0
+    }
+    let id_cap = id_keys.len()
+    let lbl_cap = lbl_keys.len()
+    if id_cap < 16
+        || (id_cap & (id_cap - 1)) != 0
+        || id_stamps.len() < id_cap
+        || id_vals.len() < id_cap
+        || lbl_cap < 16
+        || (lbl_cap & (lbl_cap - 1)) != 0
+        || lbl_stamps.len() < lbl_cap
+        || lbl_insts.len() < lbl_cap
+        || lbl_codes.len() < lbl_cap
+        || loop_hdr_inst.len() != loop_hdr_code.len()
+        || loop_hdr_inst.len() != loop_merge_id.len()
+        || loop_hdr_inst.len() != loop_aux.len()
+        || call_inst.len() != call_callee.len()
+    {
+        return 2
+    }
+    let id_mask = id_cap - 1
+    let lbl_mask = lbl_cap - 1
+    let loop_cap = loop_hdr_inst.len()
+    let call_cap = call_inst.len()
+    let fwd_cap = fwd_callee.len()
+    let id_limit = (id_cap >> 1) + (id_cap >> 2)
+    let lbl_limit = (lbl_cap >> 1) + (lbl_cap >> 2)
+
+    let insts: u64 = 0
+    let functions: u64 = 0
+    let total_calls: u64 = 0
+    let dont_inline: u64 = 0
+    let guard_calls: u64 = 0
+    let resolve_calls: u64 = 0
+    let id_count: u64 = 0
+    let lbl_count: u64 = 0
+    let loop_count: u64 = 0
+    let entry_call_count: u64 = 0
+    let fwd_count: u64 = 0
+
+    let has_entry: u32 = 0
+    let entry_id: u32 = 0
+    let saw_func: u32 = 0
+    let in_func: u64 = 0
+    let in_entry: u64 = 0
+    let inst_idx: u32 = 0
+    let entry_code: u32 = 0
+    let block_inst: u32 = 0
+    let block_code: u32 = 0
+
+    let at: u64 = 5
+    while at < n {
+        let word = words[at]
+        let wc = (word >> 16).to_u64()
+        let op = word & 0xffff
+        if wc == 0 || wc > n - at {
+            return 0
+        }
+        // Fast path: opcodes 58..=245 are always non-structural, non-special code instructions.
+        if op - 58 < 188 {
+            insts += in_func
+            entry_code += in_entry.to_u32()
+            inst_idx += 1
+            at += wc
+            continue
+        }
+        let is_code = spirv_is_code(op)
+        insts += in_func & is_code
+        if spirv_is_special(op) {
+            if op == OP_FUNCTION {
+                let fid = if wc > 2 && at + 2 < n { words[at + 2] } else { 0 }
+                let ctrl = if wc > 3 && at + 3 < n { words[at + 3] } else { 0 }
+                let di_flag = if (ctrl & DONT_INLINE) != 0 { FLAG_DONT_INLINE } else { 0 }
+                if id_count >= id_limit {
+                    return 2
+                }
+                let rc = id_map_set_func(mut id_keys, mut id_stamps, mut id_vals, id_mask, stamp, fid, di_flag)
+                if rc != 1 {
+                    return 2
+                }
+                id_count += 1
+                functions += 1
+                saw_func = 1
+                in_func = 1
+                in_entry = if has_entry != 0 && fid == entry_id { 1 } else { 0 }
+            } else if op == OP_FUNCTION_END {
+                in_func = 0
+                in_entry = 0
+            } else if op == OP_FUNCTION_CALL {
+                if in_func != 0 {
+                    let callee = if wc > 3 && at + 3 < n { words[at + 3] } else { 0 }
+                    total_calls += 1
+                    let flags = id_map_get(id_keys, id_stamps, id_vals, id_mask, stamp, callee)
+                    guard_calls += (flags & FLAG_GUARD).to_u64()
+                    resolve_calls += ((flags & FLAG_RESOLVE) >> 1).to_u64()
+                    if (flags & FLAG_SEEN_FUNC) != 0 {
+                        dont_inline += ((flags & FLAG_DONT_INLINE) >> 2).to_u64()
+                    } else {
+                        if fwd_count >= fwd_cap {
+                            return 2
+                        }
+                        fwd_callee[fwd_count] = callee
+                        fwd_count += 1
+                    }
+                    if in_entry != 0 {
+                        if entry_call_count >= call_cap {
+                            return 2
+                        }
+                        call_inst[entry_call_count] = inst_idx
+                        call_callee[entry_call_count] = callee
+                        entry_call_count += 1
+                    }
+                }
+            } else if op == OP_LABEL {
+                if in_entry != 0 {
+                    let lid = if wc > 1 && at + 1 < n { words[at + 1] } else { 0 }
+                    if lbl_count >= lbl_limit {
+                        return 2
+                    }
+                    block_inst = inst_idx
+                    block_code = entry_code
+                    if label_map_set(mut lbl_keys, mut lbl_stamps, mut lbl_insts, mut lbl_codes, lbl_mask, stamp, lid, inst_idx, entry_code) == 0 {
+                        return 2
+                    }
+                    lbl_count += 1
+                }
+            } else if op == OP_LOOP_MERGE {
+                if in_entry != 0 {
+                    let mid = if wc > 1 && at + 1 < n { words[at + 1] } else { 0 }
+                    if loop_count >= loop_cap {
+                        return 2
+                    }
+                    loop_hdr_inst[loop_count] = block_inst
+                    loop_hdr_code[loop_count] = block_code
+                    loop_merge_id[loop_count] = mid
+                    loop_count += 1
+                }
+            } else if op == OP_NAME {
+                if saw_func != 0 {
+                    return 2
+                }
+                let nid = if wc > 1 && at + 1 < n { words[at + 1] } else { 0 }
+                let tag = classify_name(words, at + 2, wc)
+                if tag != 0 {
+                    if id_count >= id_limit {
+                        return 2
+                    }
+                    if id_map_set_name(mut id_keys, mut id_stamps, mut id_vals, id_mask, stamp, nid, tag) == 0 {
+                        return 2
+                    }
+                    id_count += 1
+                } else {
+                    // Only need to overwrite if this ID was previously tagged.
+                    let prev = id_map_get(id_keys, id_stamps, id_vals, id_mask, stamp, nid)
+                    if (prev & 3) != 0 {
+                        let _ = id_map_set_name(mut id_keys, mut id_stamps, mut id_vals, id_mask, stamp, nid, 0)
+                    }
+                }
+            } else if op == OP_ENTRY_POINT && has_entry == 0 {
+                entry_id = if wc > 2 && at + 2 < n { words[at + 2] } else { 0 }
+                has_entry = 1
+            }
+        }
+        entry_code += (in_entry & is_code).to_u32()
+        inst_idx += 1
+        at += wc
+    }
+
+    // Resolve forward-called functions' DONT_INLINE bit.
+    let fi: u64 = 0
+    while fi < fwd_count {
+        let flags = id_map_get(id_keys, id_stamps, id_vals, id_mask, stamp, fwd_callee[fi])
+        dont_inline += ((flags & FLAG_DONT_INLINE) >> 2).to_u64()
+        fi += 1
+    }
+
+    // Compact valid loops: header -> merge label with merge_inst > header_inst.
+    // Reuse loop_merge_id as merge_inst and loop_aux as merge_code.
+    let range_count: u64 = 0
+    let li: u64 = 0
+    while li < loop_count {
+        let mid = loop_merge_id[li]
+        let slot = ((mid * HASH_MIX) >> 16).to_u64() & lbl_mask
+        let probes: u64 = 0
+        let found: u32 = 0
+        let m_inst: u32 = 0
+        let m_code: u32 = 0
+        while probes <= lbl_mask {
+            if lbl_stamps[slot] != stamp {
+                break
+            }
+            if lbl_keys[slot] == mid {
+                m_inst = lbl_insts[slot]
+                m_code = lbl_codes[slot]
+                found = 1
+                break
+            }
+            slot = (slot + 1) & lbl_mask
+            probes += 1
+        }
+        let h_inst = loop_hdr_inst[li]
+        if found != 0 && m_inst > h_inst {
+            loop_hdr_inst[range_count] = h_inst
+            loop_hdr_code[range_count] = loop_hdr_code[li]
+            loop_merge_id[range_count] = m_inst
+            loop_aux[range_count] = m_code
+            range_count += 1
+        }
+        li += 1
+    }
+
+    let win_calls: u32 = 0
+    let win_di: u32 = 0
+    let win_insts: u32 = 0
+    if range_count > 0 && range_count <= fwd_cap {
+        // Zero per-loop counters in fwd_callee (we pack (calls << 16 | di)? No, use two passes or check range_count <= fwd_cap/2).
+        let use_split = (range_count * 2) <= fwd_cap
+        if !use_split {
+            return 2
+        }
+        // Check loops are strictly nested (or disjoint); reject rare overlapping/duplicate bounds to fallback.
+        let ri: u64 = 0
+        while ri < range_count {
+            let h0 = loop_hdr_inst[ri]
+            let m0 = loop_merge_id[ri]
+            let rj: u64 = ri + 1
+            while rj < range_count {
+                let h1 = loop_hdr_inst[rj]
+                let m1 = loop_merge_id[rj]
+                if h0 == h1 && m0 == m1 {
+                    return 2
+                }
+                let cross = (h0 < h1 && h1 < m0 && m0 < m1) || (h1 < h0 && h0 < m1 && m1 < m0)
+                if cross {
+                    return 2
+                }
+                rj += 1
+            }
+            fwd_callee[ri] = 0
+            fwd_callee[range_count + ri] = 0
+            ri += 1
+        }
+
+        // Charge each entry call to its innermost containing loop.
+        let ci: u64 = 0
+        while ci < entry_call_count {
+            let p = call_inst[ci]
+            let best_k: u64 = range_count
+            let best_span: u32 = 0xffff_ffff
+            let k: u64 = 0
+            while k < range_count {
+                let h = loop_hdr_inst[k]
+                let m = loop_merge_id[k]
+                if h <= p && p < m {
+                    let span = m - h
+                    if span < best_span {
+                        best_span = span
+                        best_k = k
+                    }
+                }
+                k += 1
+            }
+            if best_k < range_count {
+                fwd_callee[best_k] += 1
+                let flags = id_map_get(id_keys, id_stamps, id_vals, id_mask, stamp, call_callee[ci])
+                fwd_callee[range_count + best_k] += (flags & FLAG_DONT_INLINE) >> 2
+            }
+            ci += 1
+        }
+
+        // Pick winning loop: max calls, tie-break smallest span.
+        let win_k: u64 = 0
+        let win_span: u32 = loop_merge_id[0] - loop_hdr_inst[0]
+        win_calls = fwd_callee[0]
+        win_di = fwd_callee[range_count]
+        let k: u64 = 1
+        while k < range_count {
+            let nc = fwd_callee[k]
+            let sp = loop_merge_id[k] - loop_hdr_inst[k]
+            if nc > win_calls || (nc == win_calls && sp < win_span) {
+                win_k = k
+                win_calls = nc
+                win_di = fwd_callee[range_count + k]
+                win_span = sp
+            }
+            k += 1
+        }
+
+        // Compute loop_insts = own span - direct child loop spans.
+        let wh = loop_hdr_inst[win_k]
+        let wm = loop_merge_id[win_k]
+        let owned = loop_aux[win_k] - loop_hdr_code[win_k]
+        let c: u64 = 0
+        while c < range_count {
+            if c != win_k {
+                let ch = loop_hdr_inst[c]
+                let cm = loop_merge_id[c]
+                if wh <= ch && cm <= wm {
+                    // Check `c` is a direct child of `win_k` (no intermediate loop between win_k and c).
+                    let is_direct: u32 = 1
+                    let mid_k: u64 = 0
+                    while mid_k < range_count {
+                        if mid_k != win_k && mid_k != c {
+                            let mh = loop_hdr_inst[mid_k]
+                            let mm = loop_merge_id[mid_k]
+                            if wh <= mh && mm <= wm && mh <= ch && cm <= mm {
+                                is_direct = 0
+                                break
+                            }
+                        }
+                        mid_k += 1
+                    }
+                    if is_direct != 0 {
+                        owned -= loop_aux[c] - loop_hdr_code[c]
+                    }
+                }
+            }
+            c += 1
+        }
+        win_insts = owned
+    } else if range_count > 0 {
+        return 2
+    }
+
+    out[0] = n << 2
+    out[1] = insts
+    out[2] = functions
+    out[3] = range_count
+    out[4] = win_calls.to_u64()
+    out[5] = win_di.to_u64()
+    out[6] = win_insts.to_u64()
+    out[7] = total_calls
+    out[8] = dont_inline
+    out[9] = guard_calls
+    out[10] = resolve_calls
+    1
+}
+
+/// Branchless pow2 binary search over `shaders.pack` 24-byte index viewed as `u64` words.
+/// `map_u64` starts at byte 0 of the mmap (`HEADER_BYTES = 16` => index 2, `ENTRY_BYTES = 24` => stride 3).
+/// Returns 1 on hit (writing `out_slice[0] = offset`, `out_slice[1] = len`), 0 on miss or invalid args.
+@c_fn("victory_blood_packfile_lookup_u64", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_packfile_lookup_u64(
+    map_u64: [u64],
+    byte_len: u64,
+    count: u64,
+    key: u64,
+    mut out_slice: [u64],
+) -> u32 {
+    if count == 0 || out_slice.len() < 2 {
+        return 0
+    }
+    let map_len = map_u64.len()
+    let idx_u64_end = PACK_BASE_U64 + count * PACK_HASH_STRIDE_U64
+    if count > 0x0aaa_aaaa_aaaa_aaaa || idx_u64_end > map_len {
+        return 0
+    }
+    let lo: u64 = 0
+    if count > 1 {
+        let hi_bit: u64 = 63 - (count - 1).leading_zeros()
+        let step: u64 = 1u64 << hi_bit
+        let tail: u64 = count - step
+        let t_off = PACK_BASE_U64 + tail * PACK_HASH_STRIDE_U64
+        if t_off >= map_len {
+            return 0
+        }
+        let t_hash = map_u64[t_off]
+        lo = std.core.select_u64(t_hash <= key, tail, 0)
+        let s: u64 = step
+        while s > 1 {
+            s = s >> 1
+            let mid = lo + s
+            let off = PACK_BASE_U64 + mid * PACK_HASH_STRIDE_U64
+            if off >= map_len {
+                break
+            }
+            let h = map_u64[off]
+            lo = lo + std.core.select_u64(h <= key, s, 0)
+        }
+    }
+    let at = PACK_BASE_U64 + lo * PACK_HASH_STRIDE_U64
+    if map_len < 3 || at > map_len - 3 {
+        return 0
+    }
+    if map_u64[at] != key {
+        return 0
+    }
+    let offset = map_u64[at + 1]
+    let len = map_u64[at + 2] & 0xffff_ffff
+    if offset > byte_len || len > byte_len - offset {
+        return 0
+    }
+    out_slice[0] = offset
+    out_slice[1] = len
+    1
+}
+
+/// 4-way interleaved branchless pow2 binary search over `shaders.pack` 24-byte index (`u64` words).
+/// Writes `(offset, len)` into `(out_offsets[q], out_lens[q])` on hit, or `(u64::MAX, 0)` on miss.
+/// Returns 1 on valid args, 0 otherwise.
+@c_fn("victory_blood_packfile_lookup_batch_u64", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_packfile_lookup_batch_u64(
+    map_u64: [u64],
+    byte_len: u64,
+    count: u64,
+    keys: [u64],
+    mut out_offsets: [u64],
+    mut out_lens: [u64],
+) -> u32 {
+    let q_len = keys.len()
+    if out_offsets.len() < q_len || out_lens.len() < q_len {
+        return 0
+    }
+    if count == 0 || count > 0x0aaa_aaaa_aaaa_aaaa {
+        let q: u64 = 0
+        while q < q_len {
+            out_offsets[q] = 0xffff_ffff_ffff_ffff
+            out_lens[q] = 0
+            q += 1
+        }
+        return 1
+    }
+    let map_len = map_u64.len()
+    let idx_u64_end = PACK_BASE_U64 + count * PACK_HASH_STRIDE_U64
+    if idx_u64_end > map_len || map_len < 3 {
+        return 0
+    }
+    let max_at = map_len - 3
+    if count == 1 {
+        let h0 = map_u64[PACK_BASE_U64]
+        let o0 = map_u64[PACK_BASE_U64 + 1]
+        let l0 = map_u64[PACK_BASE_U64 + 2] & 0xffff_ffff
+        let ok = o0 <= byte_len && l0 <= byte_len - o0
+        let q: u64 = 0
+        while q < q_len {
+            let hit = ok && keys[q] == h0
+            out_offsets[q] = std.core.select_u64(hit, o0, 0xffff_ffff_ffff_ffff)
+            out_lens[q] = std.core.select_u64(hit, l0, 0)
+            q += 1
+        }
+        return 1
+    }
+    let hi_bit: u64 = 63 - (count - 1).leading_zeros()
+    let step: u64 = 1u64 << hi_bit
+    let tail: u64 = count - step
+    let t_off = PACK_BASE_U64 + tail * PACK_HASH_STRIDE_U64
+    if t_off >= map_len {
+        return 0
+    }
+    let t_hash = map_u64[t_off]
+    let q: u64 = 0
+    while q + 4 <= q_len {
+        let k0 = keys[q]
+        let k1 = keys[q + 1]
+        let k2 = keys[q + 2]
+        let k3 = keys[q + 3]
+        let lo0 = std.core.select_u64(t_hash <= k0, tail, 0)
+        let lo1 = std.core.select_u64(t_hash <= k1, tail, 0)
+        let lo2 = std.core.select_u64(t_hash <= k2, tail, 0)
+        let lo3 = std.core.select_u64(t_hash <= k3, tail, 0)
+        let s: u64 = step
+        while s > 1 {
+            s = s >> 1
+            let m0 = lo0 + s
+            let m1 = lo1 + s
+            let m2 = lo2 + s
+            let m3 = lo3 + s
+            let f0 = PACK_BASE_U64 + m0 * PACK_HASH_STRIDE_U64
+            let f1 = PACK_BASE_U64 + m1 * PACK_HASH_STRIDE_U64
+            let f2 = PACK_BASE_U64 + m2 * PACK_HASH_STRIDE_U64
+            let f3 = PACK_BASE_U64 + m3 * PACK_HASH_STRIDE_U64
+            if (f0 | f1 | f2 | f3) >= map_len {
+                break
+            }
+            let h0 = map_u64[f0]
+            let h1 = map_u64[f1]
+            let h2 = map_u64[f2]
+            let h3 = map_u64[f3]
+            lo0 = lo0 + std.core.select_u64(h0 <= k0, s, 0)
+            lo1 = lo1 + std.core.select_u64(h1 <= k1, s, 0)
+            lo2 = lo2 + std.core.select_u64(h2 <= k2, s, 0)
+            lo3 = lo3 + std.core.select_u64(h3 <= k3, s, 0)
+        }
+        let a0 = PACK_BASE_U64 + lo0 * PACK_HASH_STRIDE_U64
+        let a1 = PACK_BASE_U64 + lo1 * PACK_HASH_STRIDE_U64
+        let a2 = PACK_BASE_U64 + lo2 * PACK_HASH_STRIDE_U64
+        let a3 = PACK_BASE_U64 + lo3 * PACK_HASH_STRIDE_U64
+        if a0 > max_at || a1 > max_at || a2 > max_at || a3 > max_at {
+            return 0
+        }
+        let ok0 = map_u64[a0] == k0
+        let ok1 = map_u64[a1] == k1
+        let ok2 = map_u64[a2] == k2
+        let ok3 = map_u64[a3] == k3
+        let o0 = map_u64[a0 + 1]
+        let l0 = map_u64[a0 + 2] & 0xffff_ffff
+        let o1 = map_u64[a1 + 1]
+        let l1 = map_u64[a1 + 2] & 0xffff_ffff
+        let o2 = map_u64[a2 + 1]
+        let l2 = map_u64[a2 + 2] & 0xffff_ffff
+        let o3 = map_u64[a3 + 1]
+        let l3 = map_u64[a3 + 2] & 0xffff_ffff
+        let v0 = ok0 && o0 <= byte_len && l0 <= byte_len - o0
+        let v1 = ok1 && o1 <= byte_len && l1 <= byte_len - o1
+        let v2 = ok2 && o2 <= byte_len && l2 <= byte_len - o2
+        let v3 = ok3 && o3 <= byte_len && l3 <= byte_len - o3
+        out_offsets[q] = std.core.select_u64(v0, o0, 0xffff_ffff_ffff_ffff)
+        out_lens[q] = std.core.select_u64(v0, l0, 0)
+        out_offsets[q + 1] = std.core.select_u64(v1, o1, 0xffff_ffff_ffff_ffff)
+        out_lens[q + 1] = std.core.select_u64(v1, l1, 0)
+        out_offsets[q + 2] = std.core.select_u64(v2, o2, 0xffff_ffff_ffff_ffff)
+        out_lens[q + 2] = std.core.select_u64(v2, l2, 0)
+        out_offsets[q + 3] = std.core.select_u64(v3, o3, 0xffff_ffff_ffff_ffff)
+        out_lens[q + 3] = std.core.select_u64(v3, l3, 0)
+        q += 4
+    }
+    while q < q_len {
+        let k = keys[q]
+        let lo = std.core.select_u64(t_hash <= k, tail, 0)
+        let s: u64 = step
+        while s > 1 {
+            s = s >> 1
+            let mid = lo + s
+            let off = PACK_BASE_U64 + mid * PACK_HASH_STRIDE_U64
+            if off >= map_len {
+                break
+            }
+            let h = map_u64[off]
+            lo = lo + std.core.select_u64(h <= k, s, 0)
+        }
+        let at = PACK_BASE_U64 + lo * PACK_HASH_STRIDE_U64
+        if at > max_at {
+            return 0
+        }
+        let o = map_u64[at + 1]
+        let l = map_u64[at + 2] & 0xffff_ffff
+        let v = map_u64[at] == k && o <= byte_len && l <= byte_len - o
+        out_offsets[q] = std.core.select_u64(v, o, 0xffff_ffff_ffff_ffff)
+        out_lens[q] = std.core.select_u64(v, l, 0)
+        q += 1
+    }
+    1
+}
+
+extern service SpirvCostSyms {
+    @c_symbol("victory_blood_spirv_cost_scan")
+    fn scan() -> std.ffi.CFn<fn([u32], mut [u64]) -> u32>
+    @c_symbol("victory_blood_spirv_cost_analyse")
+    fn analyse() -> std.ffi.CFn<fn([u32], u32, mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u32], mut [u64]) -> u32>
+    @c_symbol("victory_blood_packfile_lookup_u64")
+    fn pack_lookup_u64() -> std.ffi.CFn<fn([u64], u64, u64, u64, mut [u64]) -> u32>
+    @c_symbol("victory_blood_packfile_lookup_batch_u64")
+    fn pack_lookup_batch_u64() -> std.ffi.CFn<fn([u64], u64, u64, [u64], mut [u64], mut [u64]) -> u32>
+}
+
+/// Roots the `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_spirv_cost_anchor")
+pub fn victory_blood_spirv_cost_anchor() -> u64 needs { SpirvCostSyms } {
+    std.ffi.CFn.raw(SpirvCostSyms.scan())
+        ^ std.ffi.CFn.raw(SpirvCostSyms.analyse())
+        ^ std.ffi.CFn.raw(SpirvCostSyms.pack_lookup_u64())
+        ^ std.ffi.CFn.raw(SpirvCostSyms.pack_lookup_batch_u64())
+}

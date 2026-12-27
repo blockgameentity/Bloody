@@ -71,6 +71,11 @@ impl Packfile {
     /// Looks up the compressed `zstd` payload for 16-hex-char `hash` in O(log N).
     pub fn get(&self, hash: &str) -> Option<&[u8]> {
         let key = u64::from_str_radix(hash, 16).ok()?;
+        self.get_key(key)
+    }
+
+    /// Looks up the compressed `zstd` payload for a parsed 64-bit `key` in O(log N).
+    pub fn get_key(&self, key: u64) -> Option<&[u8]> {
         let mut lo = 0usize;
         let mut hi = self.count;
         while lo < hi {
@@ -82,6 +87,46 @@ impl Packfile {
             }
         }
         None
+    }
+
+    /// Batch lookup for 64-bit `keys`, writing payload slices into `out`.
+    /// Uses the 4-way branchless Blood `select_u64` pow2 binary search when enabled
+    /// (`VICTORY_BLOOD_SPIRV_COST=0` opts out to the scalar Rust loop).
+    pub fn get_batch<'a>(&'a self, keys: &[u64], out: &mut [Option<&'a [u8]>]) {
+        assert_eq!(keys.len(), out.len());
+        if crate::spirv_cost::blood_enabled()
+            && self.map.as_ptr().cast::<u64>().is_aligned()
+        {
+            let n_u64 = self.map.len() / 8;
+            // SAFETY: `Mmap` is aligned to `u64` (checked above), `n_u64 * 8 <= self.map.len()`,
+            // and `self.map` is immutable for the lifetime of `&self`.
+            let map_u64 = unsafe { std::slice::from_raw_parts(self.map.as_ptr().cast::<u64>(), n_u64) };
+            let mut offsets = vec![u64::MAX; keys.len()];
+            let mut lens = vec![0u64; keys.len()];
+            if victory_blood::spirv_cost::packfile_lookup_batch_u64(
+                map_u64,
+                self.map.len(),
+                self.count,
+                keys,
+                &mut offsets,
+                &mut lens,
+            ) {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let off = offsets[i];
+                    let len = lens[i];
+                    *slot = if off != u64::MAX {
+                        let start = off as usize;
+                        start.checked_add(len as usize).and_then(|end| self.map.get(start..end))
+                    } else {
+                        None
+                    };
+                }
+                return;
+            }
+        }
+        for (i, &key) in keys.iter().enumerate() {
+            out[i] = self.get_key(key);
+        }
     }
 
     /// Number of entries in this packfile.
@@ -217,5 +262,17 @@ mod tests {
             assert_eq!(pack.get(h), Some(payload));
         }
         assert_eq!(pack.get("1234567890abcdef"), None);
+
+        let keys: Vec<u64> = entries
+            .iter()
+            .map(|(h, _)| u64::from_str_radix(h, 16).unwrap())
+            .chain(std::iter::once(0x1234567890abcdef))
+            .collect();
+        let mut out = vec![None; keys.len()];
+        pack.get_batch(&keys, &mut out);
+        assert_eq!(out[0], Some(entries[0].1));
+        assert_eq!(out[1], Some(entries[1].1));
+        assert_eq!(out[2], Some(entries[2].1));
+        assert_eq!(out[3], None);
     }
 }

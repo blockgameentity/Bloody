@@ -37,6 +37,7 @@ fn main() {
         "bc7_decode.blood",
         "tile_fast.blood",
         "pixel_conv.blood",
+        "spirv_cost.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

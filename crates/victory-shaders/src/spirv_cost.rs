@@ -15,6 +15,14 @@
 //!   (the driver keeps them out of line: a real call per access).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
+
+/// Whether the Blood single-pass `spirv_cost` / `packfile` kernels are enabled
+/// (default ON; `VICTORY_BLOOD_SPIRV_COST=0` opts out).
+pub fn blood_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_BLOOD_SPIRV_COST").is_some_and(|v| v == "0"))
+}
 
 const MAGIC: u32 = 0x0723_0203;
 const OP_NAME: u32 = 5;
@@ -65,6 +73,31 @@ fn is_guard(name: &str) -> bool {
 
 /// The module's static cost, or `None` when the words are not a SPIR-V module.
 pub fn analyse(words: &[u32]) -> Option<SpirvCost> {
+    if blood_enabled() {
+        match victory_blood::spirv_cost::analyse(words) {
+            victory_blood::spirv_cost::AnalyseStatus::Invalid => return None,
+            victory_blood::spirv_cost::AnalyseStatus::Ok(c) => {
+                return Some(SpirvCost {
+                    bytes: c.bytes,
+                    insts: c.insts,
+                    functions: c.functions,
+                    loops: c.loops,
+                    loop_calls: c.loop_calls,
+                    loop_dont_inline: c.loop_dont_inline,
+                    loop_insts: c.loop_insts,
+                    calls: c.calls,
+                    dont_inline: c.dont_inline,
+                    guard: c.guard,
+                    resolve: c.resolve,
+                });
+            }
+            victory_blood::spirv_cost::AnalyseStatus::Fallback => {}
+        }
+    }
+    analyse_rust(words)
+}
+
+fn analyse_rust(words: &[u32]) -> Option<SpirvCost> {
     if words.len() < 5 || words[0] != MAGIC {
         return None;
     }
@@ -257,5 +290,46 @@ mod tests {
         assert!(analyse(&[MAGIC, 0, 0, 0, 0, 0x0005_0001]).is_none(), "an instruction past the end");
         let c = analyse(&[MAGIC, 0, 0, 0, 0]).unwrap();
         assert_eq!((c.insts, c.loops, c.loop_calls), (0, 0, 0));
+    }
+
+    #[test]
+    fn blood_matches_rust_on_edge_cases() {
+        // Basic module with nested loops, guarded_, resolve_, DontInline.
+        let m = module();
+        assert_eq!(analyse(&m), analyse_rust(&m));
+
+        // Forward call to a DontInline helper declared after main + ptr_check + renamed ID.
+        let mut f = vec![MAGIC, 0x0001_0600, 0, 200, 0];
+        op(&mut f, OP_ENTRY_POINT, &[5, 2, 0x6e69_616d, 0]);
+        name(&mut f, 3, "ptr_check_bounds");
+        name(&mut f, 4, "guarded_old");
+        name(&mut f, 4, "unrelated_name"); // overwrites guard tag on id 4
+        op(&mut f, OP_FUNCTION, &[20, 2, 0, 21]);
+        op(&mut f, OP_LABEL, &[10]);
+        op(&mut f, OP_FUNCTION_CALL, &[20, 30, 3]);
+        op(&mut f, OP_FUNCTION_CALL, &[20, 31, 4]);
+        op(&mut f, 253, &[]);
+        op(&mut f, OP_FUNCTION_END, &[]);
+        op(&mut f, OP_FUNCTION, &[20, 3, DONT_INLINE, 21]);
+        op(&mut f, OP_LABEL, &[11]);
+        op(&mut f, 253, &[]);
+        op(&mut f, OP_FUNCTION_END, &[]);
+        op(&mut f, OP_FUNCTION, &[20, 4, 0, 21]);
+        op(&mut f, OP_LABEL, &[12]);
+        op(&mut f, 253, &[]);
+        op(&mut f, OP_FUNCTION_END, &[]);
+        let got = analyse(&f).unwrap();
+        let want = analyse_rust(&f).unwrap();
+        assert_eq!(got, want);
+        assert_eq!((got.calls, got.dont_inline, got.guard, got.resolve), (2, 1, 1, 0));
+
+        // Fallback case: OpName after OpFunction still matches Rust.
+        let mut late = vec![MAGIC, 0x0001_0600, 0, 50, 0];
+        op(&mut late, OP_FUNCTION, &[20, 2, 0, 21]);
+        op(&mut late, OP_LABEL, &[10]);
+        op(&mut late, 253, &[]);
+        op(&mut late, OP_FUNCTION_END, &[]);
+        name(&mut late, 2, "guarded_late");
+        assert_eq!(analyse(&late), analyse_rust(&late));
     }
 }
