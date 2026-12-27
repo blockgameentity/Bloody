@@ -1,4 +1,5 @@
-//! Cache drops on one `cache-drop` thread (`VICTORY_DROP_BATCH=1`, off by default).
+//! Cache drops on one `cache-drop` thread (`VICTORY_DROP_BATCH=1`, off by default; on with
+//! `VICTORY_DSTORAGE_PIPE=1` unless it says `0`).
 //!
 //! A run makes over 100k `POSIX_FADV_DONTNEED` calls, many of a few KiB, on the threads that read the data. When a
 //! page it should drop still sits in a CPU's LRU batch, the kernel drains the batches of every CPU and waits for
@@ -195,8 +196,8 @@ fn file_key(file: &File, index: usize) -> (u8, u64, u64) {
     (1, index as u64, 0)
 }
 
-fn on(value: Option<&str>) -> bool {
-    value.is_some_and(|v| v.trim() == "1")
+fn on(value: Option<&str>, pipe: bool) -> bool {
+    value.map_or(pipe, |v| v.trim() == "1")
 }
 
 static QUEUE: OnceLock<Option<&'static Queue>> = OnceLock::new();
@@ -208,12 +209,15 @@ pub(super) fn queue() -> Option<&'static Queue> {
     *QUEUE.get_or_init(|| {
         let wanted = cfg!(all(unix, target_env = "gnu"))
             && super::enabled()
-            && on(std::env::var("VICTORY_DROP_BATCH").ok().as_deref());
+            && on(std::env::var("VICTORY_DROP_BATCH").ok().as_deref(), crate::helper_cpus::dstorage_pipe());
         if !wanted {
             return None;
         }
         let queue: &'static Queue = Box::leak(Box::new(Queue::default()));
-        let worker = std::thread::Builder::new().name("cache-drop".into()).spawn(|| queue.run(super::drop_range));
+        let worker = std::thread::Builder::new().name("cache-drop".into()).spawn(|| {
+            crate::helper_cpus::place_dstorage_thread();
+            queue.run(super::drop_range)
+        });
         worker.is_ok().then_some(queue)
     })
 }

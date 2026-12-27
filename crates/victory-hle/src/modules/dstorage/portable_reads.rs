@@ -179,6 +179,7 @@ pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result
         let failed = FAILED.0.load(Ordering::Relaxed);
         let ms = |c: &AlignedU64| c.0.load(Ordering::Relaxed) / 1_000_000;
         let mib = |c: &AlignedU64| c.0.load(Ordering::Relaxed) >> 20;
+        let l = super::latency::totals();
         tracing::info!(
             reads = total,
             failed,
@@ -197,6 +198,15 @@ pub(super) fn note_read(options: u64, source: u64, destination: u64, res: Result
             async_drain_ms = ms(&ASYNC_DRAIN_NS),
             in_mib = mib(&BYTES_IN),
             out_mib = mib(&BYTES_OUT),
+            busy_ms = l.busy_ms,
+            fetch_ms = l.fetch_ms,
+            start_ms = l.start_ms,
+            tail_ms = l.tail_ms,
+            work_ms = l.work_ms,
+            lat_p50_us = l.p50_us,
+            lat_p90_us = l.p90_us,
+            lat_p99_us = l.p99_us,
+            lat_max_us = l.max_us,
             "dstorage(portable): reads so far"
         );
     }

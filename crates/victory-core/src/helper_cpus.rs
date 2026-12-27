@@ -7,7 +7,9 @@
 //! heavy stretches, E cores 21 % busy). Commit 102044d97 took their E-core pin away to let them use
 //! every core; the inherited mask kept them on the P cores instead.
 //!
-//! * unset, `0` or `inherit` (default): the mask of the thread that made them, as before.
+//! * unset (default): the mask of the thread that made them, as before; with
+//!   `VICTORY_DSTORAGE_PIPE=1` the E cores.
+//! * `0` or `inherit`: the mask of the thread that made them, whatever the pipe says.
 //! * `e`: the E cores only.
 //! * `all`: every core.
 //!
@@ -23,8 +25,14 @@ pub enum Place {
     All,
 }
 
-fn parse(v: Option<&str>) -> Place {
+/// `VICTORY_DSTORAGE_PIPE=1`: DirectStorage reads run on the pipe (`victory-hle`, `portable_pipe`).
+pub fn dstorage_pipe() -> bool {
+    std::env::var("VICTORY_DSTORAGE_PIPE").is_ok_and(|v| v.trim() == "1")
+}
+
+fn parse(v: Option<&str>, pipe: bool) -> Place {
     match v.map(str::trim) {
+        None if pipe => Place::E,
         Some(s) if s.eq_ignore_ascii_case("e") => Place::E,
         Some(s) if s.eq_ignore_ascii_case("all") => Place::All,
         _ => Place::Inherit,
@@ -61,22 +69,26 @@ fn set_current(cpus: &[usize]) -> bool {
     unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr().cast()) == 0 }
 }
 
+/// The CPUs DirectStorage threads are moved to; `None` = they keep their maker's mask.
+pub fn dstorage_cpus() -> Option<&'static [usize]> {
+    static CPUS: std::sync::OnceLock<Option<Vec<usize>>> = std::sync::OnceLock::new();
+    CPUS.get_or_init(|| {
+        let place = parse(std::env::var("VICTORY_DSTORAGE_CPUS").ok().as_deref(), dstorage_pipe());
+        if place == Place::Inherit || !cfg!(target_os = "linux") || !crate::topology::enabled() {
+            return None;
+        }
+        let cpus = select(place, crate::topology::host());
+        tracing::info!(?place, ?cpus, "VICTORY_DSTORAGE_CPUS: where DirectStorage threads run");
+        cpus
+    })
+    .as_deref()
+}
+
 /// Places the calling DirectStorage thread as `VICTORY_DSTORAGE_CPUS` says.
 pub fn place_dstorage_thread() {
     #[cfg(target_os = "linux")]
     {
-        use std::sync::OnceLock;
-        static CPUS: OnceLock<Option<Vec<usize>>> = OnceLock::new();
-        let cpus = CPUS.get_or_init(|| {
-            let place = parse(std::env::var("VICTORY_DSTORAGE_CPUS").ok().as_deref());
-            if place == Place::Inherit || !crate::topology::enabled() {
-                return None;
-            }
-            let cpus = select(place, crate::topology::host());
-            tracing::info!(?place, ?cpus, "VICTORY_DSTORAGE_CPUS: where DirectStorage threads run");
-            cpus
-        });
-        if let Some(cpus) = cpus
+        if let Some(cpus) = dstorage_cpus()
             && !set_current(cpus)
         {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -95,12 +107,14 @@ mod tests {
 
     #[test]
     fn only_known_words_move_the_threads() {
-        assert_eq!(parse(None), Place::Inherit);
+        assert_eq!(parse(None, false), Place::Inherit);
+        assert_eq!(parse(None, true), Place::E, "the pipe leaves the P cores to the title");
         for v in ["", "0", "inherit", "p", "1"] {
-            assert_eq!(parse(Some(v)), Place::Inherit, "{v}");
+            assert_eq!(parse(Some(v), false), Place::Inherit, "{v}");
+            assert_eq!(parse(Some(v), true), Place::Inherit, "{v}");
         }
-        assert_eq!(parse(Some(" E ")), Place::E);
-        assert_eq!(parse(Some("all")), Place::All);
+        assert_eq!(parse(Some(" E "), false), Place::E);
+        assert_eq!(parse(Some("all"), true), Place::All);
     }
 
     #[test]

@@ -293,3 +293,18 @@ fn successive_submissions_run_in_fifo_order() {
     queue_close(rig.queue);
     assert!((0..N as u32).all(|i| status_result(rig.status, i) == S_OK));
 }
+
+/// The order tests above once more with the reads on the pipe (`VICTORY_DSTORAGE_PIPE=1`).
+#[test]
+fn the_pipe_keeps_every_order_the_title_can_see() {
+    // SAFETY: nextest gives each test a process; nothing else reads the environment yet.
+    unsafe { std::env::set_var("VICTORY_DSTORAGE_PIPE", "1") };
+    assert!(super::super::pipe::get().is_some());
+    async_statuses_complete_in_queue_order();
+    async_fence_follows_its_reads();
+    close_drains_the_work_in_flight();
+    release_waits_for_the_work_in_flight();
+    async_error_record_follows_a_failed_status();
+    synchronous_mode_completes_before_submit_returns();
+    successive_submissions_run_in_fifo_order();
+}

@@ -151,12 +151,15 @@ fn work(shared: &Shared, errors: &ErrorState) {
             }
         };
         let started = Instant::now();
+        let busy = super::latency::busy();
         // A panic in a read must not leave `running` set: `Close` would wait
         // for a job that is never finished.
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| run_batch(errors, &job.cmds)));
         if outcome.is_err() {
             tracing::error!("dstorage(portable): a submission panicked on its worker; its statuses stay pending");
         }
+        drop(busy);
+        super::latency::completed(job.queued);
         portable_reads::async_job(job.queued, started);
         job.cmds.clear();
         let notify_idle = {

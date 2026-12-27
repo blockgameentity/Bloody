@@ -100,14 +100,25 @@ fn pool() -> Option<&'static rayon::ThreadPool> {
 /// Runs `reads`, coalescing adjacent file reads (O7) and decoding in parallel
 /// on the DirectStorage worker pool, returning results in request order.
 pub(super) fn execute_all(reads: &[Request]) -> Vec<Result<(), i32>> {
+    match super::pipe::get() {
+        Some(pipe) => pipe.execute(reads, coalesce_enabled()),
+        None => execute_pooled(reads),
+    }
+}
+
+/// The rayon path: every file read of the submission, then every decode.
+pub(super) fn execute_pooled(reads: &[Request]) -> Vec<Result<(), i32>> {
+    let started = Instant::now();
     let prefetched = if reads.len() > 1 && coalesce_enabled() {
         prefetch_coalesced(reads)
     } else {
         Vec::new()
     };
+    super::latency::fetched(started);
+    let marks = super::latency::Marks::new();
     let run_one = |(idx, req): (usize, &Request)| {
         let pre = prefetched.get(idx).and_then(|p| p.as_ref());
-        execute_read(req, pre)
+        marks.around(|| execute_read(req, pre))
     };
     let has_prefetched = !prefetched.is_empty();
     let results = match pool() {
@@ -121,6 +132,7 @@ pub(super) fn execute_all(reads: &[Request]) -> Vec<Result<(), i32>> {
         }),
         _ => reads.iter().enumerate().map(run_one).collect(),
     };
+    marks.close();
     drop(prefetched);
     if has_prefetched {
         victory_core::arena::trim_thread_soon();
@@ -128,112 +140,7 @@ pub(super) fn execute_all(reads: &[Request]) -> Vec<Result<(), i32>> {
     results
 }
 
-struct Prefetched {
-    buf: std::sync::Arc<Vec<u8>>,
-    start: usize,
-    len: usize,
-}
-
-impl Prefetched {
-    fn slice(&self) -> &[u8] {
-        &self.buf[self.start..self.start + self.len]
-    }
-}
-
-/// Coalesces adjacent/near-adjacent file reads (gap <= 64 KiB, span <= 2 MiB)
-/// in a `Submit` batch into single `pread` calls run in parallel.
-fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
-    const MAX_GAP: u64 = 64 << 10;
-    const MAX_SPAN: u64 = 2 << 20;
-
-    let mut items: Vec<(usize, u64, u64, usize)> = Vec::with_capacity(reads.len());
-    for (idx, r) in reads.iter().enumerate() {
-        if r.options & MEMORY_SOURCE != 0 || !plausible_object(r.source) {
-            continue;
-        }
-        let len = r.source_size as usize;
-        if len == 0 || len > MAX_SPAN as usize || r.destination_size as usize > MAX_TRANSFER {
-            continue;
-        }
-        items.push((r.source as usize, r.offset, r.offset.saturating_add(len as u64), idx));
-    }
-    if items.len() < 2 {
-        return Vec::new();
-    }
-    items.sort_unstable_by_key(|&(file, off, _, _)| (file, off));
-
-    struct Span {
-        file: usize,
-        start: u64,
-        end: u64,
-        first: usize,
-        count: usize,
-    }
-    let mut spans: Vec<Span> = Vec::new();
-    let mut i = 0;
-    while i < items.len() {
-        let (file, start, mut end, _) = items[i];
-        let mut j = i + 1;
-        while j < items.len() {
-            let (f2, s2, e2, _) = items[j];
-            if f2 != file || s2 > end.saturating_add(MAX_GAP) {
-                break;
-            }
-            let new_end = end.max(e2);
-            if new_end - start > MAX_SPAN {
-                break;
-            }
-            end = new_end;
-            j += 1;
-        }
-        if j - i >= 2 {
-            spans.push(Span { file, start, end, first: i, count: j - i });
-        }
-        i = j;
-    }
-    if spans.is_empty() {
-        return Vec::new();
-    }
-
-    if spans.len() > 2 {
-        for span in &spans {
-            advise_willneed(
-                file_of(span.file as *const c_void),
-                span.start,
-                (span.end - span.start) as usize,
-            );
-        }
-    }
-
-    let read_span = |span: &Span| -> Option<std::sync::Arc<Vec<u8>>> {
-        let started = Instant::now();
-        let file = file_of(span.file as *const c_void);
-        let len = (span.end - span.start) as usize;
-        let buf = read_exact_at_vec(file, span.start, len).ok()?;
-        lap(Phase::Read, started);
-        Some(std::sync::Arc::new(buf))
-    };
-
-    let bufs: Vec<Option<std::sync::Arc<Vec<u8>>>> = match pool() {
-        Some(pool) if spans.len() > 1 => pool.install(|| spans.par_iter().map(read_span).collect()),
-        _ => spans.iter().map(read_span).collect(),
-    };
-
-    let mut out: Vec<Option<Prefetched>> = (0..reads.len()).map(|_| None).collect();
-    for (span, buf) in spans.into_iter().zip(bufs) {
-        let Some(buf) = buf else { continue };
-        for &(_, off, end, idx) in &items[span.first..span.first + span.count] {
-            out[idx] = Some(Prefetched {
-                buf: std::sync::Arc::clone(&buf),
-                start: (off - span.start) as usize,
-                len: (end - off) as usize,
-            });
-        }
-    }
-    out
-}
-
-fn execute_read(req: &Request, prefetched: Option<&Prefetched>) -> Result<(), i32> {
+pub(super) fn execute_read(req: &Request, prefetched: Option<&Prefetched>) -> Result<(), i32> {
     let done = execute_read_inner(req, prefetched);
     // A plain destination is written by this thread (a page list goes through
     // `write_physical`, which counts its own).
@@ -331,6 +238,9 @@ fn execute_read_inner(req: &Request, prefetched: Option<&Prefetched>) -> Result<
         let out = unsafe { std::slice::from_raw_parts_mut(req.destination.cast::<u8>(), src_len) };
         if let Some(pre) = prefetched {
             out.copy_from_slice(pre.slice());
+        } else if super::pipe::on_worker() && req.options & MEMORY_SOURCE == 0 {
+            read_buffered(req, out)?;
+            lap(Phase::Read, started);
         } else {
             read_source(req, out)?;
             lap(Phase::Read, started);
@@ -514,81 +424,33 @@ fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
     Ok(())
 }
 
+/// [`read_source`] through a small buffer. A page the kernel has to fault in while it copies into title
+/// memory takes the address-space lock (`mmap_lock`), which mapping threads hold for milliseconds (w381:
+/// 287 samples of workers waiting there); a fault of our own copy takes only the lock of its mapping.
+fn read_buffered(req: &Request, out: &mut [u8]) -> Result<(), i32> {
+    const PIECE: usize = 256 << 10;
+    SRC_SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let piece = PIECE.min(out.len());
+        if buf.len() < piece {
+            buf.resize(piece, 0);
+        }
+        let mut offset = req.offset;
+        for part in out.chunks_mut(PIECE) {
+            let from = &mut buf[..part.len()];
+            read_source(&Request { offset, ..*req }, from)?;
+            part.copy_from_slice(from);
+            offset += part.len() as u64;
+        }
+        Ok(())
+    })
+}
+
 fn file_of(source: *const c_void) -> &'static DStorageFile {
     // SAFETY: a file object this module handed out, kept alive by the
     // reference `enqueue_request` took until the read is done.
     &unsafe { &*source.cast::<Instance<DStorageFile>>() }.state
 }
-
-/// Reads `len` bytes from `file` at `offset` without pre-zeroing the buffer on Linux.
-fn read_exact_at_vec(file: &DStorageFile, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        let fd = file.file.as_raw_fd();
-        let mut buf = Vec::<u8>::with_capacity(len);
-        let mut done = 0usize;
-        while done < len {
-            // SAFETY: `buf` has `len - done` writable spare bytes starting at `done`.
-            let n = unsafe {
-                libc::pread(
-                    fd,
-                    buf.as_mut_ptr().add(done).cast(),
-                    len - done,
-                    (offset + done as u64) as libc::off_t,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-            }
-            done += n as usize;
-        }
-        // SAFETY: `pread` initialized all `len` bytes.
-        unsafe { buf.set_len(len) };
-        // The bytes are ours now and go to title memory: under cgroup pressure the file cache is a second copy.
-        victory_core::pagecache::drop_range_pressed(&file.file, offset, len as u64);
-        Ok(buf)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut buf = vec![0u8; len];
-        let mut done = 0usize;
-        while done < len {
-            match file.read_at(&mut buf[done..], offset + done as u64)? {
-                0 => return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
-                n => done += n,
-            }
-        }
-        Ok(buf)
-    }
-}
-
-/// Advises the OS page cache to prefetch `[offset, offset + len)`.
-fn advise_willneed(file: &DStorageFile, offset: u64, len: usize) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: advisory hint on a live open file descriptor.
-        unsafe {
-            libc::posix_fadvise(
-                file.file.as_raw_fd(),
-                offset as libc::off_t,
-                len as libc::off_t,
-                libc::POSIX_FADV_WILLNEED,
-            );
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (file, offset, len);
-}
-
 
 
 /// Whether a plain-destination read marks the images made from its bytes
@@ -613,6 +475,9 @@ fn init_remake_on_read(state: &std::sync::atomic::AtomicU8) -> bool {
 
 #[path = "portable_codec.rs"]
 mod codec;
+#[path = "portable_spans.rs"]
+pub(super) mod spans;
+use spans::{Prefetched, prefetch_coalesced};
 #[cfg(test)]
 use codec::TEST_TABLES;
 pub(super) use codec::inflate_zlib;

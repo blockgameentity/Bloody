@@ -21,8 +21,8 @@ fn get(counter: &AtomicU64) -> u64 {
 
 #[test]
 fn only_one_turns_it_on() {
-    assert!(on(Some("1")) && on(Some(" 1 ")));
-    assert!(!on(None) && !on(Some("0")) && !on(Some("")));
+    assert!(on(Some("1"), false) && on(Some(" 1 "), false));
+    assert!(!on(None, false) && !on(Some("0"), false) && !on(Some(""), false));
 }
 
 #[cfg(unix)]
