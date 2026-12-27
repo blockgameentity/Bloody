@@ -33,6 +33,14 @@ pub(crate) fn keep_high() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_INTERP_F16_KEEP").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `VICTORY_INTERP_MOV_F16=0`: `v_interp_mov_f32` of an `fp16` row writes a full f32 (old).
+/// On by default: the instruction copies the raw LDS parameter dword (one f16 in `[15:0]`,
+/// or a packed pair when `pack2` is set).
+pub(crate) fn mov_f16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INTERP_MOV_F16").map_or(true, |v| v.trim() != "0"))
+}
+
 impl<'a> Emitter<'a> {
     /// One interpolation instruction.
     pub(crate) fn interp(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
@@ -92,6 +100,33 @@ impl<'a> Emitter<'a> {
             } else {
                 self.finish_half_field(b, inst, v, dst, field)?
             };
+            self.store_i32(b, dst, bits);
+            return Ok(());
+        }
+        // `v_interp_mov_f32` copies the raw LDS parameter dword: for an `fp16` row that is
+        // one half in `[15:0]` (high clear), or a packed pair when `pack2` is set.
+        // `VICTORY_INTERP_MOV_F16=0`: the old full f32 in vdst.
+        if mov_f16()
+            && inst.name() == "v_interp_mov_f32"
+            && let victory_shader::native::StageIo::Ps { inputs, .. } = &self.program.io
+            && let Fields::Vintrp { attr: Operand::Attr { index, .. }, .. } = &inst.fields
+            && let Some(ps_in) = inputs.iter().find(|i| i.attr == *index)
+            && ps_in.fp16
+        {
+            let high = if ps_in.pack2 {
+                let row2 = victory_shader::pack2::high_row(ps_in.row).unwrap_or(ps_in.row2);
+                match self.interface.interpolated(row2, attribute.channel) {
+                    Some(r2) => {
+                        let v2 = b.load(r2.variable.ty, r2.variable.id);
+                        b.composite_extract(f32_, v2, channel)
+                    }
+                    None => b.constant_f32(0.0),
+                }
+            } else {
+                b.constant_f32(0.0)
+            };
+            let packed = self.pack_halves_rne(b, scalar, high);
+            let bits = b.bitcast(self.types.i32_, packed);
             self.store_i32(b, dst, bits);
             return Ok(());
         }

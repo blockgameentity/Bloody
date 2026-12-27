@@ -256,7 +256,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Two singles as two halves of one `u32`, rounded to nearest even (`PackHalf2x16`).
-    fn pack_halves_rne(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
+    pub(super) fn pack_halves_rne(&mut self, b: &mut Builder, low: Id, high: Id) -> Id {
         let pair = b.composite_construct(self.types.f32_2, &[low, high]);
         self.glsl(b, self.types.u32_, Glsl::PackHalf2x16, &[pair])
     }

@@ -104,3 +104,12 @@ fn p2_f16_with_op_sel_3_writes_the_high_half_and_keeps_the_low() {
     let got = run(&program(Some(0x0000_ABCD), high), 1.5, &[Reg::V(5)]);
     assert_eq!(got, [0x3E00_ABCD]);
 }
+
+#[test]
+fn mov_f32_on_fp16_row_writes_half() {
+    // VINTRP: (0b110010 << 26) | (v5 << 18) | (v_interp_mov_f32=2 << 16) | (attr0.x=0 << 8) | p0=2.
+    let v_interp_mov_f32 = (0b110010u32 << 26) | (5 << 18) | (2 << 16) | 2;
+    let got = run(&[v_interp_mov_f32, S_ENDPGM], 1.5, &[Reg::V(5)]);
+    let expected = if super::interp::mov_f16() { 0x0000_3E00 } else { 1.5f32.to_bits() };
+    assert_eq!(got, [expected]);
+}
