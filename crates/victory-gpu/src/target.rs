@@ -113,14 +113,18 @@ pub(crate) use describe::{Candidate, ImageInfo, candidates, describe, image_of_k
 #[cfg(test)]
 pub(crate) use describe::TwinParts;
 mod depth_twin;
+mod depth_twin_array;
 pub(crate) mod twin_stencil;
 pub(crate) mod twin_window;
 pub(crate) mod feedback;
 pub(crate) mod alias_census;
 pub(crate) mod footprint;
 pub(crate) use depth_twin::{
-    BOTH_PLANES, barrier_planes, cross_format_depth_copy, depth_uav_twin_copy, has_any_depth_uav_twin, has_depth_uav_twin,
+    BOTH_PLANES, barrier_planes, depth_uav_twin_copy, has_any_depth_uav_twin, has_depth_uav_twin,
     note_compute_bound, note_twin_barrier,
+};
+pub(crate) use depth_twin_array::{
+    cross_format_depth_copy, fields as depth_twin_fields, note_sync_copies as note_depth_twin_copies,
 };
 mod keep;
 mod level;

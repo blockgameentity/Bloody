@@ -113,6 +113,22 @@ impl ImageView {
         }
         Ok(Some(view))
     }
+
+    /// Creates `(storage_float_view, storage_uint_view)` typed as `TYPE_2D_ARRAY`
+    /// over `twin.whole()` so a single-layer depth twin can satisfy a shader
+    /// declaring a 2D-array UAV with matching descriptor tag.
+    pub fn depth_twin_array_storage_views(
+        device: &Device,
+        twin: &Image,
+        mode: crate::depth_copy::DepthCopyMode,
+    ) -> Result<(ImageView, ImageView), String> {
+        let (_, float_fmt, uint_fmt) = mode.twin_view_formats();
+        let range = twin.whole();
+        let storage = |format| {
+            Self::shaped(device, twin, vk::ImageViewType::TYPE_2D_ARRAY, range, format, Default::default(), None)
+        };
+        Ok((storage(float_fmt)?, storage(uint_fmt)?))
+    }
 }
 
 /// The swizzle of a sampled view (of the stencil plane of a depth-stencil

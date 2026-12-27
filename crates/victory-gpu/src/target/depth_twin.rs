@@ -18,8 +18,11 @@ use victory_vulkan::device::Device;
 use victory_vulkan::image::{Image, ImageView};
 use victory_vulkan::stream::handles;
 
+use super::depth_twin_array::{
+    DepthUavKind, RefuseReason, classify_depth_uav, needs_extra_array_view, note_refused, note_served,
+};
 use super::{TARGETS, This};
-use victory_vulkan::view_shape::{ImageKind, ViewShape};
+use victory_vulkan::view_shape::ViewShape;
 
 /// Fast lock-free/RwLock registry of `Target` keys that currently own a
 /// [`DepthUavTwin`], so barrier recording avoids locking `TARGETS` unless a
@@ -95,6 +98,8 @@ pub(crate) struct DepthUavTwin {
     pub(crate) slices: Vec<(ImageView, ImageView)>,
     pub(crate) storage_float_view: ImageView,
     pub(crate) storage_uint_view: ImageView,
+    /// `TYPE_2D_ARRAY` `(float, uint)` views for a single-layer twin bound through an array UAV slot.
+    pub(crate) array_storage_views: Option<(ImageView, ImageView)>,
     pub(crate) mode: DepthCopyMode,
     /// Views of a stencil twin served as stencil SRVs (`twin_stencil.rs`), by component mapping.
     pub(crate) sampled: Vec<(u16, ImageView)>,
@@ -158,19 +163,33 @@ fn is_uint_uav(view_dxgi: u32) -> bool {
     matches!(view_dxgi, 42 | 57)
 }
 
-fn select_storage_view(twin: &DepthUavTwin, view_dxgi: u32) -> u64 {
-    if is_uint_uav(view_dxgi) {
+fn select_storage_view(twin: &DepthUavTwin, view_dxgi: u32, kind: DepthUavKind) -> Option<u64> {
+    let uint = is_uint_uav(view_dxgi);
+    if needs_extra_array_view(kind, twin.image.description().array_layers()) {
+        let (float_view, uint_view) = twin.array_storage_views.as_ref()?;
+        return Some(if uint { uint_view.raw() } else { float_view.raw() });
+    }
+    Some(if uint {
         twin.storage_uint_view.raw()
     } else {
         twin.storage_float_view.raw()
-    }
+    })
 }
 
-/// The barrier names the whole resource. Copying an unwritten slice would
-/// destroy its depth, so only support a single full-array 2D UAV at mip zero.
-fn full_array(shape: ViewShape, layers: u32, mip: u32, mips: u32, stencil: bool) -> bool {
-    !stencil && layers > 1 && mip == 0 && mips == 1 && shape.layers == layers
-        && shape.first_layer == 0 && shape.fits(ImageKind::D2, layers)
+fn refuse(reason: RefuseReason, key: usize, view_dxgi: u32, shape: ViewShape, first: u32, img: &Image) {
+    let n = note_refused(reason);
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            reason = reason.as_str(),
+            resource = format_args!("{key:#x}"),
+            view_dxgi,
+            ?shape,
+            d = ?img.description(),
+            first,
+            "a UAV of a depth image with a non-plain shape: no twin, no slot"
+        );
+    }
 }
 
 #[cold]
@@ -206,18 +225,15 @@ pub(super) fn storage_view_for_depth(
     }
     let stencil = is_stencil_uav(view_dxgi);
     let d = img.description();
-    if !shape.is_plain() || d.array_layers() != 1 {
-        if !depth_arrays() || !full_array(shape, d.array_layers(), first, d.mip_levels(), stencil) {
-            static SKIPPED: AtomicU64 = AtomicU64::new(0);
-            let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(n, resource = format_args!("{key:#x}"), view_dxgi, ?shape, ?d, first,
-                    "a UAV of a depth image with a non-plain shape: no twin, no slot");
-            }
+    let kind = match classify_depth_uav(shape, d.array_layers(), first, d.mip_levels(), stencil, depth_arrays()) {
+        Ok(k) => k,
+        Err(reason) => {
+            refuse(reason, key, view_dxgi, shape, first, img);
             return None;
         }
-    }
+    };
     if stencil && !stencil_twins_on(img) {
+        note_refused(RefuseReason::Stencil);
         static SAID: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         PENDING_STENCIL.set(Some((key, view_dxgi, frame)));
@@ -232,23 +248,54 @@ pub(super) fn storage_view_for_depth(
         }
         return None;
     }
-    if let Some(raw) = TARGETS
-        .with_ref(key, |target| {
-            let twin = if stencil {
-                target.stencil_uav_twin.as_ref()
-            } else {
-                target.depth_uav_twin.as_ref()
-            }?;
-            Some(select_storage_view(twin, view_dxgi))
-        })
-        .flatten()
-    {
-        return Some(raw);
+    let cached = TARGETS.with_ref(key, |target| {
+        let twin = if stencil {
+            target.stencil_uav_twin.as_ref()
+        } else {
+            target.depth_uav_twin.as_ref()
+        }?;
+        Some(select_storage_view(twin, view_dxgi, kind))
+    });
+    if let Some(Some(hit)) = cached {
+        if let Some(raw) = hit {
+            note_served(kind);
+            return Some(raw);
+        }
+        // Existing single-layer twin lacks dedicated `TYPE_2D_ARRAY` storage views; create them lazily.
+        let upgraded = TARGETS
+            .with_mut(key, |target| {
+                let twin = if stencil {
+                    target.stencil_uav_twin.as_mut()
+                } else {
+                    target.depth_uav_twin.as_mut()
+                }?;
+                if twin.array_storage_views.is_none() {
+                    let views = ImageView::depth_twin_array_storage_views(device, &twin.image, twin.mode)
+                        .map_err(|why| {
+                            tracing::warn!(
+                                key = format_args!("{key:#x}"),
+                                %why,
+                                "failed to create TYPE_2D_ARRAY storage views for depth-plane UAV twin"
+                            );
+                            note_refused(RefuseReason::CreateFailed);
+                        })
+                        .ok()?;
+                    twin.array_storage_views = Some(views);
+                }
+                select_storage_view(twin, view_dxgi, kind)
+            })
+            .flatten()?;
+        note_served(kind);
+        return Some(upgraded);
     }
-    let (twin_desc, mode) = if stencil { img.stencil_twin_spec()? } else { img.depth_twin_spec()? };
+    let Some((twin_desc, mode)) = (if stencil { img.stencil_twin_spec() } else { img.depth_twin_spec() }) else {
+        note_refused(RefuseReason::NoSpec);
+        return None;
+    };
     let twin_img = match Image::new(device, twin_desc) {
         Ok(i) => std::sync::Arc::new(i),
         Err(why) => {
+            note_refused(RefuseReason::CreateFailed);
             tracing::warn!(
                 key = format_args!("{key:#x}"),
                 %why,
@@ -258,6 +305,7 @@ pub(super) fn storage_view_for_depth(
         }
     };
     if !twin_img.supports_storage() {
+        note_refused(RefuseReason::CreateFailed);
         tracing::warn!(
             key = format_args!("{key:#x}"),
             format = ?twin_desc.format,
@@ -266,6 +314,7 @@ pub(super) fn storage_view_for_depth(
         return None;
     }
     if let Err(why) = victory_vulkan::upload::transition_to_general(device, &twin_img) {
+        note_refused(RefuseReason::CreateFailed);
         tracing::warn!(
             key = format_args!("{key:#x}"),
             %why,
@@ -277,6 +326,7 @@ pub(super) fn storage_view_for_depth(
         match ImageView::depth_twin_views(device, &twin_img, mode) {
             Ok(views) => views,
             Err(why) => {
+                note_refused(RefuseReason::CreateFailed);
                 tracing::warn!(
                     key = format_args!("{key:#x}"),
                     %why,
@@ -285,6 +335,22 @@ pub(super) fn storage_view_for_depth(
                 return None;
             }
         };
+    let array_storage_views = if needs_extra_array_view(kind, twin_desc.layers) {
+        match ImageView::depth_twin_array_storage_views(device, &twin_img, mode) {
+            Ok(views) => Some(views),
+            Err(why) => {
+                note_refused(RefuseReason::CreateFailed);
+                tracing::warn!(
+                    key = format_args!("{key:#x}"),
+                    %why,
+                    "failed to create TYPE_2D_ARRAY storage views for depth-plane UAV twin"
+                );
+                return None;
+            }
+        }
+    } else {
+        None
+    };
     let mut slices = Vec::new();
     for layer in 1..twin_desc.layers {
         let range = twin_img.whole().base_array_layer(layer).layer_count(1);
@@ -293,6 +359,7 @@ pub(super) fn storage_view_for_depth(
         match (source, dest) {
             (Ok(src), Ok(dst)) => slices.push((src, dst)),
             (src, dst) => {
+                note_refused(RefuseReason::CreateFailed);
                 tracing::warn!(layer, src = ?src.err(), dst = ?dst.err(), "depth twin slice view failed");
                 return None;
             }
@@ -309,6 +376,7 @@ pub(super) fn storage_view_for_depth(
         read_view,
         storage_float_view,
         storage_uint_view,
+        array_storage_views,
         mode,
         sampled: Vec::new(),
     };
@@ -319,9 +387,18 @@ pub(super) fn storage_view_for_depth(
             &mut target.depth_uav_twin
         };
         let installed = slot.is_none();
-        let twin = slot.get_or_insert(candidate);
-        (select_storage_view(twin, view_dxgi), installed)
+        let twin = match slot {
+            Some(existing) => {
+                if existing.array_storage_views.is_none() {
+                    existing.array_storage_views = candidate.array_storage_views;
+                }
+                existing
+            }
+            None => slot.insert(candidate),
+        };
+        (select_storage_view(twin, view_dxgi, kind), installed)
     })?;
+    let raw = raw?;
     if installed {
         register_depth_uav_twin(key);
         if stencil && let Some(copy) = stencil_twin_copy(key as This) {
@@ -336,10 +413,12 @@ pub(super) fn storage_view_for_depth(
             depth_format = ?img.description().format,
             twin_format = ?twin_desc.format,
             ?mode,
+            ?kind,
             view_dxgi,
             "created a depth or stencil plane UAV twin for storage writes"
         );
     }
+    note_served(kind);
     Some(raw)
 }
 
@@ -414,114 +493,6 @@ pub(crate) fn depth_uav_twin_copy(resource: This, planes: u8) -> Vec<DepthCopy> 
         .unwrap_or_default()
 }
 
-/// Builds a [`DepthCopy`] for a cross-format depth-to-depth copy (e.g.
-/// `D32_SFLOAT_S8_UINT` -> `D32_SFLOAT`, DXGI 19 -> 39) of the given `(mip, slice)`
-/// of each side: the source's depth plane at that subresource is sampled into the
-/// destination's attachment view of its own (`attach::sub_view`).
-/// `VICTORY_TARGET_SUBVIEWS=0` = only mip 0 / slice 0 of single-subresource images.
-pub(crate) fn cross_format_depth_copy(
-    src: This,
-    dst: This,
-    src_sub: (u32, u32),
-    dst_sub: (u32, u32),
-    src_offset: (u32, u32),
-    dst_offset: (u32, u32),
-    extent: (u32, u32),
-) -> Option<DepthCopy> {
-    let subviews = victory_vulkan::clear_area::subviews_enabled();
-    if !subviews && (src_sub != (0, 0) || dst_sub != (0, 0)) {
-        return None;
-    }
-    let queue = crate::record::shared()?;
-    let cached_attach_view = |target: &super::Target, sub: (u32, u32), depth_plane: bool| {
-        target
-            .attach
-            .iter()
-            .find(|(m, l, p, _)| (*m, *l, *p) == (sub.0, sub.1, depth_plane))
-            .map(|(_, _, _, v)| v.raw())
-    };
-    let src_probed = TARGETS.with_ref(src as usize, |from| {
-        if !from.image.is_depth() {
-            return Some(None);
-        }
-        let view = if src_sub == (0, 0) {
-            from.depth_view.as_ref().unwrap_or(&from.view).raw()
-        } else {
-            let Some(view) = cached_attach_view(from, src_sub, true) else {
-                return None;
-            };
-            view
-        };
-        Some(Some((from.image.raw(), from.image.format_bits(), view)))
-    })?;
-    let (src_image, src_format, src_view) = match src_probed {
-        Some(res) => res?,
-        None => TARGETS
-            .with_mut(src as usize, |from| {
-                if !from.image.is_depth() {
-                    return None;
-                }
-                let view = if src_sub == (0, 0) {
-                    from.depth_view.as_ref().unwrap_or(&from.view).raw()
-                } else {
-                    super::attach::sub_view(queue.device(), from, src_sub.0, src_sub.1, true)?
-                };
-                Some((from.image.raw(), from.image.format_bits(), view))
-            })
-            .flatten()?,
-    };
-    let dst_probed = TARGETS.with_ref(dst as usize, |to| {
-        if !to.image.is_depth() {
-            return Some(None);
-        }
-        let to_desc = to.image.description();
-        let view = if dst_sub == (0, 0) {
-            if !subviews && (to_desc.mip_levels() != 1 || to_desc.array_layers() != 1) {
-                return Some(None);
-            }
-            to.view.raw()
-        } else {
-            let Some(view) = cached_attach_view(to, dst_sub, false) else {
-                return None;
-            };
-            view
-        };
-        Some(Some((to.image.raw(), to.image.format_bits(), view)))
-    })?;
-    let (dst_image, dst_format, dst_view) = match dst_probed {
-        Some(res) => res?,
-        None => TARGETS
-            .with_mut(dst as usize, |to| {
-                if !to.image.is_depth() {
-                    return None;
-                }
-                let to_desc = to.image.description();
-                let view = if dst_sub == (0, 0) {
-                    if !subviews && (to_desc.mip_levels() != 1 || to_desc.array_layers() != 1) {
-                        return None;
-                    }
-                    to.view.raw()
-                } else {
-                    super::attach::sub_view(queue.device(), to, dst_sub.0, dst_sub.1, false)?
-                };
-                Some((to.image.raw(), to.image.format_bits(), view))
-            })
-            .flatten()?,
-    };
-    Some(DepthCopy {
-        src_image: handles::image(src_image),
-        src_view: handles::image_view(src_view),
-        src_format: handles::format(src_format),
-        dst_image: handles::image(dst_image),
-        dst_view: handles::image_view(dst_view),
-        dst_format: handles::format(dst_format),
-        src_offset,
-        dst_offset,
-        extent,
-        mode: DepthCopyMode::Float,
-    })
-}
-
 /// Logs barriers that name a depth resource with a UAV twin (the first 256,
 /// then powers of two): whether the title ever moves it out of unordered
 /// access decides whether the twin is copied into the depth plane at all.
@@ -553,7 +524,6 @@ pub(crate) fn note_twin_barrier(resource: This, what: &'static str, words: [u32;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use victory_vulkan::pipeline::IMAGE_DIM_2D_ARRAY;
 
     #[test]
     fn a_barrier_syncs_only_the_planes_it_names() {
@@ -564,20 +534,5 @@ mod tests {
         assert_eq!(planes_of([0, 1, 0, 1, 1, 1]), STENCIL_PLANE);
         assert_eq!(planes_of([0, 1, 0, 1, 0, 2]), BOTH_PLANES);
         assert_eq!(planes_of([0, 1, 0, 1, 0, 0]), BOTH_PLANES);
-    }
-
-    #[test]
-    fn depth_array_requires_one_complete_depth_plane() {
-        for layers in [3, 6] {
-            let full = ViewShape { tag: IMAGE_DIM_2D_ARRAY, first_layer: 0, layers, swizzle: 0, mips: 0 };
-            assert!(full_array(full, layers, 0, 1, false));
-            assert!(!full_array(full, layers, 1, 1, false));
-            assert!(!full_array(full, layers, 0, 2, false));
-            assert!(!full_array(full, layers, 0, 1, true));
-            assert!(!full_array(full, layers - 1, 0, 1, false));
-            assert!(!full_array(ViewShape { first_layer: 1, ..full }, layers, 0, 1, false));
-            assert!(!full_array(ViewShape { layers: 1, ..full }, layers, 0, 1, false));
-            assert!(!full_array(ViewShape::PLAIN, layers, 0, 1, false));
-        }
     }
 }
