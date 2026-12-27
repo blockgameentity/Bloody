@@ -228,6 +228,10 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - **Pixel and mesh programs against the console (2026-12-27):** `CONSOLE_LIST=<file> ARCHDIFF_SAME_MATH=1 ARCHDIFF_BOOLMASK=1 ... --lib pixel_census --no-capture`; `PIXEL_SETTLED=<file>` goes on where it stopped, `PIXEL_FOR=<s>` ends it, `CONSOLE_FIRST=1` names the first
       difference. No faults: `image:missing` in `PS_*AlphaPrepass*` (the simulator has no interlock), `mrtN: no such output` (outputs are packed by `CB_SHADER_MASK`; the module routes them), one or two pixels of `PS_DeferredTextured_{4dbafe93,9e3a1555}` (a wave-wide branch: which pixels share a wave).
     - `VICTORY_CVT_RPI`: round half up.
+    - `VICTORY_LEGACY_MUL_OPT=1` (2026-12-27, **off**, keyed, CPU-proved only, needs a warm): pixel and vertex programs drop the DX9 zero test
+      beside a finite factor, as compute and mesh do. Static, from cached SPIR-V: at least 0.3-0.8 % of the ops of the top pixel programs. Do not expect
+      more from the legacy multiply: the guards left test factors nothing can prove finite, NVIDIA offers no `f32` flush-to-zero mode, and the console's
+      MAD is not fused. `emitter/legacy_facts.rs`.
     - `VICTORY_PACK2_CHANNELS` (2026-12-22, CPU-proved only): the high halves of a packed 16-bit parameter row travel in their own
       `Location` 0..=6, which pixel *inputs* and vertex *outputs* now use (colour outputs keep theirs). 1,169 pixel programs (ped, vehicle,
       particle, glass families) read a wrong value before. `docs/status/pack2-row2-2026-12-22.md`.

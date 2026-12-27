@@ -46,12 +46,17 @@ pub fn enabled() -> bool {
 
 /// Whether a product with one finite factor loses the other's test in a module of `stage`. Timed on an RTX
 /// 4090 (2026-12-24): 15 compute kernels -2.7 % and -3.1 % (two sets, weighted by their share of a frame), mesh
-/// programs a little, pixel programs nothing, so those keep the expansion; vertex programs were not timed.
+/// programs a little, pixel programs nothing, so those keep the expansion unless [`all_stages`];
+/// vertex programs were not timed.
 pub(crate) fn one_sided(stage: crate::module::Stage) -> bool {
     use crate::module::Stage;
-    matches!(stage, Stage::Compute | Stage::Mesh)
-        && enabled()
-        && std::env::var_os("VICTORY_LEGACY_MUL_FACTS").is_none_or(|v| v != "two-sided")
+    (matches!(stage, Stage::Compute | Stage::Mesh) || all_stages()) && both_sides()
+}
+
+/// `VICTORY_LEGACY_MUL_OPT=1` (default off; keyed in both shader caches): pixel and vertex programs take the
+/// one-sided and floor rules too. Exact on the same terms as in compute: the host's `fma` flushes its inputs.
+pub(crate) fn all_stages() -> bool {
+    std::env::var_os("VICTORY_LEGACY_MUL_OPT").is_some_and(|v| v == "1")
 }
 
 /// Whether `legacy_one_side` runs at all: the facts are on and not held to the two-sided emission.

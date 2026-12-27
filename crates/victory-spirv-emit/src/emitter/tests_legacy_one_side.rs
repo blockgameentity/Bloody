@@ -353,3 +353,16 @@ fn nmax_with_nonneg_poszero_dynamic_operand_drops_the_test() {
     }
 }
 
+#[test]
+fn pixel_and_vertex_programs_take_the_rules_only_when_asked() {
+    set(None);
+    let stages = [Stage::Compute, Stage::Mesh, Stage::Pixel, Stage::Vertex];
+    assert_eq!(stages.map(one_sided), [true, true, false, false]);
+    // SAFETY: nextest runs each test in its own process.
+    unsafe { std::env::set_var("VICTORY_LEGACY_MUL_OPT", "1") };
+    assert_eq!(stages.map(one_sided), [true; 4]);
+    // The older switch still holds every stage to the two-sided expansion.
+    set(Some("two-sided"));
+    assert_eq!(stages.map(one_sided), [false; 4]);
+}
+

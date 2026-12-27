@@ -35,7 +35,7 @@ const GLSL_NCLAMP: u32 = 81;
 pub(super) fn wanted(w: &[u32], insts: &[Inst]) -> bool {
     use crate::module::Stage;
     let model = insts.iter().find(|i| i.op == Op::EntryPoint as u32).map(|&i| ops_of(w, i)[0]);
-    [Stage::Compute, Stage::Mesh].into_iter().any(|s| Some(s.model() as u32) == model && super::legacy_facts::one_sided(s))
+    [Stage::Compute, Stage::Mesh, Stage::Pixel, Stage::Vertex].into_iter().any(|s| Some(s.model() as u32) == model && super::legacy_facts::one_sided(s))
 }
 
 /// The module's ids the rules need.

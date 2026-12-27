@@ -109,6 +109,8 @@ const KEYED: &[&str] = &[
     "VICTORY_LIFT_LEGACY_WIDE",
     "VICTORY_LEGACY_ASSUME_FINITE",
     "VICTORY_LEGACY_MUL_FACTS",
+    // `1`: pixel and vertex programs drop the zero test beside a finite factor too (`emitter/legacy_facts.rs`).
+    "VICTORY_LEGACY_MUL_OPT",
     "VICTORY_FINITE_FLOW",
     "VICTORY_PTR_FORM",
     "VICTORY_GUARD_TABLE_REGS",
