@@ -246,13 +246,15 @@ pub fn aspect(format: vk::Format) -> vk::ImageAspectFlags {
 }
 
 /// Whether `vkCmdCopyImage` between raw Vulkan formats `from` and `to` has
-/// matching aspects and avoids cross-format depth/stencil copies.
+/// matching aspects, texel blocks of one size and no cross-format depth/stencil copy.
 pub fn copy_image_formats_compatible(from: i32, to: i32) -> bool {
     use ash::vk::Handle as _;
     let a = aspect(vk::Format::from_raw(from));
     let b = aspect(vk::Format::from_raw(to));
     if a == vk::ImageAspectFlags::COLOR && b == vk::ImageAspectFlags::COLOR {
-        true
+        // Texel blocks of two sizes cannot be copied raw (a 16-bit texture and its 32-bit stand-in).
+        let bytes = |f| crate::footprint::block_size(vk::Format::from_raw(f)).map(|(_, _, n)| n);
+        bytes(from).zip(bytes(to)).is_none_or(|(x, y)| x == y)
     } else {
         from == to
     }
@@ -477,6 +479,10 @@ mod tests {
             vk::ImageAspectFlags::COLOR
         );
         assert_eq!(aspect(vk::Format::UNDEFINED), vk::ImageAspectFlags::COLOR);
+        assert!(!copy_image_formats_compatible(
+            vk::Format::A1R5G5B5_UNORM_PACK16.as_raw(),
+            vk::Format::R8G8B8A8_UNORM.as_raw()
+        ));
         assert!(copy_image_formats_compatible(
             vk::Format::R32G32B32A32_UINT.as_raw(),
             vk::Format::BC7_UNORM_BLOCK.as_raw()

@@ -9,8 +9,8 @@
 //!
 //! Only a texture object with the unordered-access flag gets one, and only when the device refuses
 //! its own format. Its texels are not laid out as the title's: it is never filled from title memory
-//! (it starts as zeros). `copy_placed` refuses a 16-bit/32-bit size mismatch via `size_compatible`,
-//! while `copy_images` only checks `copy_image_formats_compatible` (any two color formats).
+//! (it starts as zeros). A copy to or from a 16-bit texture is refused:
+//! `copy_placed` by `size_compatible`, `copy_images` by `copy_image_formats_compatible`.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
