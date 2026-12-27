@@ -71,7 +71,7 @@ pub(super) fn cached_cast_probe(
     storage: bool,
     shape: ViewShape,
 ) -> Option<Option<u64>> {
-    let shape = if storage { shape.with_swizzle(0) } else { shape };
+    let shape = if storage { shape.with_swizzle(0).with_mips(0) } else { shape };
     let view_dxgi = if storage {
         if view_dxgi == 0 || is_same_dxgi(view_dxgi) {
             linear_uav_dxgi.unwrap_or(view_dxgi)
@@ -127,7 +127,7 @@ pub(super) fn cast_or_default_view(
     storage: bool,
     shape: ViewShape,
 ) -> Option<u64> {
-    let shape = if storage { shape.with_swizzle(0) } else { shape };
+    let shape = if storage { shape.with_swizzle(0).with_mips(0) } else { shape };
     let view_dxgi = if storage { uav_format(target, view_dxgi) } else { view_dxgi };
     if shape.own_view() {
         return super::shaped::shaped_view(device, target, rel_mip, Plane::Default, view_dxgi, storage, shape);

@@ -26,7 +26,7 @@ fn shaped_key_for(
     storage: bool,
     shape: ViewShape,
 ) -> (ViewShape, ShapedKey) {
-    let shape = if storage { shape.with_swizzle(0) } else { shape };
+    let shape = if storage { shape.with_swizzle(0).with_mips(0) } else { shape };
     let cache_dxgi = if plane == Plane::Default { view_dxgi } else { 0 };
     (shape, shaped_key(rel, plane, storage, cache_dxgi, shape))
 }

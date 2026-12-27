@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn depth_array_requires_one_complete_depth_plane() {
         for layers in [3, 6] {
-            let full = ViewShape { tag: IMAGE_DIM_2D_ARRAY, first_layer: 0, layers, swizzle: 0 };
+            let full = ViewShape { tag: IMAGE_DIM_2D_ARRAY, first_layer: 0, layers, swizzle: 0, mips: 0 };
             assert!(full_array(full, layers, 0, 1, false));
             assert!(!full_array(full, layers, 1, 1, false));
             assert!(!full_array(full, layers, 0, 2, false));

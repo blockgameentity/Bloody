@@ -68,6 +68,7 @@ fn cached_cast_probe_matches_cast_or_default_across_format_storage_and_shape() {
         first_layer: 0,
         layers: 4,
         swizzle: 0,
+        mips: 0,
     };
     let mapped_shape = array_shape.with_swizzle(7);
 

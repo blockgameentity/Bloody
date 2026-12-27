@@ -84,6 +84,9 @@ pub struct ViewShape {
     /// identity, always `0` unless `VICTORY_SRV_SWIZZLE=1`). Independent of
     /// the layers: a plain view can carry one ([`ViewShape::own_view`]).
     pub swizzle: u16,
+    /// Levels the view shows, from its first: `0` = every level the image has from there on. Set only for an SRV
+    /// whose `MipLevels` ends before the image does ([`ViewShape::with_mips`]); a sample past it reads its last level.
+    pub mips: u8,
 }
 
 /// Limits of [`ViewShape::key`]'s packing.
@@ -92,10 +95,13 @@ const KEY_LAYER_BITS: u32 = 16;
 /// Width of [`ViewShape::swizzle`] and its place in [`ViewShape::key`].
 const SWIZZLE_MASK: u16 = 0xfff;
 const KEY_SWIZZLE_SHIFT: u32 = 16;
+/// [`ViewShape::mips`] in [`ViewShape::key`]: above every DXGI format (at most 191), below the mapping.
+const KEY_MIP_BITS: u32 = 5;
+const KEY_MIP_SHIFT: u32 = 8;
 
 impl ViewShape {
     /// The image's own view of its first layer, tagged as before.
-    pub const PLAIN: ViewShape = ViewShape { tag: 0, first_layer: 0, layers: 0, swizzle: 0 };
+    pub const PLAIN: ViewShape = ViewShape { tag: 0, first_layer: 0, layers: 0, swizzle: 0, mips: 0 };
 
     /// Whether this is the plain view (its layers; see [`ViewShape::own_view`]
     /// for whether the image's own views serve it).
@@ -103,15 +109,25 @@ impl ViewShape {
         self.layers == 0
     }
 
-    /// Whether a view of this shape is one of its own (an array/cube range or
-    /// a component mapping), not one of the image's own views.
+    /// Whether a view of this shape is one of its own (an array/cube range, a
+    /// component mapping or an end before the image's last level), not one of the image's own views.
     pub fn own_view(self) -> bool {
-        !self.is_plain() || self.swizzle != 0
+        !self.is_plain() || self.swizzle != 0 || self.mips != 0
     }
 
     /// This shape with the SRV component mapping `code` (`component_mapping::code`).
     pub fn with_swizzle(self, code: u16) -> ViewShape {
         ViewShape { swizzle: code & SWIZZLE_MASK, ..self }
+    }
+
+    /// This shape ending after `mips` levels (`0`, or more than the key holds: the image's last).
+    pub fn with_mips(self, mips: u32) -> ViewShape {
+        ViewShape { mips: if mips < 1 << KEY_MIP_BITS { mips as u8 } else { 0 }, ..self }
+    }
+
+    /// How many of the `rest` levels an image has from the view's first on the view covers.
+    pub fn levels(self, rest: u32) -> u32 {
+        if self.mips == 0 { rest } else { u32::from(self.mips).min(rest) }
     }
 
     /// The tag to stamp for a view of `kind`: this shape's, or the image's own.
@@ -139,12 +155,13 @@ impl ViewShape {
 
     /// One cache key for `(view_dxgi, shape)`: just `view_dxgi` when plain and
     /// unswizzled, so a cache that has only ever held such views keys exactly
-    /// as before. A mapping takes bits 16..=27 (formats are far below them,
+    /// as before. An own end takes bits 8..=12, a mapping bits 16..=27 (formats are far below them,
     /// and `bind_sampled_texture` keeps the first mip at 28..=31); the array
     /// range takes 32..=63.
     pub fn key(self, view_dxgi: u32) -> u64 {
         let swizzle = u64::from(self.swizzle & SWIZZLE_MASK) << KEY_SWIZZLE_SHIFT;
         let dxgi = if swizzle == 0 { u64::from(view_dxgi) } else { u64::from(view_dxgi & 0xffff) | swizzle };
+        let dxgi = if self.mips == 0 { dxgi } else { dxgi & !0xff00 | u64::from(self.mips) << KEY_MIP_SHIFT };
         if self.is_plain() {
             return dxgi;
         }
@@ -180,6 +197,19 @@ pub fn request(unordered: bool, view: &[u32]) -> Request {
     }
 }
 
+/// The levels a D3D12 SRV description limits its view to, for [`ViewShape::with_mips`]: `0` for a UAV, for a view
+/// that reaches the last of the image's `mips` levels, and for anything but a 2D view (the others' first level is
+/// not carried either). Word 4 is `MostDetailedMip`, word 5 `MipLevels` (all ones = to the end).
+///
+/// The console's descriptor holds the last level, so a sample past it reads that one. The title's mip generator
+/// (`CS_Texture2DMipmap*`) counts on it: it views one level and passes that level's number in the *image* as LOD.
+pub fn requested_mips(unordered: bool, view: &[u32], mips: u32) -> u32 {
+    match *view {
+        [_, 4, _, _, first, count, ..] if !unordered && count != 0 && first.saturating_add(count) < mips => count,
+        _ => 0,
+    }
+}
+
 /// Why a requested shape became the plain view.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fallback {
@@ -211,7 +241,7 @@ pub fn resolve(req: Request, kind: ImageKind, image_layers: u32) -> (ViewShape, 
             && count <= rest
             && first < 1 << KEY_FIRST_BITS
             && count < 1 << KEY_LAYER_BITS)
-            .then_some(ViewShape { tag, first_layer: first, layers: count, swizzle: 0 })
+            .then_some(ViewShape { tag, first_layer: first, layers: count, swizzle: 0, mips: 0 })
     };
     match tag {
         IMAGE_DIM_2D_MS | IMAGE_DIM_2D_MS_ARRAY => (ViewShape::PLAIN, Some(Fallback::Multisampled)),
@@ -232,6 +262,7 @@ pub fn resolve(req: Request, kind: ImageKind, image_layers: u32) -> (ViewShape, 
 static FALLBACKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static SHAPED_VIEWS: AtomicU64 = AtomicU64::new(0);
 static STAMPED_SHAPES: AtomicU64 = AtomicU64::new(0);
+static ENDED_VIEWS: AtomicU64 = AtomicU64::new(0);
 
 /// Counts a fallback ([`resolve`]'s second answer).
 pub fn note_fallback(why: Fallback) {
@@ -243,17 +274,23 @@ pub fn note_shaped_view() {
     SHAPED_VIEWS.fetch_add(1, Relaxed);
 }
 
+/// Counts a view made that ends before its image's last level ([`ViewShape::mips`]).
+pub fn note_ended_view() {
+    ENDED_VIEWS.fetch_add(1, Relaxed);
+}
+
 /// Counts a non-plain tag stamped into a descriptor.
 pub fn note_stamped_shape() {
     STAMPED_SHAPES.fetch_add(1, Relaxed);
 }
 
 /// `(name, value)` of the `imgview.*` counters.
-pub fn counts() -> [(&'static str, u64); 5] {
+pub fn counts() -> [(&'static str, u64); 6] {
     [
         ("fallback_ms", FALLBACKS[Fallback::Multisampled as usize].load(Relaxed)),
         ("fallback_layers", FALLBACKS[Fallback::Layers as usize].load(Relaxed)),
         ("fallback_kind", FALLBACKS[Fallback::Kind as usize].load(Relaxed)),
+        ("ended_views", ENDED_VIEWS.load(Relaxed)),
         ("shaped_views", SHAPED_VIEWS.load(Relaxed)),
         ("stamped_shapes", STAMPED_SHAPES.load(Relaxed)),
     ]
@@ -286,6 +323,22 @@ mod tests {
         assert_eq!((r.view_dimension, r.first, r.count), (5, 4, 3));
         assert_eq!(request(false, &[0, 5, 0, 0, 0]).view_dimension, 4, "too short");
         assert_eq!(request(false, &[]).view_dimension, 4);
+    }
+
+    #[test]
+    fn views_that_end_early_key_apart_and_are_their_own() {
+        let mut keys = std::collections::HashSet::new();
+        for fmt in [0u32, 28, 191] {
+            for swizzle in [0, 0x111] {
+                for mips in 0..=16 {
+                    let s = ViewShape::PLAIN.with_swizzle(swizzle).with_mips(mips);
+                    assert_eq!(s.own_view(), swizzle != 0 || mips != 0);
+                    assert_eq!(s.key(fmt) >> 28, 0, "bits 28..=31 are the first level's");
+                    assert!(keys.insert(s.key(fmt)), "{fmt} {s:?}");
+                }
+            }
+        }
+        assert_eq!(ViewShape::PLAIN.with_mips(3).levels(2), 2);
     }
 
     #[test]
@@ -346,7 +399,7 @@ mod tests {
 
     #[test]
     fn keys_tell_shapes_ranges_and_formats_apart() {
-        let arr = |tag, first_layer, layers| ViewShape { tag, first_layer, layers, swizzle: 0 };
+        let arr = |tag, first_layer, layers| ViewShape { tag, first_layer, layers, swizzle: 0, mips: 0 };
         let a = arr(IMAGE_DIM_2D_ARRAY, 0, 6);
         let keys = [
             ViewShape::PLAIN.key(0),
@@ -370,7 +423,7 @@ mod tests {
     fn swizzles_key_apart_and_identity_keys_as_before() {
         use crate::component_mapping::code;
         let enc = |r: u32, g: u32, b: u32, a: u32| r | g << 3 | b << 6 | a << 9 | 0x1000;
-        let a = ViewShape { tag: IMAGE_DIM_2D_ARRAY, first_layer: 0, layers: 6, swizzle: 0 };
+        let a = ViewShape { tag: IMAGE_DIM_2D_ARRAY, first_layer: 0, layers: 6, swizzle: 0, mips: 0 };
         // Identity: the key, the plainness and the own-view answer are unchanged.
         for s in [ViewShape::PLAIN, a] {
             let id = s.with_swizzle(code(0x1688));
@@ -441,7 +494,7 @@ mod fits_tests {
 
     #[test]
     fn a_shape_fits_only_the_image_kind_its_tag_names_and_its_own_layers() {
-        let s = |tag, first_layer, layers| ViewShape { tag, first_layer, layers, swizzle: 0 };
+        let s = |tag, first_layer, layers| ViewShape { tag, first_layer, layers, swizzle: 0, mips: 0 };
         let a2 = s(IMAGE_DIM_2D_ARRAY, 0, 6);
         assert!(a2.fits(ImageKind::D2, 6));
         assert!(!a2.fits(ImageKind::D2, 5), "too few layers");

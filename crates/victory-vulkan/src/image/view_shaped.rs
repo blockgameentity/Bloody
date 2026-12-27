@@ -38,7 +38,8 @@ impl ImageView {
     /// `view_dxgi` is the typed format (`0` = the image's own), as
     /// [`ImageView::cast_for_dxgi`] takes it. A plain shape with an SRV
     /// component mapping (`shape.swizzle`) is the image's own plain view with
-    /// that mapping composed over the plane's ([`view_components`]).
+    /// that mapping composed over the plane's ([`view_components`]). `shape.mips` ends
+    /// the view early.
     pub fn for_shape(
         device: &Device,
         image: &Image,
@@ -53,7 +54,7 @@ impl ImageView {
         let plain = shape.is_plain();
         if rel >= d.mips
             || (!plain && !shape.fits(kind, d.array_layers()))
-            || (plain && (storage || shape.swizzle == 0))
+            || (plain && (storage || !shape.own_view()))
             || (storage && !image.supports_storage())
         {
             return Ok(None);
@@ -83,7 +84,7 @@ impl ImageView {
         let components = view_components(stencil, depth, if storage { 0 } else { shape.swizzle });
         // A mapped view is a sampled view only: keep `STORAGE` out of its usage
         // (a storage descriptor must name an identity-swizzled view).
-        if !storage && shape.swizzle != 0 && usage.is_none() {
+        if !storage && (shape.swizzle != 0 || shape.mips != 0) && usage.is_none() {
             let sampled = d.usage & !vk::ImageUsageFlags::STORAGE;
             if !sampled.is_empty() && sampled != d.usage {
                 usage = Some(sampled);
@@ -97,12 +98,15 @@ impl ImageView {
         let range = vk::ImageSubresourceRange::default()
             .aspect_mask(aspect)
             .base_mip_level(rel)
-            .level_count(d.mips - rel)
+            .level_count(shape.levels(d.mips - rel))
             .base_array_layer(first_layer)
             .layer_count(layers);
         let view = ImageView::shaped(device, image, view_type, range, format, components, usage)?;
         if !plain {
             crate::view_shape::note_shaped_view();
+        }
+        if shape.mips != 0 {
+            crate::view_shape::note_ended_view();
         }
         if !storage && shape.swizzle != 0 {
             crate::component_mapping::note_view();

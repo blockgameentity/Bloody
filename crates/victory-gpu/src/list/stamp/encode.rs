@@ -92,19 +92,30 @@ pub(super) fn encode_tex_slot_for(
     encoded
 }
 
+/// `VICTORY_VIEW_MIP_COUNT` (default on, `=0` = old: an SRV shows every level from its first on). Runtime, no warm.
+fn view_mip_count_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_MIP_COUNT").is_none_or(|v| v != "0"))
+}
+
 /// The shape of the view `view` (a D3D12 SRV or UAV description) asks for of the
 /// image `desc` becomes: an array, cube or 1D-array view when the image can
 /// serve it, else [`ViewShape::PLAIN`] (counted in `imgview.fallback_*`), so the
 /// tag stamped and the view built always agree. Under `VICTORY_SRV_SWIZZLE=1`
 /// an SRV's shape also carries its `Shader4ComponentMapping` (word 2), so the
 /// view built for it applies the mapping and keys apart from other mappings.
+/// An SRV that ends before the image does carries its number of levels (`ViewShape::mips`).
 pub(in crate::list) fn resolved_shape(
     unordered: bool,
     view: Option<&[u32]>,
     desc: Option<&crate::resource::ResourceDesc>,
 ) -> ViewShape {
     let shape = array_shape(unordered, view, desc);
-    with_mapping(shape, unordered, view, victory_vulkan::component_mapping::enabled())
+    let mips = match (view, desc) {
+        (Some(view), Some(desc)) if view_mip_count_on() => view_shape::requested_mips(unordered, view, desc.mip_count()),
+        _ => 0,
+    };
+    with_mapping(shape, unordered, view, victory_vulkan::component_mapping::enabled()).with_mips(mips)
 }
 
 /// `shape` with the SRV mapping of `view` when `on` (a UAV takes none: a
@@ -140,4 +151,25 @@ pub(super) fn array_shape(
         }
     }
     shape
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// w410: a ped's bake made its lower mips from level 3 of its 2048x2048 target, viewed alone, and got zeros.
+    #[test]
+    fn a_view_of_one_level_ends_there() {
+        let target = crate::resource::ResourceDesc::sampled(28, 2048, 2048).with_mips_and_flags(12, 5);
+        let srv = |first, count| [28, 4, 0x1688, 0, first, count, 0, 0, 0, 0];
+        let levels = |view: &[u32], unordered| resolved_shape(unordered, Some(view), Some(&target)).levels(12 - view[4].min(11));
+        assert_eq!(levels(&srv(3, 1), false), 1, "LOD 3 of it is level 3, not 6");
+        assert_eq!(levels(&srv(0, 1), false), 1);
+        assert_eq!(levels(&srv(4, 5), false), 5);
+        // To the end, said or counted: the image's own views, as before.
+        for whole in [srv(3, u32::MAX), srv(3, 9), srv(0, 12)] {
+            assert!(!resolved_shape(false, Some(&whole), Some(&target)).own_view());
+        }
+        assert_eq!(resolved_shape(true, Some(&[28, 4, 3, 0, 0, 1, 0, 0]), Some(&target)), ViewShape::PLAIN, "a UAV");
+    }
 }

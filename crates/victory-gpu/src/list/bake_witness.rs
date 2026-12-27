@@ -3,7 +3,7 @@
 //! w405: a ped's face is black for seconds, twice, and right in between; no draw was lost. The bake drew nothing, the copy went elsewhere, or
 //! something else is shown. The log tells which:
 //!
-//! - `what="target"`: the render target a `CS_Compress*` read. Zero or flat = the bake itself; look at the `source` lines and `bake.source_old`;
+//! - `what="target"`: the level of the render target a `CS_Compress*` read. Zero or flat = the bake itself; look at the `source` lines and `bake.source_old`;
 //! - `what="source"`: a texture the bake may have read is zero on the card;
 //! - `what="copy"`: a level of the compressed texture right behind the copy. Zero with a good target = the compressor or the copy;
 //! - `what="later"`: every level again 1, 5 and 20 s later. Zero with a good copy = overwritten; a level never copied is zero here only;
@@ -46,8 +46,8 @@ macro_rules! tallies {
     };
 }
 // textures: watched. reads: looked at. zero, flat: of a copy, a target or a later look. source_zero: of a source. unread: the copy never ran.
-// full: no room for a read.
-tallies!(textures, reads, zero, flat, source_zero, unread, full, replaced, retired, covered);
+// full: no room for a read. first_empty, lower_empty: copies of level 0 / of a lower level of 16 blocks and more that hold nothing.
+tallies!(textures, reads, zero, flat, source_zero, unread, full, replaced, retired, covered, first_empty, lower_empty);
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -189,7 +189,9 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
     read(stream, key, s, level, "copy", program);
     for target in targets {
         if let Some(t) = shown(target) {
-            read(stream, target, t, 0, "target", program);
+            // The title bakes a map into the level of a shared target that has the map's size.
+            let at = (0..t.mips).find(|&l| (t.size.0 >> l).max(1) == s.size.0).unwrap_or(0);
+            read(stream, target, t, at, "target", program);
         }
     }
     drop(recorded);
@@ -362,6 +364,9 @@ fn look() {
     for (r, (held, common)) in out {
         tally::reads.fetch_add(1, Relaxed);
         let source = r.what == "source";
+        if r.what == "copy" && (held == Held::Flat || held == Held::Zero && r.len >= 16 * r.block) {
+            if r.level == 0 { &tally::first_empty } else { &tally::lower_empty }.fetch_add(1, Relaxed);
+        }
         let n = match held {
             Held::Unread => &tally::unread,
             Held::Zero if source => &tally::source_zero,
