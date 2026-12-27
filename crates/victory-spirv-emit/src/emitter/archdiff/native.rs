@@ -15,6 +15,7 @@ use victory_shader::gfx10::{Fields, Instruction, NULL, Operand, Valu};
 
 use super::fake::Mem;
 use super::native_dpp::{finish, float_clamp};
+use super::pixel_ref;
 use super::native_src::{is_wide, sdwa_pick, sdwa_put};
 
 /// Which register a write lands in, for triage.
@@ -188,7 +189,9 @@ impl<'a> Native<'a> {
                 n.write64(&d, r)
             })?;
         } else if name == "exp" {
-            n.per_lane(|n| n.record_export(&fields))?;
+            n.per_lane(|n| if pixel_ref::on() { n.pixel_export(&fields) } else { n.record_export(&fields) })?;
+        } else if name.starts_with("v_interp_") && pixel_ref::on() {
+            n.per_lane(|n| n.interpolate(name, &fields))?;
         } else if IGNORED.contains(&name) {
         } else if name == "s_branch" || name.starts_with("s_cbranch_") {
             let Fields::Sopp { imm } = fields else { return Err("ref: branch fields".into()) };

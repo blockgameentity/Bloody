@@ -258,12 +258,13 @@ impl Native<'_> {
 
     /// `exp pos0..pos3` and `exp mrt0..mrt7`: the enabled channels of the lane, if the lane is
     /// on (each dword exactly as exported: what the CB stores for a 32-bit colour format).
-    /// Parameter, primitive and compressed exports are not recorded.
+    /// Whole waves: primitives and parameters too. Compressed exports are not recorded.
     pub(super) fn record_export(&mut self, f: &Fields) -> Result<(), String> {
         let Fields::Exp { target, src, compr: false, .. } = f else { return Ok(()) };
         let prim = *target == 20 && self.full;
         let colour = *target < 8;
-        if !((12..=15).contains(target) || prim || colour) || self.wave.exec >> self.lane & 1 == 0 {
+        let param = (32..64).contains(target) && self.full;
+        if !((12..=15).contains(target) || prim || colour || param) || self.wave.exec >> self.lane & 1 == 0 {
             return Ok(());
         }
         let mut channels = [None; 4];

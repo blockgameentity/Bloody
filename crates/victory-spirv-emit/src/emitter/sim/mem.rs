@@ -6,6 +6,13 @@ use std::collections::HashMap;
 
 use super::{Ty, Val};
 
+/// The optional image operands of a sample or fetch: `mask` (Bias 1, Lod 2, Grad 4, ...) and each operand's words.
+#[derive(Default)]
+pub struct ImageArgs {
+    pub mask: u32,
+    pub words: Vec<Vec<u32>>,
+}
+
 /// What the interpreter asks of its host.
 pub trait Hooks {
     /// The `u64` words of the `StorageBuffer` bound at `(set, binding)`: the
@@ -32,6 +39,10 @@ pub trait Hooks {
     /// [`Self::texel`] with the coordinate operand's words (`OpImageSample*` / `OpImageFetch`).
     fn texel_at(&mut self, op: u32, channel: u32, _coord: &[u32]) -> Option<f32> {
         self.texel(op, channel)
+    }
+    /// [`Self::texel_at`] with the slot the image was taken from and the instruction's image operands.
+    fn texel_slot(&mut self, _slot: u32, op: u32, channel: u32, coord: &[u32], _args: &ImageArgs) -> Option<f32> {
+        self.texel_at(op, channel, coord)
     }
     /// An image query (`op` 103 `OpImageQuerySizeLod`, 104 `OpImageQuerySize`: the components in
     /// order; 106 `OpImageQueryLevels`: word 0); `None` (the default) answers zero.

@@ -4,9 +4,9 @@
 
 use std::collections::HashMap;
 
-use super::mem::{Hooks, load_phys, size_of_ty, store_phys};
+use super::mem::{Hooks, ImageArgs, load_phys, size_of_ty, store_phys};
 use super::ops::{atomic_new, exec};
-use super::prep::Prep;
+use super::prep::{OUTPUT, Prep};
 use super::race::{Access, Races};
 use super::{Ty, Val, store, zero_of};
 
@@ -120,7 +120,9 @@ impl Inv {
             }
         }
         for (id, n) in &p.builtins {
-            if let Some((_, value)) = builtins.iter().find(|(b, _)| b == n) {
+            // An output's `Location` is another numbering than an input's.
+            let output = p.class.get(id) == Some(&OUTPUT);
+            if let Some((_, value)) = builtins.iter().find(|(b, _)| b == n && !output) {
                 vars.insert(*id, value.clone());
             }
         }
@@ -394,13 +396,22 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
             }
             inv.vals.insert(o[1], v);
         }
-        86..=98 | 100..=107 => {
+        // `OpSampledImage`, `OpImage`: still the image's slot.
+        86 | 100 => {
+            let image = inv.get(o[2]);
+            inv.vals.insert(o[1], image);
+        }
+        87..=98 | 101..=107 => {
             let mut v = zero_of(&p.types, o[0]);
+            let slot = if let Val::Int(s) = inv.get(o[2]) { s } else { 0 };
+            // The image operands behind the coordinate and a Dref or component: mask, then its ids.
+            let more = |at: usize| ImageArgs { mask: o.get(at).copied().unwrap_or(0), words: o.get(at + 1..).unwrap_or(&[]).iter().map(|id| words_of(&inv.get(*id))).collect() };
             if (87..=95).contains(&i.op) {
+                let args = more(if matches!(i.op, 89 | 90 | 93 | 94) { 5 } else { 4 });
                 let coord = words_of(&inv.get(o[3]));
                 if let Val::Comp(parts) = &mut v {
                     for (c, part) in parts.iter_mut().enumerate() {
-                        if let Some(x) = hooks.texel_at(i.op, c as u32, &coord) {
+                        if let Some(x) = hooks.texel_slot(slot, i.op, c as u32, &coord, &args) {
                             *part = match part { Val::Int(_) => Val::Int(x.to_bits()), _ => Val::Float(x) };
                         }
                     }
@@ -412,7 +423,7 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
                 let (coord, component) = (words_of(&inv.get(o[3])), inv.get(o[4]).u());
                 if let Val::Comp(parts) = &mut v {
                     for part in parts.iter_mut() {
-                        if let Some(x) = hooks.texel_at(i.op, component, &coord) {
+                        if let Some(x) = hooks.texel_slot(slot, i.op, component, &coord, &ImageArgs::default()) {
                             *part = match part { Val::Int(_) => Val::Int(x.to_bits()), _ => Val::Float(x) };
                         }
                     }

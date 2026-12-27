@@ -65,7 +65,7 @@ impl Val {
 }
 
 #[derive(Clone, Debug)]
-enum Ty {
+pub(crate) enum Ty {
     Void,
     Bool,
     Int(u32),

@@ -151,6 +151,7 @@ impl Native<'_> {
             // The ray-tracing node test reads its node from memory (`native_bvh.rs`).
             Fields::Image { .. } if crate::emitter::bvh::is_node_test(name) => self.bvh(name, f).map(|()| true),
             // Textures are not simulated on either side: loads and samples read zero, stores vanish.
+            Fields::Image { .. } if super::pixel_ref::on() && super::pixel_ref::reads(name) && self.pixel_image(name, f)? => Ok(true),
             Fields::Image { .. } if name.starts_with("image_load") || name.starts_with("image_sample") || name.starts_with("image_gather") => {
                 if super::pictures::native(self, name, f)? {
                     return Ok(true);
@@ -179,7 +180,7 @@ impl Native<'_> {
             // The 64-bit `umax` of a pixel program run as compute: every texel holds zero on both sides, so it stores
             // what is not zero (`image_atomic64.rs`).
             Fields::Image { data: Operand::Vector { reg, .. }, dmask: 0x3, cache, .. }
-                if name == "image_atomic_umax" && std::env::var_os("ARCHDIFF_PS_AS_CS").is_some() =>
+                if name == "image_atomic_umax" && (super::pixel_ref::on() || std::env::var_os("ARCHDIFF_PS_AS_CS").is_some()) =>
             {
                 let word = |k: u8| self.read(&Operand::Vector { reg: reg + k, dwords: 1 });
                 if word(0)? | word(1)? != 0 {

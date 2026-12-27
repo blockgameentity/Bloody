@@ -237,9 +237,9 @@ pub(super) fn setup(program: &NativeProgram, p: &ir::Program, io: &io::Io, seed:
             Input::MergedWaveInfo if mesh => t[0].clamp(1, 255) | ((lane as u32 >> 6) & 0xf) << 24,
             Input::Position(c) => [PIXEL[0], PIXEL[1], PIXEL[2], 1.0 / PIXEL[3]][*c as usize % 4].to_bits(),
             Input::Barycentric { index, .. } => [0.25f32, 0.5, 1.0][*index as usize % 3].to_bits(),
-            Input::FrontFace => 1,
-            Input::Ancillary => 0,
-            Input::SampleCoverage => 1,
+            Input::FrontFace | Input::SampleCoverage => 1,
+            Input::Ancillary | Input::LineStipple => 0,
+            Input::FixedPosition => PIXEL[0] as u32 | (PIXEL[1] as u32) << 16,
             other => return Err(format!("input: {other:?}")),
         };
         match reg {
