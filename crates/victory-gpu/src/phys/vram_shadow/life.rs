@@ -93,7 +93,7 @@ pub(super) enum Why {
 
 /// `f(segment, offset in segment, bytes, offset in the piece)` over the part of each segment in
 /// `[off, off + len)` of the range.
-fn each_part(segs: &[Seg], off: u64, len: u64, mut f: impl FnMut(&Seg, u64, u64, u64) -> Option<()>) -> Option<()> {
+pub(super) fn each_part<'a>(segs: &'a [Seg], off: u64, len: u64, mut f: impl FnMut(&'a Seg, u64, u64, u64) -> Option<()>) -> Option<()> {
     for s in segs {
         let (lo, hi) = (s.off.max(off), (s.off + s.len).min(off + len));
         if lo < hi {
@@ -344,6 +344,7 @@ fn tick() {
     super::refresh::all(&due);
     super::batch::take(ripe());
     make_steady();
+    super::together::rest();
 }
 
 /// A test that compares books step by step: the worker's ticks take ripe candidates by the wall clock.

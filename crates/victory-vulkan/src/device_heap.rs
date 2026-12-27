@@ -51,6 +51,15 @@ pub enum Lane {
 /// How long a [`Lane::Transfer`] submission waits for the queue's lock.
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
+thread_local! {
+    static SPENT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// What [`DeviceHeap::upload_on`] took on this thread so far, us: `(staging buffers made, filled and freed; copies submitted and waited for)`.
+pub fn upload_spent() -> (u64, u64) {
+    SPENT.get()
+}
+
 /// A device-local buffer in the guard's table: dropped while still listed, it is handed to whoever waits for the GPU
 /// ([`crate::guarded`]).
 pub struct DeviceHeap(crate::guarded::Guarded<HeapMemory>);
@@ -258,6 +267,7 @@ impl DeviceHeap {
 
     /// [`Self::upload`] on `lane`.
     pub fn upload_on(&self, device: &Device, lane: Lane, offset: u64, bytes: &[u8]) -> Result<(), String> {
+        let (began, mut sent) = (std::time::Instant::now(), Duration::ZERO);
         let mut staging = HostBuffer::new(device, (bytes.len() as u64).clamp(1, CHUNK))?;
         let mut done = 0u64;
         let result = (|| {
@@ -266,13 +276,18 @@ impl DeviceHeap {
                 // SAFETY: `n` bytes fit the staging buffer, which nothing else uses.
                 let dst = unsafe { staging.bytes_mut(0, n) }.ok_or("staging buffer is not mapped")?;
                 dst.copy_from_slice(&bytes[done as usize..(done + n) as usize]);
-                self.copy(device, lane, &staging, true, offset + done, n)?;
+                let submitting = std::time::Instant::now();
+                let copied = self.copy(device, lane, &staging, true, offset + done, n);
+                sent += submitting.elapsed();
+                copied?;
                 done += n;
             }
             Ok(())
         })();
         // SAFETY: the copies were waited for.
         unsafe { staging.destroy_in_place(device.device()) };
+        let (staged, waited) = SPENT.get();
+        SPENT.set((staged + (began.elapsed() - sent).as_micros() as u64, waited + sent.as_micros() as u64));
         result
     }
 

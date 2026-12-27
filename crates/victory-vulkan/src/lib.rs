@@ -63,6 +63,7 @@ pub mod footprint;
 pub mod format;
 pub mod frame;
 pub mod gather;
+pub mod scatter;
 pub mod frame_graph;
 pub mod hdr;
 pub mod heap;

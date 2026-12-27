@@ -112,12 +112,10 @@ fn pwrite_all(_fd: i32, _off: u64, _bytes: &[u8]) -> bool {
 }
 
 /// Fills `out` with the backing bytes `off..off + out.len()`. `false`: neither path could read them.
-#[cfg(test)]
 pub(crate) fn read_into(fd: i32, off: u64, out: &mut [u8]) -> bool {
     read_into_mode(enabled(), fd, off, out)
 }
 
-#[cfg(test)]
 fn read_into_mode(on: bool, fd: i32, off: u64, out: &mut [u8]) -> bool {
     if out.is_empty() {
         return true;
