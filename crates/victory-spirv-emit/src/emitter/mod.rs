@@ -321,6 +321,8 @@ mod operands;
 mod pixel_inputs;
 mod ptr_check;
 mod sparse_direct;
+mod typed_zero_st;
+mod typed_zero_st_masks;
 pub(crate) mod ptr_regs;
 mod ptr_dir;
 mod ptr_flat;

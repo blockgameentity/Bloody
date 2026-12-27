@@ -113,3 +113,49 @@ fn the_select_form_spells_a_compare_and_a_select_and_fold_a_mask() {
     assert!(s.get(&176).copied().unwrap_or(0) >= 1);
     assert_eq!(s.get(&246).copied().unwrap_or(0), 0);
 }
+
+/// Every SSA ID used inside a helper `OpFunction` must be defined in that helper
+/// (or global scope), never leaked from `main` — even under `VICTORY_SPARSE_DIRECT=1`.
+fn assert_no_cross_fn_ssa_and_valid(spirv: &[u8]) {
+    let valid = crate::validate::validate(spirv);
+    assert!(valid.reason().is_none(), "spirv-val failed: {:?}", valid.reason());
+    let (w, insts) = super::guard_spv::to_words(spirv).expect("spirv words");
+    let funcs = super::guard_spv::find_functions(&insts);
+    assert!(funcs.len() >= 2, "expected main + at least one helper function, got {}", funcs.len());
+    let mut fn_defs: Vec<std::collections::HashSet<u32>> = Vec::new();
+    for &(s, e) in &funcs {
+        let mut defs = std::collections::HashSet::new();
+        for &i in &insts[s + 1..e] {
+            if let Some(d) = super::guard_spv::def_id(&w, i) {
+                defs.insert(d);
+            }
+        }
+        fn_defs.push(defs);
+    }
+    for (idx, &(s, e)) in funcs.iter().enumerate() {
+        let other_defs: std::collections::HashSet<u32> = fn_defs
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != idx)
+            .flat_map(|(_, d)| d.iter().copied())
+            .collect();
+        for &i in &insts[s + 1..e] {
+            let def = super::guard_spv::def_id(&w, i);
+            for &op in super::guard_spv::ops_of(&w, i) {
+                if Some(op) != def {
+                    assert!(!other_defs.contains(&op), "cross-function SSA id %{op} used in fn #{idx} (op {})", i.op);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn sparse_direct_helpers_have_no_cross_function_ssa_and_validate() {
+    for mode in ["1", "fold", "0x8000000000"] {
+        let load = with_direct(mode, || super::tests_ptr::with_ptr_check(true, guarded_load_program));
+        assert_no_cross_fn_ssa_and_valid(&load);
+        let store = with_direct(mode, || super::tests_ptr::with_ptr_check(true, guarded_store_program));
+        assert_no_cross_fn_ssa_and_valid(&store);
+    }
+}

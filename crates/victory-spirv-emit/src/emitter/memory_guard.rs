@@ -346,6 +346,8 @@ impl<'a> Emitter<'a> {
 
     /// Emits whichever helper functions `main` called, after `main` ends.
     pub(crate) fn emit_helper_functions(&mut self, b: &mut Builder) {
+        self.sparse_base_ssa = None;
+        self.sparse_pad_ssa = None;
         self.emit_typed_outlined_fns(b);
         // Emit guarded_load / guarded_store first because their bodies may
         // lazily request `admits` and `refused` helpers.

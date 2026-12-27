@@ -150,6 +150,9 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_WAVE_BARRIER_OPT",
         "VICTORY_INTERP_F16_KEEP",
         "VICTORY_INTERP_MOV_F16",
+        "VICTORY_BOUNDS_UNSWITCH_MIN_PCT",
+        "VICTORY_TYPED_ZERO_ST",
+        "VICTORY_LATE_DCE",
     ] {
         assert!(fast.contains(v) && emit.contains(v), "{v} must key both lists");
     }

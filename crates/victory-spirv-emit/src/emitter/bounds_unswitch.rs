@@ -83,10 +83,18 @@ fn mode(stage: Stage) -> Option<Mode> {
     }
 }
 
+/// `VICTORY_BOUNDS_UNSWITCH_MIN_PCT=<pct>` (default unset = no density floor; keyed):
+/// refuse to clone a loop unless `sites * 100 >= (merge - head) * pct`.
+/// Prevents cloning giant loops (e.g. `e93df6716fe499af`: two 7.4k-line loops cloned for
+/// 13 dropped `OpSelect`s each) while keeping dense unswitches (e.g. `30c0886e`).
+fn min_pct() -> usize {
+    std::env::var("VICTORY_BOUNDS_UNSWITCH_MIN_PCT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
 /// Copies the loops, then folds what the constant conditions of the fast copies decide.
 pub(crate) fn apply(stage: Stage, spirv: &mut Vec<u8>) {
     let Some(mode) = mode(stage) else { return };
-    let (out, loops) = run(spirv, mode);
+    let (out, loops) = run_min_pct(spirv, mode, min_pct());
     if loops == 0 {
         return;
     }
@@ -101,10 +109,16 @@ pub(crate) fn apply(stage: Stage, spirv: &mut Vec<u8>) {
 }
 
 /// The module with its loops unswitched, and how many were. The dropped conditions are the constant `true`, not folded yet.
+#[cfg(test)]
 pub(super) fn run(bytes: &[u8], mode: Mode) -> (Vec<u8>, usize) {
+    run_min_pct(bytes, mode, 0)
+}
+
+/// Same as [`run`], refusing loops where `sites * 100 < (merge - head) * min_pct`.
+pub(super) fn run_min_pct(bytes: &[u8], mode: Mode, min_pct: usize) -> (Vec<u8>, usize) {
     let (mut cur, mut loops, mut done) = (bytes.to_vec(), 0, HashSet::new());
     while loops < MAX_LOOPS
-        && let Some(next) = round(&cur, mode, &mut done)
+        && let Some(next) = round(&cur, mode, min_pct, &mut done)
     {
         cur = next;
         loops += 1;
@@ -113,7 +127,7 @@ pub(super) fn run(bytes: &[u8], mode: Mode) -> (Vec<u8>, usize) {
 }
 
 /// The first loop not in `done` (header labels) that qualifies, copied.
-fn round(bytes: &[u8], mode: Mode, done: &mut HashSet<u32>) -> Option<Vec<u8>> {
+fn round(bytes: &[u8], mode: Mode, min_pct: usize, done: &mut HashSet<u32>) -> Option<Vec<u8>> {
     let (w, insts) = to_words(bytes)?;
     let m = Code::new(&w, &insts);
     for (start, end) in find_functions(&insts) {
@@ -137,7 +151,7 @@ fn round(bytes: &[u8], mode: Mode, done: &mut HashSet<u32>) -> Option<Vec<u8>> {
             if cfg.is_none() {
                 cfg = Some(build_cfg(&w, &insts, start, end)?);
             }
-            let Some(plan) = cfg.as_ref().and_then(|cfg| m.plan(cfg, &shape, mode, m.ops(at)[1])) else { continue };
+            let Some(plan) = cfg.as_ref().and_then(|cfg| m.plan(cfg, &shape, mode, min_pct, m.ops(at)[1])) else { continue };
             if let Some((out, copy)) = m.rebuild(&shape, &plan) {
                 done.insert(copy[&m.ops(head)[0]]);
                 // The loops inside went with it: neither of their two copies is copied again.
@@ -296,7 +310,7 @@ impl<'a> Code<'a> {
     }
 
     /// What to test and to drop; `next` is the loop's continue target.
-    fn plan(&self, cfg: &FnCfg, s: &Shape, mode: Mode, next: u32) -> Option<Plan> {
+    fn plan(&self, cfg: &FnCfg, s: &Shape, mode: Mode, min_pct: usize, next: u32) -> Option<Plan> {
         // The checks among the conditions, and where each is used.
         let mut checks: BTreeMap<u32, (Vec<Bound>, Vec<usize>)> = BTreeMap::new();
         let mut refused: HashSet<u32> = HashSet::new();
@@ -341,6 +355,9 @@ impl<'a> Code<'a> {
         }
         let sites: usize = checks.values().map(|(_, sites)| sites.len()).sum();
         if sites < MIN_SITES || tests.is_empty() || tests.len() > MAX_BOUNDS {
+            return None;
+        }
+        if min_pct > 0 && sites.saturating_mul(100) < (s.merge - s.head).saturating_mul(min_pct) {
             return None;
         }
         Some(Plan { known: checks.into_keys().collect(), tests: tests.into_values().collect(), live: self.live(s)? })

@@ -210,6 +210,8 @@ const KEYED: &[&str] = &[
     "VICTORY_GUARD_FLAT",
     "VICTORY_VK_MEMORY_MODEL",
     "VICTORY_BOUNDS_UNSWITCH",
+    "VICTORY_BOUNDS_UNSWITCH_MIN_PCT",
+    "VICTORY_LATE_DCE",
     "VICTORY_KNOWN_RANGE",
     "VICTORY_MOVREL_NARROW",
     "VICTORY_ATOMIC_FOLD",
@@ -300,6 +302,7 @@ const KEYED: &[&str] = &[
     "VICTORY_TYPED_HOIST",
     // `1`: a loop- or program-constant typed view's format is decoded once, not per load (`emitter/typed_once.rs`).
     "VICTORY_TYPED_ONCE",
+    "VICTORY_TYPED_ZERO_ST",
     "VICTORY_TYPED_UNSWITCH",
     "VICTORY_TYPED_UNSWITCH_MAX",
     "VICTORY_TYPED_UNSWITCH_CODES",

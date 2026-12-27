@@ -565,3 +565,27 @@ fn subgroup_operations_need_sizes_no_lane_differs_in() {
         assert_eq!((copied, validate(&new)), (loops, None), "{why}");
     }
 }
+
+#[test]
+fn min_pct_skips_sparse_loops_and_keeps_dense_ones() {
+    // 4 groups = 12 sites; padding the loop body with 1600 inert OpCopyObject ops drops density below 1%.
+    let mut pad = Vec::new();
+    let mut next = 9000u32;
+    for _ in 0..1600 {
+        pad.extend(encode(OP_COPY_OBJECT, &[U32, next, num(0)]));
+        next += 1;
+    }
+    let mut sparse = module(4, false, &pad);
+    // Bump header bound past our padded IDs.
+    let mut w: Vec<u32> = sparse.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    w[3] = w[3].max(next);
+    sparse = to_bytes(&w);
+    assert_eq!(validate(&sparse), None);
+    assert_eq!(run_min_pct(&sparse, Mode::Outer, 0).1, 1, "without density floor, sparse loop still clones");
+    assert_eq!(run_min_pct(&sparse, Mode::Outer, 1).1, 0, "min_pct=1 rejects <1% density loop");
+
+    let dense = module(4, false, &[]);
+    assert_eq!(validate(&dense), None);
+    let (out, copied) = run_min_pct(&dense, Mode::Outer, 1);
+    assert_eq!((copied, validate(&out)), (1, None), "dense loop still unswitches at min_pct=1");
+}

@@ -55,6 +55,7 @@ fn finish(
     }
     super::typed_unswitch::apply(&mut spirv, &roles.format_word, &roles.format_extracts);
     super::typed_once::apply(&mut spirv, roles);
+    super::typed_zero_st::apply(&mut spirv);
     if super::dead_calls::enabled() {
         spirv = super::dead_calls::run(spirv);
     }
@@ -121,6 +122,11 @@ fn finish(
     super::pick_reuse::apply(&mut spirv, super::read_load_cse::wants_fresh(program));
     super::wave_butterfly::apply(&mut spirv);
     super::call_free::apply(stage, &mut spirv);
+    if std::env::var_os("VICTORY_LATE_DCE").is_some_and(|v| v == "1")
+        && let Some(pruned) = super::guard_coalesce::pure_dce(&spirv)
+    {
+        spirv = pruned;
+    }
     if interlock {
         match super::interlock::wrap(&spirv) {
             Some(wrapped) => spirv = wrapped,
