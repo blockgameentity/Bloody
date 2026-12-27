@@ -34,6 +34,8 @@ pub mod park;
 pub mod ring;
 pub mod sched;
 mod spin;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod tsc;
 mod wchan;
 
 pub use dump::{default_path, default_path_for, flush, register_family, register_image};
@@ -97,16 +99,23 @@ pub fn now_ns() -> u64 {
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        let base = ORIGIN_NS.load(Relaxed);
-        if base != 0 {
-            return monotonic_ns().saturating_sub(base).saturating_add(1);
-        }
-        now_ns_cold()
+        tsc::now(clock_ns).unwrap_or_else(clock_ns)
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
     {
         origin().0.elapsed().as_nanos() as u64 + 1
     }
+}
+
+/// [`now_ns`] by the system's clock.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[inline]
+fn clock_ns() -> u64 {
+    let base = ORIGIN_NS.load(Relaxed);
+    if base != 0 {
+        return monotonic_ns().saturating_sub(base).saturating_add(1);
+    }
+    now_ns_cold()
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]

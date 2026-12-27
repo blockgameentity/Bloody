@@ -48,6 +48,8 @@ pub enum Live {
     TexPrepLinger,
     FillAhead,
     PromoteFrontKeep,
+    CritTsc,
+    BindKeyCache,
 }
 
 /// Every flippable switch, by its variable.
@@ -91,6 +93,8 @@ pub const SWITCHES: &[(&str, Live)] = &[
     ("VICTORY_TEX_PREP_LINGER", Live::TexPrepLinger),
     ("VICTORY_TABLE_FILL_AHEAD", Live::FillAhead),
     ("VICTORY_PROMOTE_FRONT_KEEP", Live::PromoteFrontKeep),
+    ("VICTORY_CRIT_TSC", Live::CritTsc),
+    ("VICTORY_BIND_KEY_CACHE", Live::BindKeyCache),
 ];
 
 /// The most banks `VICTORY_QUEUE_OVERLAP` makes, and makes without the variable (`victory_gpu::overlap`).
@@ -129,6 +133,7 @@ pub fn note(s: Live) -> Option<&'static str> {
              65,536-slice ring in its block on. A gain is real, `not told apart` is no answer; take long blocks (60 or more)",
         ),
         Live::GpuTimestamps => Some("GPU time by pipeline covers only the blocks that marked every bind: judge the `frame` row alone"),
+        Live::CritTsc => Some("it changes the cost of the measurement: the `crit` rows of the two arms do not compare, judge `frame`"),
         Live::NoThp => Some("the kernel may go on compacting for a while after a flip: take a settle of 8 or more"),
         _ => None,
     }

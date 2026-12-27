@@ -44,11 +44,18 @@ fn fields(out: &mut Vec<(String, u64)>) {
     }
 }
 
+/// May be flipped in a run: an entry never changes and a hit still asks its slot, so nothing goes stale while it is off.
 fn enabled() -> bool {
+    use victory_core::ab::live;
+    let own = own_value();
+    live::get(live::Live::BindKeyCache).unwrap_or(own)
+}
+
+fn own_value() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_BIND_KEY_CACHE").is_some_and(|v| v == "1");
-        if on {
+        if on || victory_core::ab::live::named(victory_core::ab::live::Live::BindKeyCache) {
             crate::counters::register_provider(fields);
         }
         on

@@ -421,14 +421,24 @@ fn enhanced_barrier_sync_and_access_translate_to_scoped_vk_masks() {
         let mut list = null;
         assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
         const ITERS: usize = 200_000;
-        for round in 0..4u32 {
+        // With `VICTORY_CRIT_PATH=<file>` in its environment: what the recorder adds, by both of its clocks.
+        use victory_core::{ab::live, critpath};
+        let recorder = critpath::on();
+        critpath::now_ns();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        for round in 0..8u32 {
+            let tsc = round % 2;
+            live::set(live::Live::CritTsc, Some(tsc as u8));
+            critpath::now_ns();
+            std::thread::sleep(std::time::Duration::from_millis(30));
             let t0 = std::time::Instant::now();
             for i in 0..ITERS as u64 {
                 state::root(list, true, (i % 8) as u32, 0x5000_0000 + (i % 16) * 0x100, false, false);
             }
             let ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
-            println!("root_argument round={round} critpath=off: {ns:.1} ns/call");
+            println!("root_argument round={round} recorder={recorder} VICTORY_CRIT_TSC={tsc}: {ns:.1} ns/call");
         }
+        live::set(live::Live::CritTsc, None);
         let release = |o: This| slot::<extern "win64" fn(This) -> u32>(o, 0x10)(o);
         for object in [list, allocator] {
             assert_eq!(release(object), 0);

@@ -152,3 +152,40 @@ fn a_full_pipeline_keeps_what_it_has() {
         assert_eq!(keys.find(&list, shape).map(|e| e.key), (n < PASSES).then(|| shape.key(&list)));
     }
 }
+
+/// `cargo nextest run -p victory-gpu --release bench_kept_keys --run-ignored only --no-capture`: naming the slot of a
+/// bind, by the key's digest and by the kept entries, over a run's ~1.7k keys in a scattered order.
+#[test]
+#[ignore]
+fn bench_kept_keys() {
+    let _serial = crate::test_serial::lock();
+    let draws: Vec<State> = [Some(126), None].map(|d| State { formats: Some(Arc::new((vec![97, 37, 37, 97], d))), ..base() }).into();
+    let pipelines: Vec<(Shaders, Keys)> = (0..850u64)
+        .map(|n| {
+            let hash = |stage: u64| format!("{:016x}", (n * 2 + stage + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let list = shaders(&[("mesh", &hash(0)), ("pixel", &hash(1))]);
+            let keys = Keys::default();
+            for draw in &draws {
+                let shape = shape_of(draw, &list).unwrap();
+                let key = shape.key(&list);
+                keys.keep(&list, shape, key, super::super::slot_for(key));
+            }
+            (list, keys)
+        })
+        .collect();
+    let order: Vec<(usize, usize)> = (0..200_000usize).map(|i| (i.wrapping_mul(2_654_435_761) >> 7).wrapping_rem(1700)).map(|i| (i / 2, i % 2)).collect();
+    let time = |op: &dyn Fn(&State, &(Shaders, Keys)) -> bool| {
+        let t0 = std::time::Instant::now();
+        assert!(order.iter().all(|&(p, d)| op(&draws[d], &pipelines[p])));
+        t0.elapsed().as_nanos() as f64 / order.len() as f64
+    };
+    let mut best = [f64::MAX; 2];
+    for _ in 0..10 {
+        best[0] = best[0].min(time(&|draw, (list, _)| {
+            let shape = shape_of(draw, list).unwrap();
+            existing_slot_for(shape.key(list)).is_some()
+        }));
+        best[1] = best[1].min(time(&|draw, (list, keys)| shape_of(draw, list).and_then(|shape| keys.find(list, &shape)).is_some()));
+    }
+    println!("slot of a bind: by digest {:.0} ns, kept {:.0} ns", best[0], best[1]);
+}

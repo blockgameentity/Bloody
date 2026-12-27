@@ -100,6 +100,29 @@ fn rows(state: &str) {
     });
 }
 
+/// The clock and what a record hook costs by it, for both ways of `VICTORY_CRIT_TSC`.
+fn clocks() {
+    use victory_core::ab::live::{Live, set};
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    for on in [0, 1, 0, 1] {
+        set(Live::CritTsc, Some(on));
+        critpath::now_ns();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        per_call(&format!("now_ns, VICTORY_CRIT_TSC={on}"), || {
+            black_box(critpath::now_ns());
+        });
+        if critpath::on() {
+            per_call(&format!("hook + 4 parts, VICTORY_CRIT_TSC={on}"), || {
+                let _g = critpath::record_hook(FAM_RECORD_PIPELINE);
+                for part in [FAM_PIPELINE_BOOKS, FAM_PIPELINE_KEY, FAM_PIPELINE_STATE, FAM_PIPELINE_ROOTS] {
+                    critpath::record_part(black_box(part));
+                }
+            });
+        }
+    }
+    set(Live::CritTsc, None);
+}
+
 fn main() {
     if std::env::var_os("VICTORY_CRIT_PATH").is_none() {
         println!("--- floor");
@@ -109,6 +132,7 @@ fn main() {
         let ring = Ring::new(critpath::RING_EVENTS);
         let ev = Event::new(Kind::Wait, 1);
         per_call("ring push (64 B, no clock)", || ring.push(black_box(&ev)));
+        clocks();
         rows("off");
         // The switch is read once per process: the recorder-on rows run in a child.
         let path = std::env::temp_dir().join(format!("critpath-bench-{}.bin", std::process::id()));
@@ -121,6 +145,7 @@ fn main() {
     }
     assert!(critpath::on(), "the recorder starts");
     assert_eq!(critpath::hle_mode(), critpath::HleMode::All);
+    clocks();
     rows("on (writer thread running)");
     critpath::flush();
 }
