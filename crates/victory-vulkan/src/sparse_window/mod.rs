@@ -258,7 +258,7 @@ fn create(device: &Device) -> Option<Window> {
     let raw = device.device();
     // The pad is never bound: an access that starts in the window's last bytes ends in the buffer (`guard_flat::window_word`).
     // The slack is room to start the window on a 4 GiB boundary: the guard then tells its addresses by their high dword alone.
-    let (pad, slack) = crate::guard_form::window_room(size, device.extensions.sparse.max_buffer_size);
+    let (pad, slack) = crate::guard_form::window_room(size, device.extensions.sparse.max_sparse_buffer_bytes());
     let shared = device.compute_sharing_families();
     let mut info = vk::BufferCreateInfo::default()
         .size(size + pad + slack)

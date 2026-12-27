@@ -23,16 +23,19 @@ pub struct SparseCaps {
 }
 
 impl SparseCaps {
-    /// Default window cap: `min(512 GiB, max_buffer_size)` when `max_buffer_size > 0`.
+    /// Tightest non-zero limit between `maxBufferSize` and `sparseAddressSpaceSize` (0 if unknown).
+    pub fn max_sparse_buffer_bytes(self) -> u64 {
+        match (self.max_buffer_size, self.address_space_size) {
+            (0, a) => a,
+            (m, 0) => m,
+            (m, a) => m.min(a),
+        }
+    }
+
+    /// Default window cap: `min(desired, max_sparse_buffer_bytes())` when a limit is known.
     pub fn clamped_window_bytes(self, desired: u64) -> u64 {
-        let mut cap = desired;
-        if self.max_buffer_size > 0 {
-            cap = cap.min(self.max_buffer_size);
-        }
-        if self.address_space_size > 0 {
-            cap = cap.min(self.address_space_size);
-        }
-        cap
+        let limit = self.max_sparse_buffer_bytes();
+        if limit > 0 { desired.min(limit) } else { desired }
     }
 }
 
@@ -87,6 +90,36 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(small_as.clamped_window_bytes(512u64 << 30), 128u64 << 30);
+        assert_eq!(small_as.max_sparse_buffer_bytes(), 128u64 << 30);
+        assert_eq!(caps.max_sparse_buffer_bytes(), 256u64 << 30);
+        assert_eq!(
+            SparseCaps {
+                address_space_size: 512u64 << 30,
+                max_buffer_size: 1u64 << 40,
+                ..Default::default()
+            }
+            .max_sparse_buffer_bytes(),
+            512u64 << 30
+        );
+        assert_eq!(
+            SparseCaps {
+                address_space_size: 0,
+                max_buffer_size: 256u64 << 30,
+                ..Default::default()
+            }
+            .max_sparse_buffer_bytes(),
+            256u64 << 30
+        );
+        assert_eq!(
+            SparseCaps {
+                address_space_size: 128u64 << 30,
+                max_buffer_size: 0,
+                ..Default::default()
+            }
+            .max_sparse_buffer_bytes(),
+            128u64 << 30
+        );
+        assert_eq!(SparseCaps::default().max_sparse_buffer_bytes(), 0);
         assert_eq!(SparseCaps::default().clamped_window_bytes(512u64 << 30), 512u64 << 30);
     }
 }

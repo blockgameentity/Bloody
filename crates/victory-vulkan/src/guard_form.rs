@@ -87,6 +87,11 @@ fn sample(device: &Device) -> Result<Vec<(u64, u64)>, String> {
     out
 }
 
+/// `(clamped window size, tightest sparse buffer limit)` for `unfit`.
+fn window_spec(caps: crate::device::SparseCaps, wanted: u64) -> (u64, u64) {
+    (caps.clamped_window_bytes(wanted), caps.max_sparse_buffer_bytes())
+}
+
 /// Chooses the guard's form for `device`. Call it before the host's wave width is stated, which translation waits for.
 pub fn settle(device: &Device) {
     if flat() || !asked(std::env::var(SWITCH).ok().as_deref()) || !crate::command::pointer_check_enabled() {
@@ -95,9 +100,8 @@ pub fn settle(device: &Device) {
     if !device.extensions.buffer_device_address {
         return; // no table of either form: `sanitize::open` says so
     }
-    let caps = device.extensions.sparse;
     let window = crate::sparse_window::requested()
-        .then(|| (caps.clamped_window_bytes(crate::sparse_window::wanted_bytes()), caps.max_buffer_size));
+        .then(|| window_spec(device.extensions.sparse, crate::sparse_window::wanted_bytes()));
     let why = match sample(device) {
         Ok(seen) => unfit(&seen, window),
         Err(e) => Some(format!("no address to judge by: {e}")),
@@ -201,6 +205,38 @@ mod tests {
         assert!(!window_ok_with(true, 32 * GIB, 516 * GIB), "a window that starts inside the table");
         assert!(!window_ok_with(true, 0x5d_0001_0000, 516 * GIB));
         assert!(window_ok_with(false, 32 * GIB, 516 * GIB));
+    }
+
+    #[test]
+    fn sparse_address_space_size_caps_window_room_and_guard() {
+        let low = [(1 << 32, MIB)];
+        let tight_as = crate::device::SparseCaps {
+            address_space_size: 512 * GIB,
+            max_buffer_size: 1 << 40,
+            ..Default::default()
+        };
+        let (size, max) = window_spec(tight_as, 512 * GIB);
+        assert_eq!((size, max), (512 * GIB, 512 * GIB));
+        assert_eq!(window_room(size, max), (0, 0));
+        assert!(unfit(&low, Some((size, max))).is_some());
+
+        let no_slack_as = crate::device::SparseCaps {
+            address_space_size: 512 * GIB + victory_shader::emit::SPARSE_PAD_BYTES,
+            max_buffer_size: 1 << 40,
+            ..Default::default()
+        };
+        let (size, max) = window_spec(no_slack_as, 512 * GIB);
+        assert_eq!(window_room(size, max), (victory_shader::emit::SPARSE_PAD_BYTES, 0));
+        assert!(unfit(&low, Some((size, max))).is_some());
+
+        let roomy = crate::device::SparseCaps {
+            address_space_size: 1 << 40,
+            max_buffer_size: 1 << 40,
+            ..Default::default()
+        };
+        let (size, max) = window_spec(roomy, 512 * GIB);
+        assert_eq!(window_room(size, max), (victory_shader::emit::SPARSE_PAD_BYTES, 4 * GIB));
+        assert_eq!(unfit(&low, Some((size, max))), None);
     }
 
     #[test]
