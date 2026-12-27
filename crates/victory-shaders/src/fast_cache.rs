@@ -547,6 +547,11 @@ pub fn is_cached(hash: &str) -> bool {
     crate::packfile::contains(&dir, hash) || entry_path(&dir, hash).exists()
 }
 
+/// The size of the entry file of `hash`; 0 without one.
+pub fn entry_bytes(hash: &str) -> u64 {
+    spirv_cache_dir().and_then(|dir| std::fs::metadata(entry_path(&dir, hash)).ok()).map_or(0, |m| m.len())
+}
+
 /// Loads a cached SPIR-V entry by hex `hash`, if present and valid.
 /// Checks the O8 single `mmap` packfile (`shaders.pack`) first, falling back
 /// to per-file `<prefix>/<hash>.zst`.
