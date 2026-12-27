@@ -77,6 +77,44 @@ fn rust_eytz_batch(e: &EytzRanges, addrs: &[u64], out: &mut [u64]) {
     }
 }
 
+#[inline(never)]
+fn rust_bsearch_4way(f: &FlatRanges, addrs: &[u64], out: &mut [u64]) {
+    let n = f.bases.len();
+    if n <= 1 {
+        return;
+    }
+    let hi_bit = 63 - (n - 1).leading_zeros();
+    let step = 1usize << hi_bit;
+    let tail = n - step;
+    let b_tail = f.bases[tail];
+    let mut q = 0usize;
+    while q + 4 <= addrs.len() {
+        let (a0, a1, a2, a3) = (addrs[q], addrs[q + 1], addrs[q + 2], addrs[q + 3]);
+        let mut lo0 = if b_tail <= a0 { tail } else { 0 };
+        let mut lo1 = if b_tail <= a1 { tail } else { 0 };
+        let mut lo2 = if b_tail <= a2 { tail } else { 0 };
+        let mut lo3 = if b_tail <= a3 { tail } else { 0 };
+        let mut b = hi_bit;
+        while b > 0 {
+            b -= 1;
+            let s = 1usize << b;
+            lo0 += usize::from(f.bases[lo0 + s] <= a0) << b;
+            lo1 += usize::from(f.bases[lo1 + s] <= a1) << b;
+            lo2 += usize::from(f.bases[lo2 + s] <= a2) << b;
+            lo3 += usize::from(f.bases[lo3 + s] <= a3) << b;
+        }
+        let (b0, e0) = (f.bases[lo0], f.ends[lo0]);
+        let (b1, e1) = (f.bases[lo1], f.ends[lo1]);
+        let (b2, e2) = (f.bases[lo2], f.ends[lo2]);
+        let (b3, e3) = (f.bases[lo3], f.ends[lo3]);
+        out[q] = if a0 >= b0 && a0 < e0 { f.devs[lo0] + (a0 - b0) } else { RANGE_MISS };
+        out[q + 1] = if a1 >= b1 && a1 < e1 { f.devs[lo1] + (a1 - b1) } else { RANGE_MISS };
+        out[q + 2] = if a2 >= b2 && a2 < e2 { f.devs[lo2] + (a2 - b2) } else { RANGE_MISS };
+        out[q + 3] = if a3 >= b3 && a3 < e3 { f.devs[lo3] + (a3 - b3) } else { RANGE_MISS };
+        q += 4;
+    }
+}
+
 fn bench_fn<F: FnMut(&[u64], &mut [u64])>(
     queries: &[u64],
     batch: usize,
@@ -115,10 +153,10 @@ fn main() {
     println!("=== Blood vs Rust batch range-lookup (ns/lookup, best of {ROUNDS} x {TOTAL_QUERIES} random queries) ===");
     println!("Note: AoS = Vec<(u64,u64,u64)> (24 B/entry); SoA/Eytz = 3x Vec<u64> (24 B/entry, 8 bases/cacheline); BTreeMap ~48-64 B/entry\n");
     println!(
-        "{:>6} {:>5} | {:>9} {:>9} {:>9} {:>9} | {:>9} {:>9} | {:>10}",
-        "ranges", "batch", "BTreeMap", "Rust bs", "Rust pp", "Rust eytz", "Blood bs", "Blood eyz", "speedup"
+        "{:>6} {:>5} | {:>9} {:>9} {:>9} {:>9} {:>9} | {:>9} {:>9} | {:>10}",
+        "ranges", "batch", "BTreeMap", "Rust bs", "Rust bs4", "Rust pp", "Rust eytz", "Blood bs", "Blood eyz", "speedup"
     );
-    println!("{}", "-".repeat(98));
+    println!("{}", "-".repeat(109));
 
     for &n in &sizes {
         let mut aos = Vec::with_capacity(n);
@@ -146,6 +184,7 @@ fn main() {
         for &batch in &batches {
             let (bt_ns, c_bt) = bench_fn(&queries, batch, ROUNDS, &mut out, |q, o| rust_btreemap(&map, q, o));
             let (bs_ns, c_bs) = bench_fn(&queries, batch, ROUNDS, &mut out, |q, o| rust_binary_search_by(&aos, q, o));
+            let (b4_ns, c_b4) = bench_fn(&queries, batch, ROUNDS, &mut out, |q, o| rust_bsearch_4way(&flat, q, o));
             let (pp_ns, c_pp) = bench_fn(&queries, batch, ROUNDS, &mut out, |q, o| rust_partition_point(&aos, q, o));
             let (re_ns, c_re) = bench_fn(&queries, batch, ROUNDS, &mut out, |q, o| rust_eytz_batch(&eytz, q, o));
             let (bb_ns, c_bb) = bench_fn(&queries, batch, ROUNDS, &mut out, |q, o| {
@@ -155,14 +194,15 @@ fn main() {
                 black_box(eytz.lookup_batch(q, o));
             });
             assert_eq!(c_bt, c_bs);
+            assert_eq!(c_bs, c_b4);
             assert_eq!(c_bs, c_pp);
             assert_eq!(c_pp, c_re);
             assert_eq!(c_re, c_bb);
             assert_eq!(c_bb, c_be);
             let best_blood = bb_ns.min(be_ns);
             println!(
-                "{:>6} {:>5} | {:>8.2}n {:>8.2}n {:>8.2}n {:>8.2}n | {:>8.2}n {:>8.2}n | {:>4.2}x/pp {:>4.2}x/bt",
-                n, batch, bt_ns, bs_ns, pp_ns, re_ns, bb_ns, be_ns, pp_ns / best_blood, bt_ns / best_blood
+                "{:>6} {:>5} | {:>8.2}n {:>8.2}n {:>8.2}n {:>8.2}n {:>8.2}n | {:>8.2}n {:>8.2}n | {:>4.2}x/pp {:>4.2}x/bt",
+                n, batch, bt_ns, bs_ns, b4_ns, pp_ns, re_ns, bb_ns, be_ns, pp_ns / best_blood, bt_ns / best_blood
             );
         }
     }
