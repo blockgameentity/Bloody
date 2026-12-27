@@ -53,12 +53,13 @@ pub(crate) const DYNAMIC: u8 = 0x10;
 
 /// Default cap on distinct admitted masked twin variants (`0` = unlimited).
 ///
-/// 96 was full within a second of the first masked draw (w248: 41,581 binds
-/// capped against 25,397 masked), so every later cross-fade drew both LODs
-/// whole; w250 wanted 559 against 384 (5,759 capped). A twin costs about
-/// 2.5 MiB of driver memory (w248's footprint model: 1.4 MiB a library part,
-/// 1.1 MiB a link), so 640 is at most ~1.6 GiB.
-pub(crate) const DEFAULT_MAX_TWINS: usize = 640;
+/// 96 was full within a second (w248: 41,581 capped); 384 capped w250 (wanted
+/// 559); 640 capped 14/23 w400..w424 runs (wanted 716..814, peak 814 in w411,
+/// 2,663..10,706 binds capped). Meanwhile `warm_build`/`store_prefetch` already
+/// rewrites and holds ~820 twins at boot (w422: `rewritten=820`, mean live
+/// binary 114 KiB, store file 137 KiB, import 2.44 ms). 1024 gives headroom
+/// over peak demand; w248's pre-binary-store upper bound was ~2.5 MiB/twin.
+pub(crate) const DEFAULT_MAX_TWINS: usize = 1024;
 
 /// Binds that took a masked twin.
 static MASKED_BINDS: AtomicU64 = AtomicU64::new(0);
