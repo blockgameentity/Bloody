@@ -32,6 +32,7 @@ use super::Shader;
 
 pub(super) mod parts;
 pub mod precompile;
+pub(super) mod store_part;
 mod evict;
 pub(crate) use evict::counts as evict_counts;
 
@@ -250,6 +251,18 @@ fn translation(
         {
             translation.spirv = spirv;
         }
+    }
+    Some(translation)
+}
+
+/// The module of `ps`'s fragment part: its translation, masked for a quad twin and rewritten for the dual-source variant.
+fn fragment_translation(ps: &Shader, dual: bool) -> Option<victory_shaders::fast_cache::CachedSpirv> {
+    let mut translation = translation(ps, &[])?;
+    if let Some(spirv) = super::quad_mask::pixel(ps, &translation.spirv) {
+        translation.spirv = spirv;
+    }
+    if let Some(spirv) = dual.then(|| super::dual_source::pixel(ps.hash(), &translation.spirv)).flatten() {
+        translation.spirv = spirv;
     }
     Some(translation)
 }
@@ -499,16 +512,7 @@ fn gather(
     // The dual-source variant is another module (`super::dual_source`), so another part;
     // every other pixel shader keeps the plain hash as its key.
     let make_fragment = || part_for(mode, &FRAGMENT, fragment_key, || {
-        let mut translation = translation(ps, &[])?;
-        if let Some(spirv) = super::quad_mask::pixel(ps, &translation.spirv) {
-            translation.spirv = spirv;
-        }
-        if let Some(spirv) = dual
-            .then(|| super::dual_source::pixel(ps.hash(), &translation.spirv))
-            .flatten()
-        {
-            translation.spirv = spirv;
-        }
+        let translation = fragment_translation(ps, dual)?;
         made(
             "fragment-shader",
             ps.hash(),
