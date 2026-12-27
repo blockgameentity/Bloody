@@ -1,8 +1,10 @@
 //! IDA-style signatures over a title's memory.
 //!
-//! The scanning itself is [`aobscan`]'s: a signature and a mask, split across
-//! threads, `Pattern::scan` over a byte range. What lives here is the part
-//! that crate cannot do — a **signature file**, and the rules that make a
+//! The scanning itself is a kernel in Blood (`blood/kernels/probe_reduce.blood`, AVX2) that looks for the two rarest
+//! bytes of a signature at 128 places at once; `coolfindpattern` where the processor has no AVX2 or with
+//! `VICTORY_BLOOD_PROBE_REDUCE=0`. That crate misses a signature over 16 bytes with a wildcard at byte 16.
+//! What lives here is the part
+//! neither can do — a **signature file**, and the rules that make a
 //! signature safe to patch through:
 //!
 //! * a signature that matches twice is a mistake, not a choice: the offset
@@ -23,8 +25,10 @@
 //! of one title is not a fact about the console.
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use coolfindpattern::PatternSearcher;
+use victory_blood::probe_reduce::{self, Needle};
 
 use crate::button::Button;
 
@@ -80,6 +84,37 @@ pub enum PatternError {
     BadByte(String),
     #[error("a signature has to be at least 4 bytes long to mean anything, and `{0}` is {1}")]
     TooShort(String, usize),
+}
+
+/// How one scan looks: a kernel in Blood, or `coolfindpattern`.
+enum Search<'a> {
+    Blood(Needle, (usize, usize)),
+    Rust(&'a [Option<u8>]),
+}
+
+impl<'a> Search<'a> {
+    /// `range` is all that will be looked at, so that every thread looks for the same two bytes.
+    fn new(pattern: &'a [Option<u8>], range: &[u8]) -> Search<'a> {
+        static BLOOD: LazyLock<bool> = LazyLock::new(|| {
+            probe_reduce::supported()
+                && std::env::var_os("VICTORY_BLOOD_PROBE_REDUCE").is_none_or(|value| value != "0")
+        });
+        match Needle::new(pattern).filter(|_| *BLOOD) {
+            Some(needle) => {
+                let anchors = needle.anchors(range);
+                Search::Blood(needle, anchors)
+            }
+            None => Search::Rust(pattern),
+        }
+    }
+
+    /// Every offset in `slice` the pattern stands at.
+    fn offsets(&self, slice: &[u8]) -> Vec<usize> {
+        match self {
+            Search::Blood(needle, anchors) => needle.find_all_by(slice, *anchors),
+            Search::Rust(pattern) => PatternSearcher::new(slice, pattern).collect(),
+        }
+    }
 }
 
 impl Signature {
@@ -138,14 +173,14 @@ impl Signature {
 
     /// Every match in `range`, adjusted, sorted, without duplicates.
     ///
-    /// The search itself is `coolfindpattern`'s: a SIMD compare over the
+    /// Where it is `coolfindpattern` that searches: a SIMD compare over the
     /// pattern's first 16-byte chunk, then the rest. It reports every match
     /// including one at the final legal offset, and a range shorter than the
     /// pattern is an empty iterator rather than a panic — the two things
     /// `aobscan` got wrong.
     pub fn find_all(&self, range: &[u8]) -> Vec<u64> {
         let mut out = Vec::new();
-        for offset in PatternSearcher::new(range, &self.pattern) {
+        for offset in Search::new(&self.pattern, range).offsets(range) {
             let adjusted = offset as isize + self.adjust;
             if adjusted >= 0 {
                 out.push(adjusted as u64);
@@ -185,6 +220,7 @@ impl Signature {
                 (began, &range[began..ends])
             })
             .collect();
+        let search = &Search::new(&self.pattern, range);
         let mut found = Vec::new();
         std::thread::scope(|scope| {
             let handles: Vec<_> = windows
@@ -192,9 +228,7 @@ impl Signature {
                 .map(|(began, slice)| {
                     let began = *began;
                     scope.spawn(move || {
-                        PatternSearcher::new(slice, &self.pattern)
-                            .map(|offset| offset + began)
-                            .collect::<Vec<usize>>()
+                        search.offsets(slice).into_iter().map(|offset| offset + began).collect::<Vec<usize>>()
                     })
                 })
                 .collect();
@@ -507,5 +541,34 @@ pattern = 11 22
         let signatures = Signatures::load(Path::new("/nonexistent/signatures.txt"));
         assert!(signatures.is_empty());
         assert_eq!(signatures.complaints.len(), 1);
+    }
+
+    #[test]
+    /// Catches a kernel whose answer differs from the crate it stands in for. Short signatures only: see the next test.
+    fn the_kernel_finds_what_the_crate_finds() {
+        if !probe_reduce::supported() {
+            return;
+        }
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 27) as u8).collect();
+        for text in ["03 ?? 05 06", "00 00 00 00", "1F ?? ?? 02 ?? 1D", "FF FF FF FF", "0A 0B ?? ??"] {
+            let signature = Signature::parse(text, "", 0).expect("parses");
+            let rust = Search::Rust(&signature.pattern).offsets(&bytes);
+            let needle = Needle::new(&signature.pattern).expect("not only wildcards");
+            assert_eq!(needle.find_all(&bytes), rust, "{text}");
+        }
+    }
+
+    #[test]
+    /// `coolfindpattern` takes a wildcard at byte 16 for a zero it has to find, and misses the signature.
+    fn the_kernel_finds_a_long_signature_with_a_wildcard_at_byte_16() {
+        if !probe_reduce::supported() {
+            return;
+        }
+        let mut signature = Signature::parse(&"11 22 33 44 55 ".repeat(4), "", 0).expect("parses");
+        let needle: Vec<u8> = signature.pattern.iter().flatten().copied().collect();
+        signature.pattern[16] = None;
+        let bytes = with(&needle, 60, 200);
+        let kernel = Needle::new(&signature.pattern).expect("not only wildcards");
+        assert_eq!(kernel.find_all(&bytes), vec![60]);
     }
 }

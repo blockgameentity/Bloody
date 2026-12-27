@@ -1,6 +1,9 @@
 //! Kernels written in [Blood](https://blood-lang.org), beside the Rust ones
 //! they are measured against.
 
+#![feature(portable_simd)]
+
+pub mod probe_reduce;
 pub mod raw;
 pub mod range_scan;
 pub mod table_hash;

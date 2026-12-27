@@ -1,8 +1,8 @@
 //! What a signature scan costs, which decides whether a remapper can look for
 //! its patches at every start or has to defer them.
 //!
-//! `aobscan` splits the range across threads and uses the pattern's mask as a
-//! precomputed skip, so the numbers here are about memory bandwidth more than
+//! `Signature::find` splits the range across threads and stops at two rare bytes of a
+//! signature (`VICTORY_BLOOD_PROBE_REDUCE=0`: at its first), so the numbers here are about memory bandwidth more than
 //! about the algorithm: 64 MiB is walked in a couple of milliseconds, which is
 //! why a run scans for its signatures at start and nowhere else.
 //!
@@ -55,4 +55,20 @@ fn sixteen_signatures_over_64_mib(bencher: divan::Bencher) {
         }
         divan::black_box(found)
     });
+}
+
+/// Four signatures over a real image (`PROBE_IMAGE=<exe>`; nothing without it), where the first byte of a signature
+/// is common. The buffer above holds one value, so a search for a first byte never stops there.
+#[divan::bench]
+fn four_signatures_over_the_image(bencher: divan::Bencher) {
+    let Some(path) = std::env::var_os("PROBE_IMAGE") else { return };
+    let bytes = std::fs::read(path).expect("PROBE_IMAGE is readable");
+    let signatures = [
+        "48 8B 0D ?? ?? ?? ?? E8",
+        "48 89 5C 24 ?? 48 89 74 24 ?? 57 48 83 EC 20 48 8B F9 E8",
+        "00 00 00 F3 DE AD BE EF",
+        "E8 ?? ?? ?? ?? 84 C0 74 ?? 48 8B",
+    ]
+    .map(|text| Signature::parse(text, "", 0).expect("parses"));
+    bencher.bench_local(|| signatures.iter().filter(|signature| signature.find(&bytes) != Found::Missing).count());
 }
