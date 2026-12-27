@@ -26,6 +26,13 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_INTERP_F16").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `VICTORY_INTERP_F16_KEEP=0`: `v_interp_p2_f16` with `op_sel[3] == 0` clears `VDST[31:16]` (old).
+/// On by default: RDNA2 preserves the unwritten half in both `op_sel[3]` positions.
+pub(crate) fn keep_high() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INTERP_F16_KEEP").map_or(true, |v| v.trim() != "0"))
+}
+
 impl<'a> Emitter<'a> {
     /// One interpolation instruction.
     pub(crate) fn interp(&mut self, b: &mut Builder, inst: &Inst) -> Result<(), Error> {
@@ -73,13 +80,18 @@ impl<'a> Emitter<'a> {
         // sel_lo, `v_cvt_f32_f16`, packed ops) read halves. `attrN.c high` was
         // mapped to the attribute's second row by the tracer (`PsInput::row2`).
         // `VICTORY_INTERP_F16=0`: the old full f32 in vdst.
+        // `VICTORY_INTERP_F16_KEEP=0`: the old clear of `VDST[31:16]` when `op_sel[3] == 0`.
         if on()
             && let Fields::Valu(v) = &inst.fields
             && inst.name() == "v_interp_p2_f16"
         {
             let modified = self.output_modifier(b, scalar, v)?;
             let field = self.half_of_f32(b, modified);
-            let bits = self.finish_half_field(b, inst, v, dst, field)?;
+            let bits = if keep_high() {
+                self.finish_half_field_keep(b, inst, v, dst, field)?
+            } else {
+                self.finish_half_field(b, inst, v, dst, field)?
+            };
             self.store_i32(b, dst, bits);
             return Ok(());
         }

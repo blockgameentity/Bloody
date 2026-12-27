@@ -142,6 +142,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_POS_W",
         "VICTORY_QUAD_SWIZZLE",
         "VICTORY_ATOMIC_FOLD",
+        "VICTORY_INTERP_F16_KEEP",
     ] {
         assert!(fast.contains(v) && emit.contains(v), "{v} must key both lists");
     }
