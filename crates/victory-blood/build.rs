@@ -27,6 +27,7 @@ fn main() {
         "heap_scan.blood",
         "bitmap_scan.blood",
         "root_scan.blood",
+        "bcn_decode.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
