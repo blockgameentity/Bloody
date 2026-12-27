@@ -558,5 +558,8 @@ pub(crate) fn p99_exceeds_budget() -> bool {
 pub(crate) fn set_idle_priority() { crate::host_os::idle_priority() }
 
 #[cfg(test)]
+#[path = "async_make_hold_tests.rs"]
+mod hold_tests;
+#[cfg(test)]
 #[path = "async_make_tests.rs"]
 mod tests;
