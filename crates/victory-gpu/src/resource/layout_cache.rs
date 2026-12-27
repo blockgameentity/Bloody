@@ -1,7 +1,7 @@
 //! Sharded, fast-hashed cache for console texture layouts.
 //!
 //! `VICTORY_LAYOUT_CACHE=0` rebuilds on every call.
-//! `VICTORY_LAYOUT_CACHE_FAST=1` (off by default) replaces the single
+//! `VICTORY_LAYOUT_CACHE_FAST` (default on since 2026-12-27, `=0` = old) replaces the single
 //! `RwLock<HashMap<Key, Option<Arc<Texture>>>>` (SipHash-1-3, global `AtomicU64`
 //! hit/miss counters, and an `Arc::clone`+`drop` on every `.size` check) with
 //! 64 cache-line-aligned `RwLock<FxHashMap<Key, Option<(Arc<Texture>, u64)>>>`
@@ -69,7 +69,7 @@ fn fast_enabled() -> bool {
     }
     match FAST.load(Relaxed) {
         0 => {
-            let v = std::env::var("VICTORY_LAYOUT_CACHE_FAST").is_ok_and(|v| v.trim() == "1");
+            let v = std::env::var("VICTORY_LAYOUT_CACHE_FAST").map_or(true, |v| v.trim() != "0");
             FAST.store(if v { 2 } else { 1 }, Relaxed);
             v
         }
@@ -96,7 +96,8 @@ fn current_key(desc: &ResourceDesc) -> Key {
 fn shard_index(key: &Key) -> usize {
     let mut h = FxHasher::default();
     key.hash(&mut h);
-    (h.finish() as usize) & (SHARDS - 1)
+    // Not the low bits (the tables index by them) nor the top seven (their tags).
+    (h.finish() >> 40) as usize & (SHARDS - 1)
 }
 
 fn fast_cache() -> &'static FastCache {

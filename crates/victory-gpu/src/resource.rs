@@ -584,7 +584,7 @@ pub(crate) fn texture_mode(desc: &ResourceDesc) -> Option<(texture::Dimension, t
 ///
 /// Memoised per (description, console): the layout (mip chain, pattern tables,
 /// XOR configuration) was rebuilt by every caller, ~100k times in a 150 s load
-/// (`VICTORY_LAYOUT_CACHE=0` = rebuild each time; `VICTORY_LAYOUT_CACHE_FAST=1`
+/// (`VICTORY_LAYOUT_CACHE=0` = rebuild each time; `VICTORY_LAYOUT_CACHE_FAST`
 /// = sharded `FxHashMap` with sharded counters and size-only reads; counters
 /// `layout_cache.{hit,miss}`).
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
@@ -592,7 +592,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<textu
 }
 
 /// Byte size of [`texture_layout`], avoiding `Arc::clone` / `drop` and heap
-/// dereference when `VICTORY_LAYOUT_CACHE_FAST=1`.
+/// dereference under `VICTORY_LAYOUT_CACHE_FAST` (default on).
 pub(crate) fn texture_layout_size(desc: &ResourceDesc) -> Option<u64> {
     layout_cache::get_size(desc)
 }
