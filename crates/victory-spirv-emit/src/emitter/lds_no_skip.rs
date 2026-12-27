@@ -26,7 +26,7 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use victory_shader::gfx10::{Fields, Operand};
-use victory_shader::ir::{Inst, Program};
+use victory_shader::ir::{Exit, Inst, Program};
 use victory_shader::native::{HwStage, NativeProgram, StageIo};
 use victory_shader::structure::{self, Structured};
 
@@ -336,18 +336,54 @@ pub(super) fn retry(
     best
 }
 
-/// Whether block `b` ends in a forward mask skip over LDS accesses of different kinds, one a write.
-fn holds_phases(p: &Program, b: usize) -> bool {
-    let victory_shader::ir::Exit::Branch { taken, .. } = p.blocks[b].exit else { return false };
-    if !structure::mask_skip(p, b) {
-        return false;
+/// `VICTORY_LDS_TABLES` (keyed; on by default, `=0` = old): also [`retry`] a program that fills a table in a loop
+/// and has no lane read, and a skip to the end of a program that ends in the skipped body as well.
+/// `sr_denoising:CS_TemporalResolveAlpha` (5c4b1f49, 8x8x1): each lane writes entries `i` and `i + 64` of a 10x10
+/// table of pixels, then reads its neighbours'. Every half read what the other had not written yet.
+fn tables() -> bool {
+    std::env::var_os("VICTORY_LDS_TABLES").is_none_or(|v| v != "0")
+}
+
+/// Whether the skipped body writes LDS before it reads any, and reads some then. A body that starts with a read is a
+/// reduction only the lower half enters (`CS_Reduce*`, `32 > lane`) or a read and a write of different words
+/// (`CS_DrawBatch`): neither needs a barrier, and it would cost up to 29. One that never reads has no table.
+fn fills_first(p: &Program, b: usize) -> bool {
+    let kinds = skipped_kinds(p, b);
+    kinds.first().is_some_and(|k| *k != LdsAccess::Read) && kinds.contains(&LdsAccess::Read)
+}
+
+/// Whether a wave's test of `st` is one [`retry`] wants with [`tables`], in a program the exact plan does not take
+/// for a lane read of its own.
+pub(super) fn wants_exact(p: &Program, st: &Structured) -> bool {
+    enabled() && tables() && st.wave_skips.keys().any(|&b| fills_first(p, b))
+}
+
+/// Whether block `b` skips forward to a block that only ends the program, over a body that ends it too: both ways
+/// lead out, so the skip is a mask skip but for the second `s_endpgm`.
+fn skips_to_end(p: &Program, b: usize) -> bool {
+    let Exit::Branch { taken, .. } = p.blocks[b].exit else { return false };
+    let end = &p.blocks[taken];
+    p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+        && end.offset > p.blocks[b].offset
+        && matches!(end.exit, Exit::End)
+        && end.insts.iter().all(|i| matches!(i.name(), "s_endpgm" | "s_nop"))
+        && !p.blocks.iter().any(|k| matches!(k.exit, Exit::Indirect))
+}
+
+/// The kinds of the LDS accesses a forward mask skip at the end of block `b` jumps over, in code order.
+fn skipped_kinds(p: &Program, b: usize) -> Vec<LdsAccess> {
+    let Exit::Branch { taken, .. } = p.blocks[b].exit else { return Vec::new() };
+    if !structure::mask_skip(p, b) && !(tables() && skips_to_end(p, b)) {
+        return Vec::new();
     }
     let (from, to) = (p.blocks[b].offset, p.blocks[taken].offset);
-    let kinds: Vec<LdsAccess> = p
-        .blocks
-        .iter()
-        .filter(|k| k.offset > from && k.offset < to)
-        .flat_map(|k| k.insts.iter().filter_map(lds_access))
-        .collect();
+    let mut body: Vec<_> = p.blocks.iter().filter(|k| k.offset > from && k.offset < to).collect();
+    body.sort_by_key(|k| k.offset);
+    body.into_iter().flat_map(|k| k.insts.iter().filter_map(lds_access)).collect()
+}
+
+/// Whether block `b` ends in a forward mask skip over LDS accesses of different kinds, one a write.
+fn holds_phases(p: &Program, b: usize) -> bool {
+    let kinds = skipped_kinds(p, b);
     kinds.iter().any(|k| *k != LdsAccess::Read) && kinds.iter().any(|k| *k != kinds[0])
 }

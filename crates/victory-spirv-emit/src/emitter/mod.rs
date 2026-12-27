@@ -461,6 +461,8 @@ mod tests_lds_read_first;
 #[cfg(test)]
 mod tests_lds_no_skip;
 #[cfg(test)]
+mod tests_lds_tables;
+#[cfg(test)]
 mod tests_compute;
 #[cfg(test)]
 mod tests_diff;

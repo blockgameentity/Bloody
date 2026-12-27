@@ -32,14 +32,15 @@ use super::{lane_xchg::LaneXchg, wave};
 /// workgroup of 64 invocations on a host of narrower waves, reading across the
 /// halves somewhere.
 pub fn exact_wanted(program: &NativeProgram, ir: &Program) -> bool {
-    exact_for(program, ir, false)
+    exact_for(program, ir, false, false)
 }
 
 // A wave test introduced by fresh_scalars is itself a collective even if
 // there was no cross-lane instruction in the original IR. It only becomes
 // visible after structurisation. Keep the existing uniform-site proof and
 // restrict this extra case to a single, loop-free console wave.
-fn exact_for(program: &NativeProgram, ir: &Program, wave_test: bool) -> bool {
+// `phases`: a wave's test over LDS phases (`lds_no_skip::wants_exact`), loops or not.
+fn exact_for(program: &NativeProgram, ir: &Program, wave_test: bool, phases: bool) -> bool {
     if std::env::var("VICTORY_LANE_EXACT").is_ok_and(|v| v == "0")
         || matches!(
             std::env::var("VICTORY_LANE_XCHG").unwrap_or_default().as_str(),
@@ -61,7 +62,7 @@ fn exact_for(program: &NativeProgram, ir: &Program, wave_test: bool) -> bool {
         Default::default()
     };
     let size = cs.threads.iter().map(|t| (*t).max(1)).product::<u32>();
-    let shape = (wave_test && size == wave::CONSOLE_WAVE && loop_free(ir))
+    let shape = (wave_test && size == wave::CONSOLE_WAVE && (phases || loop_free(ir)))
         || size == wave::CONSOLE_WAVE && super::lds_no_skip::strict() && super::lds_barrier::tile_loop::shaped(ir)
         || group_size_ok(size) && ir.blocks.iter().any(|blk| {
             blk.insts.iter().any(|i| is_collective_kind(i) && !super::spill_lanes::reads_slot(i, &slots))
@@ -176,7 +177,7 @@ impl LaneXchg {
         _host_lanes: u32,
         off: bool,
     ) -> Self {
-        if off || !exact_for(program, ir, !st.wave_skips.is_empty()) {
+        if off || !exact_for(program, ir, !st.wave_skips.is_empty(), super::lds_no_skip::wants_exact(ir, st)) {
             return Self::default();
         }
         let n = ir.blocks.len();

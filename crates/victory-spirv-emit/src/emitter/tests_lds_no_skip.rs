@@ -177,9 +177,9 @@ fn a_uniform_branch_inside_a_divergent_arm_gets_no_barrier() {
 }
 
 #[test]
-fn a_loop_in_the_body_is_left_alone() {
+fn a_loop_in_the_body_is_left_to_the_tables_switch() {
     victory_shader::emit::set_host_max_wave(32);
-    let mut body = vec![0xBE84_0380]; // s_mov_b32 s4, 0
+    let mut body = vec![0x7E02_0280, 0x7E04_0280, 0xBE84_0380]; // v1 = v2 = s4 = 0
     body.extend(DS_WRITE_V1_V2);
     body.extend(DS_READ_V3_V1);
     body.extend([
@@ -188,7 +188,13 @@ fn a_loop_in_the_body_is_left_alone() {
         0xBF85_FFF9, // s_cbranch_scc1 -7 -> the write
     ]);
     let p = skipped(64, &body, [64, 1, 1]);
-    assert!(module(&p, true) == module(&p, false));
+    super::tests_lds_tables::with_tables("0", || assert!(module(&p, true) == module(&p, false)));
+    // With `VICTORY_LDS_TABLES` the loop's own phases are ordered: every lane runs its trips together.
+    let (_, mut notes) = sums(&p, true, 32);
+    // Not about registers nobody set.
+    notes.retain(|n| !n.starts_with("undefined"));
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(count(&module(&p, true), Op::ControlBarrier) > 0);
 }
 
 #[test]

@@ -190,6 +190,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       `2cb99cc6` (ptfx `CS_FarScatter_*`) spilled a mask with it under a narrow EXEC, read 0 back and lost every store of such a group.
     - `VICTORY_STALE_LANES=1` (2026-12-26, **off**, CPU-proved on a test program): a lane that skips an `s_cbranch_execz` region sees the words
       `v_writelane_b32` left there. No archive program is known to need it; 12 vehicle `CS_RaytracingResolve` programs change.
+    - `VICTORY_LDS_TABLES` (default on 2026-12-27, keyed, CPU-proved only, needs a warm; `=0` = old): a table each lane fills and its neighbours read behind one mask skip is ordered between the
+      two halves also where the program fills it in a loop or ends twice (`CS_TemporalResolve{Alpha,Water}`, `CS_EntityMaskEdgeFade`: five programs read entries the other half had not written). None is bound in w381 or w400.
+      `ARCHDIFF_LDS_OPEN=<hash>` (test `lds_open_runs`) runs a program half after half, either half first (`ARCHDIFF_UPPER_FIRST=1` elsewhere), and names the LDS words that race.
     - Five faults the console census found in bound compute programs (2026-12-26, all keyed, default on, `=0` = old, need a warm, CPU-proved only, GPU cost not measured):
       `VICTORY_LDS_READ_FIRST` (a barrier between LDS reads and a write after them: water `CS_Sweep`), `VICTORY_LDS_LOOP_BARRIERS` (LDS phases inside a loop every
       invocation runs together: water foam `b8f16acb`), `VICTORY_SDWA_SOURCES` (`v_mul_u32_u24`, `v_cmp_class_f32` ignored their SDWA selection: hair strands),

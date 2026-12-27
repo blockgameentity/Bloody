@@ -91,6 +91,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_UNSET_SGPR",
         "VICTORY_SDWA_SOURCES",
         "VICTORY_LDS_LOOP_BARRIERS",
+        "VICTORY_LDS_TABLES",
         "VICTORY_WAVE_REDUCE_SMALL",
         "VICTORY_BARRIER_CLOSED",
         "VICTORY_GVN_LATE",
