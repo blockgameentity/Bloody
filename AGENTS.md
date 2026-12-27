@@ -236,6 +236,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_IMAGE_ATOMIC64` (default on 2026-12-26, CPU-proved only, never loaded, needs a warm and `fragmentShaderPixelInterlock`; `=0` = old): the 64-bit
       `image_atomic_umax` of the glass prepass (nearest depth with normal and roughness, `6472fd7a`, `7636118b`; 683 pixel programs) is done under the interlock; it was skipped, so the
       alpha reflection tile list stayed empty and glass had no reflection. Read the indirect words of `12349d67` / `d3d87b4f` in a frame dump (were `[0,1,1]`). GPU cost not measured.
+      Its 14 bound programs are 0.15-0.23 ms a frame in all (w406), so it is not the cause of a slower frame.
+    - `VICTORY_ATOMIC64_TIGHT=1` (2026-12-27, **off**, keyed, CPU-proved only, needs a warm): the critical section of those programs is the atomics alone and
+      unordered, not the whole program in primitive order. Same instructions otherwise; the POPS programs keep the whole one. `emitter/interlock_tight.rs`.
     - `VICTORY_QUAD_KILL` (default on (`1`) since 2026-12-26, `=0` = old, keyed; w369b: hair and fence edges clean, w381 paired: +0.017 ms a frame over 154 programs, whole frame +0.0 %): an alpha-killed pixel runs on while its quad has a live one
       (`=1`, a quad vote at the kill) or to the export (`=all`), so implicit derivatives, texture levels and quad reads of its neighbours stay
       defined at cutout edges (hair, foliage, fences). Programs whose stores are not proved silent keep the old form. `docs/vodka-rules.md`.

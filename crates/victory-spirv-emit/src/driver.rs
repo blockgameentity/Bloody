@@ -473,6 +473,12 @@ fn assemble<'a>(
         |name| t.tick(name),
     );
     t.tick("inline");
+    // A POPS program needs the primitive order over the whole program.
+    let spirv = if interlock && crate::emitter::interlock_tight::on() && !crate::emitter::interlock::is_pops(program) {
+        crate::emitter::interlock_tight::tighten(spirv)
+    } else {
+        spirv
+    };
     // The interlock orders memory by rules of its own: such a program keeps the GLSL450 model.
     let spirv = if interlock { spirv } else { crate::vk_memory::apply(program, p, spirv) };
     (spirv, emitter)

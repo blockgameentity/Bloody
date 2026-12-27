@@ -354,6 +354,8 @@ const KEYED: &[&str] = &[
     "VICTORY_IMAGE_ATOMIC",
     // `0`: the 64-bit `image_atomic_umax` of pixel programs (glass prepass) is skipped, not run under the interlock (`image_atomic64`).
     "VICTORY_IMAGE_ATOMIC64",
+    // `1`: its critical section is the atomics alone, unordered, not the whole program (`interlock_tight`).
+    "VICTORY_ATOMIC64_TIGHT",
     "VICTORY_IMAGE_LOD",
 ];
 

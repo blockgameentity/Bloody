@@ -21,6 +21,27 @@ fn count_op(spirv: &[u8], wanted: u32) -> usize {
     n
 }
 
+/// Instructions from the first Begin that is not an empty pair to the last End, of all in function bodies; and
+/// whether the section is unordered (`VICTORY_ATOMIC64_TIGHT`).
+fn section(spirv: &[u8]) -> (usize, usize, bool) {
+    let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let (mut at, mut n, mut first, mut last, mut unordered, mut code) = (5, 0, None, 0, false, false);
+    while at < w.len() {
+        let len = ((w[at] >> 16) as usize).max(1);
+        match w[at] & 0xffff {
+            16 => unordered |= w[at + 2] == 5367,
+            54 => code = true,
+            5364 if w.get(at + len).is_none_or(|next| next & 0xffff != 5365) => first = first.or(Some(n)),
+            // The End of an empty pair is not the section's.
+            5365 if w[at - 1] != (1 << 16 | 5364) => last = n,
+            _ => {}
+        }
+        n += usize::from(code);
+        at += len;
+    }
+    (last.saturating_sub(first.unwrap_or(last)), n, unordered)
+}
+
 /// Returns and kills of the entry function; a kill in any other function is counted as 1000: no End precedes it.
 fn exits(spirv: &[u8]) -> usize {
     let w: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -147,13 +168,16 @@ fn main() {
                             std::fs::write(dir.join(format!("{hash}.spv")), &t.spirv).expect("write");
                         }
                         format!(
-                            "{hash} atomics={} words={} begin={} end={} exits={} image_read={}",
+                            "{hash} atomics={} words={} begin={} end={} exits={} image_read={} section={}/{} unordered={}",
                             kinds.len() - before,
                             t.spirv.len() / 4,
                             count_op(&t.spirv, 5364),
                             count_op(&t.spirv, 5365),
                             exits(&t.spirv),
-                            count_op(&t.spirv, 98)
+                            count_op(&t.spirv, 98),
+                            section(&t.spirv).0,
+                            section(&t.spirv).1,
+                            section(&t.spirv).2
                         )
                     }
                     Err(e) => format!("{hash} REFUSED {e}"),

@@ -37,6 +37,12 @@ pub(crate) fn wanted(program: &NativeProgram, ir: &victory_shader::ir::Program) 
     pops(program) || super::image_atomic64::wanted(program, ir)
 }
 
+/// Whether the console runs `program` primitive ordered.
+pub(crate) fn is_pops(program: &NativeProgram) -> bool {
+    matches!(&program.io, StageIo::Ps { db_shader_control, .. }
+        if program.stage == HwStage::Ps && victory_shader::interlock::is_pops(*db_shader_control))
+}
+
 fn pops(program: &NativeProgram) -> bool {
     let StageIo::Ps { db_shader_control, .. } = &program.io else {
         return false;
