@@ -68,7 +68,7 @@ fn uav_first_mip_with(view: &[u32], d1_on: bool) -> u32 {
 
 /// `VICTORY_VIEW_MIP_PLANE` (default on, `=0` = old: committed depth/stencil SRVs drop `MostDetailedMip`).
 fn plane_mip_on() -> bool {
-    static ON: std::sync::atomic::OnceLock<bool> = std::sync::atomic::OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_MIP_PLANE").is_none_or(|v| v != "0"))
 }
 
