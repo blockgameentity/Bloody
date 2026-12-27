@@ -27,6 +27,7 @@ impl Rig {
             DStorageFile {
                 file: tmp.reopen().expect("reopen"),
                 path: "async-test.bin".to_owned(),
+                direct: None,
             },
         );
         let entries = (0..statuses).map(|_| AtomicI32::new(S_OK)).collect();

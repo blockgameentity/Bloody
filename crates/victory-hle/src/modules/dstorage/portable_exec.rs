@@ -43,6 +43,8 @@ thread_local! {
     static DST_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Reusable per-worker source buffer for un-coalesced reads.
     static SRC_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Reusable per-worker 4 KiB-aligned buffer for `VICTORY_DSTORAGE_DIRECT=1` single reads.
+    static ALIGNED_SCRATCH: std::cell::RefCell<super::direct::AlignedBuf> = const { std::cell::RefCell::new(super::direct::AlignedBuf::new()) };
     /// Reusable per-worker intermediate buffer for chained zlib -> BCPack reads.
     static MID_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Per-worker read counter to throttle `trim_thread_soon` clock checks.
@@ -189,6 +191,20 @@ fn with_source<R>(
         // SAFETY: guest memory source holds `src_len` readable bytes.
         let slice = unsafe { std::slice::from_raw_parts(req.source.cast::<u8>(), src_len) };
         return f(slice);
+    }
+    if super::pipe::on_worker() && super::direct::enabled() && plausible_object(req.source) {
+        let dfile = file_of(req.source);
+        let tried = ALIGNED_SCRATCH.with(|cell| {
+            let mut abuf = cell.borrow_mut();
+            let res = super::direct::read_direct(dfile, req.offset, src_len, &mut abuf)
+                .map(|head| f(&abuf.as_slice()[head..head + src_len]));
+            abuf.shrink_if_large();
+            res
+        });
+        if let Some(res) = tried {
+            return res;
+        }
+        super::direct::note_fallback(src_len);
     }
     SRC_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
@@ -429,6 +445,34 @@ fn read_source(req: &Request, out: &mut [u8]) -> Result<(), i32> {
 /// 287 samples of workers waiting there); a fault of our own copy takes only the lock of its mapping.
 fn read_buffered(req: &Request, out: &mut [u8]) -> Result<(), i32> {
     const PIECE: usize = 256 << 10;
+    if super::direct::enabled() && plausible_object(req.source) {
+        let dfile = file_of(req.source);
+        return ALIGNED_SCRATCH.with(|cell| {
+            let mut abuf = cell.borrow_mut();
+            let mut offset = req.offset;
+            for part in out.chunks_mut(PIECE) {
+                if let Some(head) = super::direct::read_direct(dfile, offset, part.len(), &mut abuf) {
+                    part.copy_from_slice(&abuf.as_slice()[head..head + part.len()]);
+                } else {
+                    super::direct::note_fallback(part.len());
+                    SRC_SCRATCH.with(|scell| {
+                        let mut buf = scell.borrow_mut();
+                        if buf.len() < part.len() {
+                            buf.resize(part.len(), 0);
+                        }
+                        let res = read_source(&Request { offset, ..*req }, &mut buf[..part.len()]);
+                        if res.is_ok() {
+                            part.copy_from_slice(&buf[..part.len()]);
+                        }
+                        res
+                    })?;
+                }
+                offset += part.len() as u64;
+            }
+            abuf.shrink_if_large();
+            Ok(())
+        });
+    }
     SRC_SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
         let piece = PIECE.min(out.len());

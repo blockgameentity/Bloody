@@ -282,6 +282,7 @@ fn read_exact_at_vec_reads_exact_range_and_detects_eof() {
     let file = DStorageFile {
         file: tmp.reopen().expect("reopen"),
         path: "exact.bin".to_owned(),
+        direct: None,
     };
     let got = spans::read_exact_at_vec(&file, 1234, 4096).expect("read exact");
     assert_eq!(got, &payload[1234..1234 + 4096]);

@@ -34,7 +34,7 @@ impl Pack {
         tmp.write_all(&data).expect("write");
         let file = Instance::create(
             file_vtable(),
-            DStorageFile { file: tmp.reopen().expect("reopen"), path: "pipe-test.bin".to_owned() },
+            DStorageFile { file: tmp.reopen().expect("reopen"), path: "pipe-test.bin".to_owned(), direct: None },
         );
         Self { _tmp: tmp, file, chunks, data }
     }

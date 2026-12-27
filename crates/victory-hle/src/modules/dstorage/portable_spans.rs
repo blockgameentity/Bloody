@@ -11,16 +11,37 @@ use super::super::portable_reads::{Phase, lap};
 use super::super::queue::{DStorageFile, Request, plausible_object};
 use super::{MAX_TRANSFER, MEMORY_SOURCE, file_of, pool};
 
+/// Backing buffer for a coalesced span: plain heap `Vec` or 4 KiB-aligned `O_DIRECT` buffer.
+pub(in crate::modules::dstorage) enum SpanBuf {
+    Vec(Vec<u8>),
+    Aligned(super::super::direct::AlignedBuf),
+}
+
+impl SpanBuf {
+    pub(in crate::modules::dstorage) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Vec(v) => v.as_slice(),
+            Self::Aligned(b) => b.as_slice(),
+        }
+    }
+}
+
+/// A span buffer paired with the offset where the span's first byte starts inside it.
+pub(in crate::modules::dstorage) struct RawSpan {
+    pub(in crate::modules::dstorage) buf: Arc<SpanBuf>,
+    pub(in crate::modules::dstorage) head: usize,
+}
+
 /// Bytes of a file, read once for the reads that lie in them.
 pub(in crate::modules::dstorage) struct Prefetched {
-    pub(in crate::modules::dstorage) buf: Arc<Vec<u8>>,
+    pub(in crate::modules::dstorage) buf: Arc<SpanBuf>,
     pub(in crate::modules::dstorage) start: usize,
     pub(in crate::modules::dstorage) len: usize,
 }
 
 impl Prefetched {
     pub(super) fn slice(&self) -> &[u8] {
-        &self.buf[self.start..self.start + self.len]
+        &self.buf.as_slice()[self.start..self.start + self.len]
     }
 }
 
@@ -94,20 +115,29 @@ pub(in crate::modules::dstorage) fn plan(reads: &[Request]) -> Plan {
 }
 
 /// Reads one span's bytes; `None` when the file read failed (its reads are then made one by one).
-pub(in crate::modules::dstorage) fn read_span(span: &Span) -> Option<Arc<Vec<u8>>> {
+pub(in crate::modules::dstorage) fn read_span(span: &Span) -> Option<RawSpan> {
     let started = Instant::now();
     let file = file_of(span.file as *const c_void);
     let len = (span.end - span.start) as usize;
+    let use_direct = super::super::pipe::on_worker() && super::super::direct::enabled();
+    if use_direct {
+        let mut abuf = super::super::direct::AlignedBuf::new();
+        if let Some(head) = super::super::direct::read_direct(file, span.start, len, &mut abuf) {
+            lap(Phase::Read, started);
+            return Some(RawSpan { buf: Arc::new(SpanBuf::Aligned(abuf)), head });
+        }
+        super::super::direct::note_fallback(len);
+    }
     let buf = read_exact_at_vec(file, span.start, len).ok()?;
     lap(Phase::Read, started);
-    Some(Arc::new(buf))
+    Some(RawSpan { buf: Arc::new(SpanBuf::Vec(buf)), head: 0 })
 }
 
 /// The bytes of `item` inside its span's buffer.
-pub(in crate::modules::dstorage) fn part(span: &Span, item: &Item, buf: &Arc<Vec<u8>>) -> Prefetched {
+pub(in crate::modules::dstorage) fn part(span: &Span, item: &Item, raw: &RawSpan) -> Prefetched {
     Prefetched {
-        buf: Arc::clone(buf),
-        start: (item.start - span.start) as usize,
+        buf: Arc::clone(&raw.buf),
+        start: raw.head + (item.start - span.start) as usize,
         len: (item.end - item.start) as usize,
     }
 }
@@ -123,7 +153,7 @@ pub(super) fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
             advise_willneed(file_of(span.file as *const c_void), span.start, (span.end - span.start) as usize);
         }
     }
-    let bufs: Vec<Option<Arc<Vec<u8>>>> = match pool() {
+    let bufs: Vec<Option<RawSpan>> = match pool() {
         Some(pool) if spans.len() > 1 => pool.install(|| spans.par_iter().map(read_span).collect()),
         _ => spans.iter().map(read_span).collect(),
     };
@@ -138,7 +168,7 @@ pub(super) fn prefetch_coalesced(reads: &[Request]) -> Vec<Option<Prefetched>> {
 }
 
 /// Reads `len` bytes from `file` at `offset` without pre-zeroing the buffer on Linux.
-pub(super) fn read_exact_at_vec(file: &DStorageFile, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+pub(in crate::modules::dstorage) fn read_exact_at_vec(file: &DStorageFile, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
