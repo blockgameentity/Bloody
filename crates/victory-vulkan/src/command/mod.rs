@@ -76,6 +76,10 @@ pub fn guard_range_wanted() -> bool {
 pub mod ahead;
 pub(crate) mod attach_general;
 pub mod barrier_tight;
+#[cfg(test)]
+mod record_bench;
+#[cfg(test)]
+pub(crate) mod shapes;
 mod compute;
 mod dynamic;
 mod indirect;

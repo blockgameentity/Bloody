@@ -20,6 +20,10 @@ use crate::command::{Barrier, CommandBuffer};
 use crate::stream::Command;
 use crate::stream_opt::{PendingBarriers, WorkStages};
 
+mod noted;
+#[cfg(test)]
+mod pretend;
+
 /// A batch about to be recorded: its number, itself, and where it landed in the ring.
 type Placed<'p> = (usize, &'p Batch, (u64, bool));
 
@@ -124,6 +128,9 @@ pub struct Replay<'p> {
     ahead: Ahead,
     dedup: Cache,
     noted: usize,
+    /// `VICTORY_RECORD_LEAN`: hints are looked up in the list (`noted.rs`).
+    lean: bool,
+    hints: noted::Hints,
     share: bool,
     /// The drains the last [`Self::run`] recorded, one per clamp pass (`None`: none was needed).
     drains: SmallVec<[Option<Barrier>; 2]>,
@@ -150,6 +157,8 @@ impl<'p> Replay<'p> {
             ahead: Ahead::new(),
             dedup: Cache::new(),
             noted: 0,
+            lean: crate::record_lean::enabled(),
+            hints: noted::Hints::default(),
             share: switches::share(),
             drains: SmallVec::new(),
         }
@@ -159,25 +168,6 @@ impl<'p> Replay<'p> {
     pub(crate) fn enter(&mut self, steps: &[crate::title_barrier::entry::Step]) {
         if self.scope_enabled && !self.plan.batches.is_empty() {
             self.ahead.enter(steps);
-        }
-    }
-
-    /// Notes the commands before `upto` as work (once each), for the scoped drain and dedup cache.
-    #[inline]
-    pub fn note_work_upto(&mut self, commands: &[Command], upto: usize) {
-        if (!self.scope_enabled && !self.dedup_enabled) || self.plan.batches.is_empty() {
-            return;
-        }
-        let end = upto.min(commands.len());
-        while self.noted < end {
-            let cmd = &commands[self.noted];
-            if self.scope_enabled && crate::bisect::enabled(cmd, self.noted) {
-                self.ahead.work(cmd);
-            }
-            if self.dedup_enabled {
-                self.dedup.note_work(cmd);
-            }
-            self.noted += 1;
         }
     }
 
@@ -592,39 +582,5 @@ impl<'p> Replay<'p> {
             },
             _ => return None,
         })
-    }
-}
-
-#[cfg(test)]
-impl<'p> Replay<'p> {
-    /// [`Self::new`] with the switches given.
-    pub(crate) fn with(plan: &'p Plan, share: bool, once: bool, ranges: bool) -> Self {
-        Replay { share, ahead: Ahead::with(once, ranges), scope_enabled: true, ..Replay::new(plan) }
-    }
-
-    /// [`Self::run`] without a device: the passes it would record, each its drain and its batches.
-    pub(crate) fn pretend(&mut self, index: usize, wrapped: bool) -> Vec<(Option<Barrier>, Vec<usize>)> {
-        self.drains.clear();
-        let plan = self.plan;
-        let placed: Vec<Placed<'p>> = plan.batches_at(index).map(|(b, batch)| (b, batch, (0, wrapped))).collect();
-        let step = if self.share { placed.len() } else { 1 };
-        let mut out = Vec::new();
-        for pass in placed.chunks(step.max(1)) {
-            let pre = self.drain(pass, WorkStages::ALL);
-            self.drains.push(pre);
-            out.push((pre, pass.iter().map(|p| p.0).collect()));
-        }
-        out
-    }
-
-    /// Whether the last title memory barrier covers the clamp's read.
-    pub(super) fn covered(&self) -> bool {
-        self.covered
-    }
-
-    /// Pretends batch `b` was recorded at ring offset `base` of `ring`.
-    pub(super) fn assume(&mut self, b: usize, base: u64, ring: vk::Buffer) {
-        self.bases[b] = Some(base);
-        self.ring = ring;
     }
 }

@@ -127,6 +127,19 @@ impl Ahead {
 
     /// A command was recorded.
     pub fn work(&mut self, command: &Command) {
+        let hint = match command {
+            Command::DispatchHint(h) => {
+                self.hint = Some(h.clone());
+                None
+            }
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => self.hint.take(),
+            _ => None,
+        };
+        self.work_hinted(command, hint.as_ref());
+    }
+
+    /// [`Self::work`] with the hint in front of a dispatch given (hints themselves say nothing here).
+    pub(super) fn work_hinted(&mut self, command: &Command, hint: Option<&DispatchHint>) {
         if !self.ranges {
             return self.fallback_work(command);
         }
@@ -138,9 +151,8 @@ impl Ahead {
             Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } => {
                 self.gfx_pipeline = pipeline.as_raw();
             }
-            Command::DispatchHint(h) => self.hint = Some(h.clone()),
+            Command::DispatchHint(_) => {}
             Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
-                let hint = self.hint.take();
                 if null_skip::enabled() && self.null.compute() {
                     return;
                 }
@@ -151,9 +163,9 @@ impl Ahead {
                     self.last_cs_write = (self.pipeline, w);
                     w
                 };
-                match hint.as_ref().map(|h| &h.writes) {
+                match hint.map(|h| &h.writes) {
                     Some(WriteSet::Known(_) | WriteSet::Heap(_) | WriteSet::Deep(_)) => {
-                        self.ranged.note(may, hint.as_ref());
+                        self.ranged.note(may, hint);
                     }
                     _ if may => {
                         self.since.work(command);

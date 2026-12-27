@@ -204,6 +204,23 @@ impl Cache {
     }
 
     fn note_work_inner(&mut self, command: &Command, oracle: Option<&dyn Fn(u64) -> bool>) {
+        let hint = match command {
+            Command::DispatchHint(h) => {
+                self.hint = Some(h.clone());
+                None
+            }
+            Command::BeginConditional { .. } | Command::EndConditional => {
+                self.hint = None;
+                None
+            }
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. } => self.hint.take(),
+            _ => None,
+        };
+        self.note_hinted(command, hint.as_ref(), oracle);
+    }
+
+    /// [`Self::note_work`] with the hint in front of a dispatch given (one a conditional edge does not part from it).
+    pub(super) fn note_hinted(&mut self, command: &Command, h: Option<&DispatchHint>, oracle: Option<&dyn Fn(u64) -> bool>) {
         self.null.note(command);
         match command {
             Command::BindPipeline { point: vk::PipelineBindPoint::COMPUTE, pipeline, .. } => {
@@ -212,19 +229,16 @@ impl Cache {
             Command::BindPipeline { point: vk::PipelineBindPoint::GRAPHICS, pipeline, .. } => {
                 self.gfx_pipeline = pipeline.as_raw();
             }
-            Command::DispatchHint(h) => self.hint = Some(h.clone()),
+            Command::DispatchHint(_) => {}
             Command::BeginConditional { .. } => {
                 self.in_conditional = true;
                 self.clear();
-                self.hint = None;
             }
             Command::EndConditional => {
                 self.in_conditional = false;
                 self.clear();
-                self.hint = None;
             }
             Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
-                let h = self.hint.take();
                 if self.through_null && self.skip_null && self.null.compute() {
                     return;
                 }
@@ -246,7 +260,7 @@ impl Cache {
                 if !may {
                     return;
                 }
-                match h.as_ref().map(|h| &h.writes) {
+                match h.map(|h| &h.writes) {
                     Some(WriteSet::Known(ranges) | WriteSet::Deep(ranges)) => {
                         self.entries.retain(|e| {
                             let Some(rec) = e.record else { return false };

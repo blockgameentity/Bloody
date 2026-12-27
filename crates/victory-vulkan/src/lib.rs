@@ -174,6 +174,7 @@ mod resource_tests;
 mod sanitize_tests;
 #[cfg(test)]
 mod stream_opt_tests;
+mod record_lean;
 #[cfg(test)]
 mod stream_plan_cost;
 #[cfg(test)]

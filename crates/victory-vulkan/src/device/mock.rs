@@ -10,6 +10,9 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 
 use super::{Device, queue};
+#[path = "mock_quiet.rs"]
+mod quiet;
+pub(crate) use quiet::quiet;
 use crate::command::{MultiDraw, MultiDrawIndexed};
 use crate::device::{Extensions, create::ngx, device_cache::DeviceCache};
 
@@ -45,6 +48,9 @@ unsafe fn list<T: std::fmt::Debug>(p: *const T, n: u32) -> String {
 macro_rules! plain {
     ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
         $(unsafe extern "system" fn $name(cb: vk::CommandBuffer, $($arg: $ty),*) {
+            if quiet::on() {
+                return;
+            }
             #[allow(unused_mut)]
             let mut line = stringify!($name).to_owned();
             $(line += &format!(" {:?}", $arg);)*
@@ -99,6 +105,9 @@ mod stubs {
     }
 
     unsafe extern "system" fn barrier2(cb: vk::CommandBuffer, d: *const vk::DependencyInfo<'_>) {
+        if quiet::on() {
+            return;
+        }
         // SAFETY: the recorder's own structure, its lists as long as it says.
         let line = unsafe {
             let d = &*d;
@@ -114,6 +123,9 @@ mod stubs {
     }
 
     unsafe extern "system" fn begin_rendering(cb: vk::CommandBuffer, r: *const vk::RenderingInfo<'_>) {
+        if quiet::on() {
+            return;
+        }
         let one = |a: *const vk::RenderingAttachmentInfo<'_>| {
             // SAFETY: null or one attachment. The clear value is a union: its words.
             unsafe { a.as_ref() }.map(|a| {
@@ -129,6 +141,9 @@ mod stubs {
 
     // As `command::indirect` declares them.
     unsafe extern "system" fn multi(cb: vk::CommandBuffer, n: u32, d: *const MultiDraw, instances: u32, first: u32, _: u32) {
+        if quiet::on() {
+            return;
+        }
         log(cb, format!("multi draw {} {instances} {first}", unsafe { list(d, n) }));
     }
 
@@ -141,22 +156,37 @@ mod stubs {
         _: u32,
         _: *const i32,
     ) {
+        if quiet::on() {
+            return;
+        }
         log(cb, format!("multi draw indexed {} {instances} {first}", unsafe { list(d, n) }));
     }
 
     unsafe extern "system" fn viewport(cb: vk::CommandBuffer, first: u32, n: u32, v: *const vk::Viewport) {
+        if quiet::on() {
+            return;
+        }
         log(cb, format!("vkCmdSetViewport {first} {}", unsafe { list(v, n) }));
     }
 
     unsafe extern "system" fn scissor(cb: vk::CommandBuffer, first: u32, n: u32, v: *const vk::Rect2D) {
+        if quiet::on() {
+            return;
+        }
         log(cb, format!("vkCmdSetScissor {first} {}", unsafe { list(v, n) }));
     }
 
     unsafe extern "system" fn blend(cb: vk::CommandBuffer, v: *const f32) {
+        if quiet::on() {
+            return;
+        }
         log(cb, format!("vkCmdSetBlendConstants {}", unsafe { list(v, 4) }));
     }
 
     unsafe extern "system" fn push(cb: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, at: u32, size: u32, v: *const u8) {
+        if quiet::on() {
+            return;
+        }
         log(cb, format!("vkCmdPushConstants {layout:?} {stages:?} {at} {}", unsafe { list(v, size) }));
     }
 
@@ -171,11 +201,17 @@ mod stubs {
         offsets: u32,
         at: *const u32,
     ) {
+        if quiet::on() {
+            return;
+        }
         let (sets, at) = unsafe { (list(sets, n), list(at, offsets)) };
         log(cb, format!("vkCmdBindDescriptorSets {point:?} {layout:?} {first} {sets} {at}"));
     }
 
     unsafe extern "system" fn copy_buffer(cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, n: u32, r: *const vk::BufferCopy) {
+        if quiet::on() {
+            return;
+        }
         log(cb, format!("vkCmdCopyBuffer {src:?} {dst:?} {}", unsafe { list(r, n) }));
     }
 
@@ -187,6 +223,9 @@ mod stubs {
         n: u32,
         r: *const vk::ImageSubresourceRange,
     ) {
+        if quiet::on() {
+            return;
+        }
         let (color, r) = unsafe { ((*color).uint32, list(r, n)) };
         log(cb, format!("vkCmdClearColorImage {image:?} {layout:?} {color:?} {r}"));
     }
@@ -205,20 +244,32 @@ mod stubs {
     }
 
     unsafe extern "system" fn begin_conditional(cb: vk::CommandBuffer, b: *const vk::ConditionalRenderingBeginInfoEXT<'_>) {
+        if quiet::on() {
+            return;
+        }
         log(cb, format!("vkCmdBeginConditionalRenderingEXT {:?}", unsafe { *b }));
     }
 
     unsafe extern "system" fn begin(cb: vk::CommandBuffer, i: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result {
+        if quiet::on() {
+            return vk::Result::SUCCESS;
+        }
         log(cb, format!("vkBeginCommandBuffer {:?}", unsafe { (*i).flags }));
         vk::Result::SUCCESS
     }
 
     unsafe extern "system" fn end(cb: vk::CommandBuffer) -> vk::Result {
+        if quiet::on() {
+            return vk::Result::SUCCESS;
+        }
         log(cb, "vkEndCommandBuffer".to_owned());
         vk::Result::SUCCESS
     }
 
     unsafe extern "system" fn reset(cb: vk::CommandBuffer, _: vk::CommandBufferResetFlags) -> vk::Result {
+        if quiet::on() {
+            return vk::Result::SUCCESS;
+        }
         LOGS.lock().get_or_insert_default().remove(&cb.as_raw());
         vk::Result::SUCCESS
     }

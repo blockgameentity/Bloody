@@ -682,6 +682,10 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
 - **The scene is GPU-bound (w288):** a hook cut of 2 ms on the critical path moved into the GPU wait. `docs/status/dead-dispatch-2026-12-25.md`.
 - **`VICTORY_RECORD_INPLACE=1` (2026-12-27, off, runtime, no warm, never loaded; flippable with `--ab-switches`):** a parallel recording keeps the longest list on `xqueue-release` and wakes `vk-record` only for
   other lists of 64+ commands. Same calls a buffer (mock test). Read `exec_phase.record` and `record_inplace.*`. `docs/status/record-inplace-2026-12-27.md`.
+- **`VICTORY_RECORD_LEAN=1` (2026-12-27, off, runtime, no warm, CPU-proved only, never loaded):** the replay of a list asks the indirect clamp's plan through a flat index, not a hash map, starts the barrier ledger
+  from a constant and stops at the first stage column that fits, and reads dispatch hints in place. Same `vkCmd*` calls (random lists on the mock device). Mock bench, our own CPU a command: about -9 to -14 % (dispatch and
+  pass lists). The driver's part and the clamp passes are not in that figure; the live gain is unknown and likely small. Read `exec_phase.record`. `exec_phase.pre_submit` already holds `pre_urgent`, `pre_sparse` and `pre_seam`: do not
+  add them up; in `ab-rt-cpu` it was mostly waiting. Bench: `RECORD_THREADS=1 scripts/shell cargo nextest run --release -p victory-vulkan --run-ignored only the_cost_of_a_recorded_command --no-capture`. `record_lean.rs`.
 - **Async compute with real work (w266, 2026-12-25): 6.5-10 % slower at the same scene, and it lost the device (Xid 13/109/31). Off; do not rerun
   before the fault and the label-wait cycle are explained.** `docs/status/w259-w264-scene-aligned-2026-12-25.md`.
   **Explained since (2026-12-27, CPU only, not loaded):** the fault is most likely the memory freed by its last owner (`86b9a0d93`); the hold

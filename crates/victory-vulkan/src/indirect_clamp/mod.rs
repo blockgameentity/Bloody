@@ -47,9 +47,11 @@ pub mod gpu;
 mod log;
 mod emit;
 mod hoist;
+mod index;
 mod null_skip;
 mod one_dim;
 mod pipelines;
+mod plan;
 pub mod precise;
 mod replay;
 pub mod scope;
@@ -86,6 +88,7 @@ mod tests_dedup;
 mod tests_deep;
 
 pub use log::fields;
+pub use plan::{Plan, Redirect};
 pub use null_skip::enabled as skip_null_enabled;
 pub use switches::through_null as through_null_enabled;
 pub use one_dim::clamp_record;
@@ -285,65 +288,6 @@ pub struct Batch {
     pub records: Option<Vec<precise::Record>>,
 }
 
-/// Where one command's arguments went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Redirect {
-    pub batch: usize,
-    /// Index of the owning [`Group`] inside [`Batch::groups`].
-    pub group: usize,
-    /// Ring offset of its first record, relative to the batch.
-    pub dst: u64,
-    /// Ring offset of its clamped count word, relative to the batch.
-    pub count_dst: Option<u64>,
-}
-
-/// Where the batches go and which commands they redirect.
-#[derive(Debug, Default)]
-pub struct Plan {
-    pub batches: Vec<Batch>,
-    at: Map<usize, Vec<usize>>,
-    redirects: Map<usize, Redirect>,
-    /// Indirect commands left without a batch because their pipeline bind is null ([`null_skip`]).
-    pub skipped_null: u32,
-    /// Indirect dispatches that share a batch with one on the other side of a barrier or pass edge.
-    pub joined: u32,
-    /// Clamp passes not needed because a writer's deep table slots were proved ([`precise::Writers::spared`]).
-    pub deep_spared: u32,
-    /// Extra anchor merges enabled by `VICTORY_CLAMP_PRE_TIGHT=1`.
-    pub tight_merged: u32,
-}
-
-impl Plan {
-    /// The first batch to record in front of command `index`.
-    #[inline]
-    pub fn batch_at(&self, index: usize) -> Option<(usize, &Batch)> {
-        if self.batches.is_empty() {
-            return None;
-        }
-        let b = *self.at.get(&index)?.first()?;
-        Some((b, &self.batches[b]))
-    }
-
-    /// Every batch to record in front of command `index`, in order.
-    pub fn batches_at(&self, index: usize) -> impl Iterator<Item = (usize, &Batch)> {
-        self.at.get(&index).into_iter().flatten().map(|&b| (b, &self.batches[b]))
-    }
-
-    /// The redirect of command `index`.
-    #[inline]
-    pub fn redirect(&self, index: usize) -> Option<Redirect> {
-        if self.batches.is_empty() {
-            return None;
-        }
-        self.redirects.get(&index).copied()
-    }
-
-    /// Whether the plan has nothing in it.
-    pub fn is_empty(&self) -> bool {
-        self.batches.is_empty()
-    }
-}
-
 struct Item {
     index: usize,
     src: vk::Buffer,
@@ -434,6 +378,7 @@ pub(crate) fn plan_joined(commands: &[Command], mode: Barriers, may_write: &dyn 
     if rules.join && switches::merge() && switches::share() {
         hoist::merge(&mut plan, commands, mode, may_write, rules.through_null);
     }
+    plan.finish(commands.len());
     plan
 }
 

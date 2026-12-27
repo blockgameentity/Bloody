@@ -105,6 +105,25 @@ pub(crate) enum Verdict {
     Narrow(Barrier),
 }
 
+/// Work that has reached the column `i` and is available there.
+const fn reached(i: u32) -> u64 {
+    1 << i | 1 << (i + AVAIL)
+}
+
+/// What a list starts with: work of every producer that nothing orders, and unknown work at every stage.
+const START: [Epoch; VIRTUAL as usize + COLS] = {
+    let mut out = [Epoch { producer: 0, state: 0 }; VIRTUAL as usize + COLS];
+    let mut i = 0;
+    while i < out.len() {
+        out[i].producer = i as u8;
+        if i >= VIRTUAL as usize {
+            out[i].state = reached(i as u32 - VIRTUAL as u32);
+        }
+        i += 1;
+    }
+    out
+};
+
 /// Epochs kept per producer before the two oldest are merged.
 const MAX_EPOCHS: usize = 4;
 
@@ -113,6 +132,8 @@ const MAX_EPOCHS: usize = 4;
 #[derive(Clone, Debug)]
 pub(crate) struct Ledger {
     on: bool,
+    /// `VICTORY_RECORD_LEAN`: the same answers with less work.
+    lean: bool,
     epochs: SmallVec<[Epoch; 64]>,
     batch: SmallVec<[Pending; 8]>,
     /// The batch holds, or the driver was given, something not followed.
@@ -124,8 +145,11 @@ pub(crate) struct Ledger {
 
 impl Ledger {
     pub fn new(on: bool) -> Self {
-        let mut l = Ledger { on, epochs: SmallVec::new(), batch: SmallVec::new(), unknown: 0, fresh: 0, lowering: Lowering::default() };
-        if on {
+        let lean = crate::record_lean::enabled();
+        let mut l = Ledger { on, lean, epochs: SmallVec::new(), batch: SmallVec::new(), unknown: 0, fresh: 0, lowering: Lowering::default() };
+        if on && lean {
+            l.epochs = SmallVec::from_slice(&START);
+        } else if on {
             l.epochs.extend((0..VIRTUAL).map(|producer| Epoch { producer, state: 0 }));
             l.forget(ALL_COLS);
         }
@@ -154,12 +178,22 @@ impl Ledger {
     }
 
     /// Any work may have reached the stages `cols` (and only them, so far as anyone knows).
-    fn forget(&mut self, cols: u16) {
+    fn forget(&mut self, mut cols: u16) {
+        if self.lean {
+            // The epochs are there, one a column, anywhere in the list: one walk finds them all.
+            for e in self.epochs.iter_mut().filter(|e| e.producer >= VIRTUAL) {
+                let i = u32::from(e.producer - VIRTUAL);
+                if cols & 1 << i != 0 {
+                    e.state = reached(i);
+                    cols &= !(1 << i);
+                }
+            }
+        }
         for i in 0..COLS {
             if cols & (1 << i) == 0 {
                 continue;
             }
-            let (producer, state) = (VIRTUAL + i as u8, 1u64 << i | 1u64 << (i as u32 + AVAIL));
+            let (producer, state) = (VIRTUAL + i as u8, reached(i as u32));
             match self.epochs.iter_mut().find(|e| e.producer == producer) {
                 Some(e) => e.state = state,
                 None => self.epochs.push(Epoch { producer, state }),
@@ -463,7 +497,13 @@ impl Ledger {
                 continue;
             }
             let class = [CS, XFER, PIPE | PRE, OTHER].into_iter().filter(|c| src & c != 0).fold(0, |a, c| a | c);
-            let pick = (0..COLS as u32).map(|i| 1u16 << i).filter(|c| d.src & c != 0 && ok(src | c)).min_by_key(|c| c & class == 0);
+            let fits = |c: &u16| d.src & c != 0 && ok(src | c);
+            let all = (0..COLS as u32).map(|i| 1u16 << i);
+            let pick = if self.lean {
+                all.clone().filter(|c| c & class != 0).find(fits).or_else(|| all.filter(|c| c & class == 0).find(fits))
+            } else {
+                all.filter(fits).min_by_key(|c| c & class == 0)
+            };
             match pick {
                 Some(c) => src |= c,
                 None => return Verdict::Keep,
@@ -503,6 +543,12 @@ impl Ledger {
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.epochs.len()
+    }
+
+    /// Every epoch in order (tests: two ledgers in the same state).
+    #[cfg(test)]
+    pub fn state(&self) -> Vec<(u8, u64)> {
+        self.epochs.iter().map(|e| (e.producer, e.state)).collect()
     }
 }
 

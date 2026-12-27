@@ -227,7 +227,7 @@ impl Ring {
 
     /// The command buffer at `slot`.
     #[cfg(test)]
-    pub(super) fn raw(&self, slot: usize) -> vk::CommandBuffer {
+    pub(crate) fn raw(&self, slot: usize) -> vk::CommandBuffer {
         self.slots[slot].buffer
     }
 
