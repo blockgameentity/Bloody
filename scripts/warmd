@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/warmd [--loop|--wait MIN] [--dry] [--bin PATH] [--jobs N] -- keep the hot pipeline set built for
+# scripts/warmd [--loop|--wait MIN] [--parts S] [--dry] [--bin PATH] [--jobs N] -- keep the hot pipeline set built for
 # the current binary, at nice 19, never more than ~10 GB. Started by hand (no unit, no cron).
 #
 # One pass:
@@ -19,6 +19,10 @@
 #      OOM-killed at the first checkpoint, 10 finished. Inside, the warm sizes its compile workers again from
 #      the cgroup headroom it measures once the caches are open, keeping one cache copy free for a
 #      checkpoint save (`warm-up      N compile workers of M asked: ...`, victory_gpu::pipeline::warm_memory).
+#   6. only with --parts S: programs no load has bound yet are prepared for S seconds, family by family (`translate --warm-parts
+#      <book>`: translation and pipeline-library part, no guessed pipelines), once the book is up to date. The next call goes on.
+#      Not with a translation switch set, and a GPU run ends it for good. A failure is only logged. Bounds of the disk:
+#      VICTORY_WARM_PARTS_MAX_MIB (2048, all builds together), VICTORY_WARM_PARTS_MIN_FREE_GIB (40).
 # --wait MIN: a pass that would skip, or that a GPU run stopped, waits and starts again instead; the waits (not the
 #      warming) may take MIN minutes in all, then exit 75: the caches are NOT up to date. `scripts/load --warm` uses it:
 #      w325 went on after "skip: a GPU run holds gpu.lock" (exit 0) with a cache nobody had warmed.
@@ -86,16 +90,18 @@ canon_merge_lines() { # <book> [run files...] -> prints new canonical lines to a
 }
 [ "${1:-}" = --fit ] && { fit_jobs "$2" "$(numfmt --from=iec "$3")" "$(numfmt --from=iec "$4")" "$job_mib"; exit 0; }
 [ "${1:-}" = --canon-merge ] && { shift; canon_merge_lines "$@"; exit 0; }
-loop=0; dry=0; wait_min=
+loop=0; dry=0; wait_min=; parts=0
 while [ $# -gt 0 ]; do
     case $1 in
         --loop) loop=1 ;;
         --wait) wait_min=${2:-}; shift
             [[ $wait_min =~ ^[0-9]{1,4}$ ]] || { echo "warmd: --wait '$wait_min' is not a whole number of minutes" >&2; exit 2; } ;;
+        --parts) parts=${2:-}; shift
+            [[ $parts =~ ^[1-9][0-9]{0,4}$ ]] || { echo "warmd: --parts '$parts' is not a whole number of seconds" >&2; exit 2; } ;;
         --dry) dry=1 ;;
         --bin) bin=$2; shift ;;
         --jobs) jobs=$2; shift ;;
-        *) echo "usage: scripts/warmd [--loop|--wait MIN] [--dry] [--bin PATH] [--jobs N]" >&2; exit 2 ;;
+        *) echo "usage: scripts/warmd [--loop|--wait MIN] [--parts S] [--dry] [--bin PATH] [--jobs N]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -121,12 +127,19 @@ headroom_ok() {
 
 gpu_free() { ( exec 7>"$lockdir/gpu.lock"; flock -n 7 ); }
 
+# The hot-pipelines.txt of every run of every worktree.
+book_files() {
+    local r
+    for r in $(git -C "$here" worktree list --porcelain | awk '/^worktree /{print $2"/target/loop"}'); do
+        [ -d "$r" ] && fd -t f -d 2 '^hot-pipelines.txt$' "$r" 2>/dev/null
+    done
+    return 0
+}
+
 merge_book() {
-    local roots files add
-    roots=$(git -C "$here" worktree list --porcelain | awk '/^worktree /{print $2"/target/loop"}')
+    local files add
     # newest run dirs first, so the order a recent load needed them in comes first
-    files=$(for r in $roots; do fd -t f -d 2 '^hot-pipelines.txt$' "$r" 2>/dev/null; done |
-        xargs -r ls -t 2>/dev/null | head -n "$runs")
+    files=$(book_files | xargs -r ls -t 2>/dev/null | head -n "$runs")
     touch "$book"
     add=$(mktemp)
     # shellcheck disable=SC2086
@@ -146,6 +159,38 @@ check_blocked() {
     blocked=
     gpu_free || { blocked="a GPU run holds $lockdir/gpu.lock"; return; }
     headroom_ok || blocked="heavy slice has less than $need free"
+}
+
+# `victory translate` with these arguments in the heavy slice; a GPU run ends it and sets `blocked`.
+warm_run() { # <cap> <compile jobs> <args...>
+    local cap=$1 use=$2; shift 2
+    ( HEAVY_EXCLUSIVE=$([ "${WARMD_EXCLUSIVE:-1}" = 1 ] && echo 1) HEAVY_JOB_MAX=$cap HEAVY_NEED=$need VICTORY_CONFIG=$cfg \
+        VICTORY_WARM_GIANT_PARALLEL=${WARMD_GIANTS:-28} VICTORY_GIANT_RAMP_MIB=${WARMD_RAMP_MIB:-768} VICTORY_GIANT_COMPUTE_MIN_FREE_MIB=${WARMD_MIN_FREE_MIB:-3072} VICTORY_WARM_PIPELINE_JOBS=$use VICTORY_WARM_JOB_MIB=$job_mib VICTORY_WARM_CHECKPOINT_S=300 VICTORY_TERM_FLUSH_MS=30000 \
+        VICTORY_HOST_MAX_WAVE=32 VICTORY_HOST_WAVE=32 \
+        "$here/scripts/heavy" nice -n 19 "$here/scripts/shell" "$bin" translate "$@" \
+        $([ -f "$rpf" ] && echo "$rpf") ) &
+    local pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if ! gpu_free; then
+            log "a GPU run took the lock: stopping the warm (resumes from its last checkpoint)"
+            pkill -TERM -P "$pid"; kill -TERM "$pid" 2>/dev/null; wait "$pid"
+            blocked="a GPU run stopped the warm"; return 0
+        fi
+        sleep 5
+    done
+    wait "$pid"
+}
+
+# Step 6. Reads `keyed` of the pass.
+parts_step() {
+    [ "$parts" != 0 ] || return 0
+    [ "${VICTORY_PIPELINE_STORE:-cache}" = binary ] || { log "parts: not done: needs VICTORY_PIPELINE_STORE=binary"; return 0; }
+    [ -z "$keyed" ] || { log "parts: not done beside a translation switch ($keyed)"; return 0; }
+    [ "$dry" = 1 ] && { log "dry: would run translate --warm-parts for $parts s"; return 0; }
+    book_files >"$cache/warm-parts-runs.txt"
+    log "parts: programs no load has bound, for $parts s"
+    VICTORY_WARM_PARTS_S=$parts warm_run "$max" "$jobs" --warm-parts "$book" --warm-parts-runs "$cache/warm-parts-runs.txt" --jobs "$jobs" || log "parts: exited $? (the book is warm all the same)"
+    blocked=
 }
 
 # Leaves `blocked` set when the warm did not run to its end for another job's sake (exit status 0 as ever).
@@ -168,7 +213,7 @@ pass() {
     # fold's size cap and subgroup fold which compute pipelines get a folded sibling, the last one the device's features.
     keyed=$(for v in VICTORY_QUAD_MASK_DYNAMIC VICTORY_WG_FOLD VICTORY_WG_FOLD_MAX_KIB VICTORY_WG_FOLD_SUBGROUP VICTORY_DRAW_STATS $("$bin" translate --key-vars 2>/dev/null | rg -o "^VICTORY_[A-Z0-9_]+$"); do [ -n "${!v:-}" ] && printf "%s=%s;" "$v" "${!v}"; done)
     sig="$tid $sv ${VICTORY_PIPELINE_STORE:-cache} $(md5sum <"$book" | cut -c1-16)${keyed:+ $keyed}"
-    if [ "$(cat "$state" 2>/dev/null)" = "$sig" ]; then log "up to date ($n pipelines, translator $tid)"; return 0; fi
+    if [ "$(cat "$state" 2>/dev/null)" = "$sig" ]; then log "up to date ($n pipelines, translator $tid)"; parts_step; return 0; fi
     rg -o '[0-9a-f]{16}' "$book" | sort -u >"$cache/warmd-hashes.txt"
     local pdir=${VICTORY_PIPELINE_CACHE_DIR:-$cache/vulkan-pipelines} cbytes use
     cbytes=$(stat -c %s "$pdir/pipeline.cache" "$pdir/compute/pipeline.cache" 2>/dev/null | awk '{s+=$1} END {print s+0}')
@@ -177,30 +222,19 @@ pass() {
     local tjobs=${WARMD_TRANSLATE_JOBS:-$(nproc)}
     log "warming $n pipelines, $(wc -l <"$cache/warmd-hashes.txt") shaders, translator $tid, translate jobs $tjobs, compile jobs $use (asked $jobs; $((cbytes >> 20)) MiB of pipeline caches, $job_mib MiB a job), cap $max"
     [ "$dry" = 1 ] && { log "dry: would run translate --warm"; return 0; }
-    ( HEAVY_EXCLUSIVE=$([ "${WARMD_EXCLUSIVE:-1}" = 1 ] && echo 1) HEAVY_JOB_MAX=$max HEAVY_NEED=$need VICTORY_CONFIG=$cfg \
-        VICTORY_WARM_GIANT_PARALLEL=${WARMD_GIANTS:-28} VICTORY_GIANT_RAMP_MIB=${WARMD_RAMP_MIB:-768} VICTORY_GIANT_COMPUTE_MIN_FREE_MIB=${WARMD_MIN_FREE_MIB:-3072} VICTORY_WARM_PIPELINE_JOBS=$use VICTORY_WARM_JOB_MIB=$job_mib VICTORY_WARM_CHECKPOINT_S=300 VICTORY_TERM_FLUSH_MS=30000 \
-        VICTORY_HOST_MAX_WAVE=32 VICTORY_HOST_WAVE=32 \
-        "$here/scripts/heavy" nice -n 19 "$here/scripts/shell" "$bin" translate \
-        --warm "$cache/warmd-hashes.txt" --jobs "$tjobs" --warm-pipelines "$book" \
-        $([ -f "$rpf" ] && echo "$rpf") ) &
-    local pid=$! rc
-    while kill -0 "$pid" 2>/dev/null; do
-        if ! gpu_free; then
-            log "a GPU run took the lock: stopping the warm (resumes from its last checkpoint)"
-            pkill -TERM -P "$pid"; kill -TERM "$pid" 2>/dev/null; wait "$pid"
-            blocked="a GPU run stopped the warm"; return 0
-        fi
-        sleep 5
-    done
-    wait "$pid"; rc=$?
+    local rc
+    warm_run "$max" "$use" --warm "$cache/warmd-hashes.txt" --jobs "$tjobs" --warm-pipelines "$book"; rc=$?
+    [ -z "$blocked" ] || return 0
     # A signal: the driver's compiler probably crashed on one of these (`warm_build.rs` keeps the list).
     if [ "$rc" -gt 128 ]; then
         local inflight
         inflight=$(fd -t f --changed-within 1h '^warm-inflight.txt$' "$pdir" -X ls -t | head -1)
         awk '{k=substr($0,3)} /^\+/{o[k]=1} /^-/{delete o[k]} END{for(k in o)print "warmd: was compiling " k}' "${inflight:-/dev/null}"
     fi
-    [ "$rc" = 0 ] && echo "$sig" >"$state" && log "pass done" || log "warm exited $rc (state not updated)"
-    return "$rc"
+    [ "$rc" = 0 ] || { log "warm exited $rc (state not updated)"; return "$rc"; }
+    echo "$sig" >"$state" && log "pass done"
+    parts_step
+    return 0
 }
 
 # Passes until one was not blocked. Every round waits at least one step, so the budget runs out in the end.
