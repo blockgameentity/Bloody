@@ -964,6 +964,7 @@ impl Stream {
                     }
                     reopen_pending = last_begin;
                 }
+                clamp.note_post_satisfied(&narrowed);
                 pending.push_slice(commands, &narrowed, coalesce);
                 continue;
             }
@@ -994,7 +995,7 @@ impl Stream {
                     t.mark(commands.raw(), crate::mark_kinds::CLAMP);
                 }
                 let ran = clamp.run(commands, command_index, dirty, Some((&mut pending, coalesce)));
-                ledger.clamp(clamp.drains(), clamp.shares());
+                ledger.clamp_with_post(clamp.drains(), clamp.shares(), !clamp.lazy_post_enabled());
                 if ran {
                     // The batch bound its own compute pipeline and push
                     // constants: put the title's back.
@@ -1039,6 +1040,13 @@ impl Stream {
                 }
                 if kinds && !pending.is_empty() && let Some(t) = timing.as_deref_mut() {
                     t.mark(commands.raw(), crate::mark_kinds::BARRIER);
+                }
+                if redirected.is_some()
+                    && clamp.take_lazy_post(!pending.is_empty())
+                {
+                    pending.push_slice(commands, &[crate::indirect_clamp::POST], coalesce);
+                    crate::barrier_census::clamp_post();
+                    ledger.issued(&crate::indirect_clamp::POST);
                 }
                 if !commands.pass_is_open()
                     && let Some(b) = indirect_exact.before_work(command, redirected.is_some(), &mut ledger)
@@ -1230,6 +1238,7 @@ impl Stream {
                             },
                         );
                         indirect_exact.note_emitted_barriers(&narrowed);
+                        clamp.note_post_satisfied(&narrowed);
                         if !narrowed.is_empty() {
                             if front.is_empty() {
                                 let close = crate::title_barrier::empty_close_order(command);
@@ -1248,6 +1257,11 @@ impl Stream {
                     indirect_exact.before_pass(&self.commands, command_index, &early, false, &mut ledger)
                 {
                     crate::stream_opt::coalesce_one(&mut front, b);
+                }
+                if clamp.take_lazy_post(!front.is_empty() || !pending.is_empty()) {
+                    crate::stream_opt::coalesce_one(&mut front, crate::indirect_clamp::POST);
+                    crate::barrier_census::clamp_post();
+                    ledger.issued(&crate::indirect_clamp::POST);
                 }
                 if let Some(batch_idx) = early_clamp {
                     early_clamps.push(batch_idx);
@@ -1270,7 +1284,13 @@ impl Stream {
                         if let Some(batch_idx) = early_clamp
                             && clamp.run(commands, batch_idx, dirty, None)
                         {
-                            ledger.clamp(clamp.drains(), false);
+                            ledger.clamp_with_post(clamp.drains(), false, !clamp.lazy_post_enabled());
+                            if clamp.take_lazy_post(false) {
+                                commands.barrier(&[crate::indirect_clamp::POST]);
+                                crate::barrier_census::clamp_post();
+                                ledger.issued(&crate::indirect_clamp::POST);
+                                ledger.flush();
+                            }
                             for again in last_cbind.into_iter().chain(last_cpush.iter().copied()) {
                                 again.record_with_desc_state(commands, &mut desc_state)?;
                             }
@@ -1321,6 +1341,11 @@ impl Stream {
                 has_draw_in_pass = false;
                 skipped_clears.clear();
                 skip_cursor = 0;
+                if clamp.take_lazy_post(!pending.is_empty()) {
+                    pending.push_slice(commands, &[crate::indirect_clamp::POST], coalesce);
+                    crate::barrier_census::clamp_post();
+                    ledger.issued(&crate::indirect_clamp::POST);
+                }
                 if let Some(b) =
                     indirect_exact.before_pass(&self.commands, command_index, &[], false, &mut ledger)
                 {
@@ -1351,6 +1376,11 @@ impl Stream {
                 && let Some(begin) = reopen_pending.take()
             {
                 flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
+                if clamp.take_lazy_post(!pending.is_empty()) {
+                    pending.push_slice(commands, &[crate::indirect_clamp::POST], coalesce);
+                    crate::barrier_census::clamp_post();
+                    ledger.issued(&crate::indirect_clamp::POST);
+                }
                 if let Some(b) = indirect_exact.before_pass(
                     &self.commands,
                     command_index,
@@ -1529,6 +1559,7 @@ impl Stream {
         if !run.is_empty() {
             flush_copies(commands, &mut run, &mut pending, &mut dirty, &mut domains, &mut ledger, &mut clamp);
         }
+        clamp.finish_lazy_post();
         if let Some(b) = indirect_exact.at_end() {
             pending.push_slice(commands, &[b], coalesce);
         }

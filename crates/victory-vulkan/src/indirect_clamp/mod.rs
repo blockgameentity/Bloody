@@ -44,6 +44,7 @@ mod big_table_shader;
 mod dedup;
 pub mod draw;
 pub mod gpu;
+mod lazy_post;
 mod log;
 mod emit;
 mod hoist;

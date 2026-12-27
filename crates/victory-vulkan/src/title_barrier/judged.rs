@@ -75,6 +75,11 @@ impl Ledger {
     /// come after the read is ordered by whatever orders the *consumer* of the records, which runs
     /// later and behind [`POST`], and the ring is only written again behind a drain of everything.
     pub fn clamp(&mut self, drains: &[Option<Barrier>], shared: bool) {
+        self.clamp_with_post(drains, shared, true);
+    }
+
+    /// Like [`Self::clamp`], optionally deferring `POST` (`VICTORY_CLAMP_LAZY_POST=1`).
+    pub fn clamp_with_post(&mut self, drains: &[Option<Barrier>], shared: bool, emit_post: bool) {
         for pre in drains {
             if !shared {
                 self.flush();
@@ -83,9 +88,11 @@ impl Ledger {
                 self.issued(pre);
             }
             self.flush();
-            self.issued(&POST);
-            if !shared {
-                self.flush();
+            if emit_post {
+                self.issued(&POST);
+                if !shared {
+                    self.flush();
+                }
             }
         }
     }

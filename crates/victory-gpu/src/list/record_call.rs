@@ -200,12 +200,25 @@ pub(super) fn execute_indirect(
     }
     let count_span = match counter {
         Some(addr) => {
-            let Some(span) = crate::resource::device_span_for(addr, 4) else {
-                return false;
+            let reused = if super::roots::ei_flush_fast_enabled()
+                && !crate::phys::vram_tiles::coherent::observing()
+            {
+                super::roots::reuse_count_span(address, needed, args, addr)
+            } else {
+                None
             };
-            if span.1 % 4 != 0 || span.2 < 4 {
-                return false;
-            }
+            let span = match reused {
+                Some(s) => s,
+                None => {
+                    let Some(span) = crate::resource::device_span_for(addr, 4) else {
+                        return false;
+                    };
+                    if span.1 % 4 != 0 || span.2 < 4 {
+                        return false;
+                    }
+                    span
+                }
+            };
             Some(span)
         }
         None => None,

@@ -93,4 +93,13 @@ pub(crate) fn pre_tight() -> bool {
     read_off(&ON, "VICTORY_CLAMP_PRE_TIGHT")
 }
 
+/// `VICTORY_CLAMP_LAZY_POST`: defer the clamp's `POST` barrier (`COMPUTE -> DRAW_INDIRECT`)
+/// until a redirected indirect consumer or render-pass open, coalescing consecutive clamp passes,
+/// eliding `POST` when subsumed by a title barrier, and merging it into pass-open barriers
+/// (default off, `=1` enables).
+pub(crate) fn lazy_post() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    read_off(&ON, "VICTORY_CLAMP_LAZY_POST")
+}
+
 

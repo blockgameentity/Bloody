@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[path = "trace_pending.rs"]
-mod trace_pending;
+pub(super) mod trace_pending;
 #[path = "trace_once.rs"]
 mod trace_once;
 #[path = "trace_tables.rs"]
@@ -97,6 +97,15 @@ pub(crate) fn covers() -> bool {
 }
 
 pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
+    after_flush_with(id, compute, published, None);
+}
+
+pub(super) fn after_flush_with(
+    id: usize,
+    compute: bool,
+    published: bool,
+    snap: Option<super::ei_flush_fast::FlushSnapshot<'_>>,
+) {
     let Some(filter) = config() else { return };
     let (hash, compiled) = if filter.watched {
         if !counters::armed() {
@@ -115,13 +124,21 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
     if !unsettled {
         crate::list::stamp_late::settle(crate::list::stamp_late::Why::Trace);
     }
-    let w = which(compute);
-    let Some((roots, mask, offset, recording)) = with_list(id, |lists| {
-        lists
-            .get(&id)
-            .map(|e| (super::collect_roots_masked(&e.roots[w], e.addr_mask[w]), e.table_mask[w], e.meta.offset(w), e.meta.history.recording()))
-    }) else {
-        return;
+    let owned_roots;
+    let (roots, mask, offset, recording): (&[(u32, u64)], u64, Option<u32>, u64) = match snap {
+        Some(s) => (s.roots, s.mask, Some(s.offset), s.recording),
+        None => {
+            let w = which(compute);
+            let Some((r, m, off, rec)) = with_list(id, |lists| {
+                lists
+                    .get(&id)
+                    .map(|e| (super::collect_roots_masked(&e.roots[w], e.addr_mask[w]), e.table_mask[w], e.meta.offset(w), e.meta.history.recording()))
+            }) else {
+                return;
+            };
+            owned_roots = r;
+            (&owned_roots, m, off, rec)
+        }
     };
     let slice = offset.map(super::carry::slice_at);
     // One snapshot for all slots: a range watched from now on asks for lists recorded later (`counters::LOOK_MS`).
@@ -132,7 +149,7 @@ pub(super) fn after_flush(id: usize, compute: bool, published: bool) {
     let once = (unsettled && slice.is_some()).then_some(recording);
     let by_table = filter.watched && once.is_none() && trace_tables::enabled();
     trace_pending::gather(slice, |new| {
-        for (root, base) in roots {
+        for &(root, base) in roots {
             if base < 0x10000 {
                 continue;
             }

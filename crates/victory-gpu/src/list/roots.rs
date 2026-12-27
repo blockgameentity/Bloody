@@ -24,7 +24,9 @@ use super::table_cache;
 use super::stamp_stall::{self, Phase};
 
 mod bind_lazy;
+mod ei_flush_fast;
 mod last_constants;
+pub(super) use ei_flush_fast::{enabled as ei_flush_fast_enabled, reuse_count_span};
 pub(crate) mod owed;
 pub(crate) mod sampler_heap;
 mod store;
@@ -252,11 +254,7 @@ pub(crate) fn publish() -> u32 {
 /// was written and should be bound (also when a placed sampler heap moved), or `None` when the previously bound slice
 /// is still current.
 pub(crate) fn flush_if_dirty(list: super::This, compute: bool) -> Option<u32> {
-    let (result, _) = flush_inner(list, compute, true);
-    if compute {
-        scratch_audit::after_flush(list as usize);
-    }
-    stamp_trace::after_flush(list as usize, compute, result.is_some());
+    let (result, _) = flush_inner(list, compute, true, true);
     result
 }
 
@@ -289,7 +287,7 @@ fn cached(id: usize, w: usize, pay: bool) -> Option<(u32, u64, sampler_heap::Pub
 /// (`owed`); a pipeline bind's publish passes `false`: the tables it still names are about to be set again.
 ///
 /// Returns `(published, current_offset)` so [`ensure_published`] avoids a second shard lock when clean.
-fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Option<u32>) {
+fn flush_inner(list: super::This, compute: bool, pay: bool, run_hooks: bool) -> (Option<u32>, Option<u32>) {
     super::heap_roots::flush_urgent_ready();
     let id = list as usize;
     let w = which(compute);
@@ -298,12 +296,18 @@ fn flush_inner(list: super::This, compute: bool, pay: bool) -> (Option<u32>, Opt
         && !samplers.moved()
     {
         super::ei_phase::mark(super::ei_phase::Phase::FlushLists);
+        if run_hooks {
+            if compute {
+                scratch_audit::after_flush(id);
+            }
+            stamp_trace::after_flush(id, compute, false);
+        }
         return (None, Some(offset));
     }
-    flush_slow(id, compute, w, pay)
+    flush_slow(id, compute, w, pay, run_hooks)
 }
 
-fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Option<u32>) {
+fn flush_slow(id: usize, compute: bool, w: usize, pay: bool, run_hooks: bool) -> (Option<u32>, Option<u32>) {
     enum MetaRef {
         SameAsLast,
         Fresh(Arc<ListMeta>),
@@ -316,6 +320,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
             consts: ConstantSnapshot,
             table_mask: u64,
             sync_last: bool,
+            recording: u64,
             meta: MetaRef,
         },
     }
@@ -345,6 +350,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
                 roots_buf.write(entry.roots[w]);
             }
             let consts = snapshot_constants(&entry.constants[w], &entry.roots[w]);
+            let recording = entry.meta.history.recording();
             let meta = LAST_LIST.with(|last| {
                 let guard = last.borrow();
                 match guard.as_ref() {
@@ -358,6 +364,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
                 consts,
                 table_mask: entry.table_mask[w],
                 sync_last,
+                recording,
                 meta,
             }
         } else {
@@ -372,18 +379,30 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
         Action::Clean(last_heap, samplers, offset) => {
             let samplers_moved = samplers.moved();
             if !samplers_moved && !super::heap_roots::needs_publish(last_heap) {
+                if run_hooks {
+                    if compute {
+                        scratch_audit::after_flush(id);
+                    }
+                    stamp_trace::after_flush(id, compute, false);
+                }
                 return (None, offset);
             }
             let heap_word = super::heap_roots::word();
             let cur_heap = heap_word.map_or(0, |(_, dev)| dev);
             if !samplers_moved && cur_heap == last_heap {
+                if run_hooks {
+                    if compute {
+                        scratch_audit::after_flush(id);
+                    }
+                    stamp_trace::after_flush(id, compute, false);
+                }
                 return (None, offset);
             }
             // The base address of the bindless heap or of a placed sampler heap changed: republish.
             let needs_full_roots = victory_vulkan::desc_heap::asked_once()
                 || crate::frame_dump::active()
                 || super::table_mirror::active();
-            let (addrs, has_roots, consts, table_mask, meta) = with_list(id, |lists| {
+            let (addrs, has_roots, consts, table_mask, recording, meta) = with_list(id, |lists| {
                 let Some(entry) = lists.get(&id).filter(|e| !e.pristine) else {
                     if needs_full_roots {
                         roots_buf.write([Root::None; SLOTS]);
@@ -393,6 +412,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
                         needs_full_roots,
                         ConstantSnapshot::new(),
                         0,
+                        0,
                         None,
                     );
                 };
@@ -401,7 +421,7 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
                     roots_buf.write(entry.roots[w]);
                 }
                 let consts = snapshot_constants(&entry.constants[w], &entry.roots[w]);
-                (addrs, needs_full_roots, consts, entry.table_mask[w], Some(Arc::clone(&entry.meta)))
+                (addrs, needs_full_roots, consts, entry.table_mask[w], entry.meta.history.recording(), Some(Arc::clone(&entry.meta)))
             });
             // SAFETY: `roots_buf` was written above iff `has_roots` is true.
             let roots = has_roots.then(|| unsafe { roots_buf.assume_init_ref() });
@@ -416,9 +436,18 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
                 Some(heap_word),
                 meta,
             );
+            if run_hooks {
+                if compute {
+                    scratch_audit::after_flush(id);
+                }
+                let snap = (ei_flush_fast::enabled() && recording != 0).then_some(
+                    ei_flush_fast::FlushSnapshot { roots: &addrs, mask: table_mask, offset: at, recording },
+                );
+                stamp_trace::after_flush_with(id, compute, true, snap);
+            }
             (Some(at), Some(at))
         }
-        Action::Publish { addrs, has_roots, consts, table_mask, sync_last, meta } => {
+        Action::Publish { addrs, has_roots, consts, table_mask, sync_last, recording, meta } => {
             // SAFETY: `roots_buf` was written above iff `has_roots` is true.
             let roots = has_roots.then(|| unsafe { roots_buf.assume_init_ref() });
             if sync_last && let Some(r) = roots {
@@ -447,6 +476,15 @@ fn flush_slow(id: usize, compute: bool, w: usize, pay: bool) -> (Option<u32>, Op
                     Some(m),
                 ),
             };
+            if run_hooks {
+                if compute {
+                    scratch_audit::after_flush(id);
+                }
+                let snap = ei_flush_fast::enabled().then_some(
+                    ei_flush_fast::FlushSnapshot { roots: &addrs, mask: table_mask, offset: at, recording },
+                );
+                stamp_trace::after_flush_with(id, compute, true, snap);
+            }
             (Some(at), Some(at))
         }
     }
@@ -461,7 +499,7 @@ pub(crate) fn ensure_published(list: super::This, compute: bool) -> u32 {
     if bind_lazy::enabled() {
         return bind_lazy::offset(list, compute, which(compute));
     }
-    let (published, cached) = flush_inner(list, compute, false);
+    let (published, cached) = flush_inner(list, compute, false, false);
     published.or(cached).unwrap_or_else(|| offset_for(list, compute))
 }
 
@@ -576,8 +614,13 @@ fn write_and_record_same_last(
 ) -> u32 {
     #[cfg(test)]
     record_test_words(id, w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id));
-    let key = LAST_LIST.with_borrow(|last| last.as_ref().filter(|l| l.0 == id).map(|(_, meta)| (id, meta.history.recording())));
-    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, sampler_heap::of(id), key);
+    let (key, samplers) = LAST_LIST.with_borrow(|last| {
+        last.as_ref()
+            .filter(|l| l.0 == id)
+            .map_or((None, 0), |(_, meta)| (Some((id, meta.history.recording())), meta.samplers()))
+    });
+    let samplers = if ei_flush_fast::enabled() { samplers } else { sampler_heap::of(id) };
+    let (at, heap_dev, sampler_dev) = write_slice(w, compute, addrs, roots, consts, precomputed_heap, samplers, key);
     let updated = LAST_LIST.with(|last| {
         let guard = last.borrow();
         if let Some((k, meta)) = guard.as_ref()

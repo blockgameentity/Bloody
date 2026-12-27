@@ -35,12 +35,20 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_TRACE_MEMO").map_or(true, |v| v.trim() != "0"))
 }
 
-/// The address and length of what the record names, looked up.
-pub(super) fn look_up(record: [u32; 3]) -> Option<(u64, u64)> {
-    match crate::frame_dump::host_and_full(crate::descriptor::view_of_record(record)) {
+/// The address and length of what the record names, looked up, plus whether a live view existed.
+fn look_up_checked(record: [u32; 3]) -> (Option<(u64, u64)>, bool) {
+    let view = crate::descriptor::view_of_record(record);
+    let existed = view.is_some();
+    let found = match crate::frame_dump::host_and_full(view) {
         (Some(host), Some(len)) => Some((host, len)),
         _ => None,
-    }
+    };
+    (found, existed)
+}
+
+/// The address and length of what the record names, looked up.
+pub(super) fn look_up(record: [u32; 3]) -> Option<(u64, u64)> {
+    look_up_checked(record).0
 }
 
 /// [`look_up`], from memory where it can be.
@@ -67,10 +75,18 @@ pub(super) fn resolve(record: [u32; 3]) -> Option<(u64, u64)> {
         if (e.index, e.generation, e.frees) == (index, generation, frees) {
             return (e.len != 0).then_some((e.host, e.len));
         }
-        let found = look_up(record);
-        // A shape that is not there yet may come; one that names no bytes (an image) stays as it is, and was looked up under the lock at every
-        // flush until `VICTORY_TRACE_ONCE`.
-        if found.is_some() || kind0 || super::stamp_trace::once() && crate::descriptor::view_of_record(record).is_some() {
+        let (found, existed) = if super::ei_flush_fast::enabled() {
+            look_up_checked(record)
+        } else {
+            let f = look_up(record);
+            let e = f.is_none() && !kind0 && super::stamp_trace::once() && crate::descriptor::view_of_record(record).is_some();
+            (f, e)
+        };
+        // A shape that is not there yet may come; one that names no bytes (an image) stays as it is.
+        if found.is_some()
+            || kind0
+            || (existed && (super::ei_flush_fast::enabled() || super::stamp_trace::once()))
+        {
             let (host, len) = found.unwrap_or_default();
             *e = Entry { index, generation, frees, host, len };
         }

@@ -53,6 +53,12 @@ pub(super) static PRE_TIGHT_COPY_NOTED: AtomicU64 = AtomicU64::new(0);
 pub(super) static PRE_TIGHT_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Extra anchor merges enabled by `VICTORY_CLAMP_PRE_TIGHT=1` (each saves 1 dispatch + 2 barriers).
 pub(super) static PRE_TIGHT_MERGED: AtomicU64 = AtomicU64::new(0);
+/// `POST` barriers deferred, coalesced across clamp passes, elided by subsuming barriers/stream end,
+/// or merged into an existing pending/pass-open barrier under `VICTORY_CLAMP_LAZY_POST=1`.
+pub(super) static POST_DEFERRED: AtomicU64 = AtomicU64::new(0);
+pub(super) static POST_COALESCED: AtomicU64 = AtomicU64::new(0);
+pub(super) static POST_ELIDED: AtomicU64 = AtomicU64::new(0);
+pub(super) static POST_MERGED: AtomicU64 = AtomicU64::new(0);
 static LOGGED: AtomicU64 = AtomicU64::new(0);
 static LOGGED_DRAW: AtomicU64 = AtomicU64::new(0);
 
@@ -87,6 +93,10 @@ pub fn fields() -> Vec<(&'static str, u64)> {
         ("indirect.clamp_pre_tight_copy_noted", PRE_TIGHT_COPY_NOTED.load(Relaxed)),
         ("indirect.clamp_pre_tight_skipped", PRE_TIGHT_SKIPPED.load(Relaxed)),
         ("indirect.clamp_pre_tight_merged", PRE_TIGHT_MERGED.load(Relaxed)),
+        ("indirect.clamp_post_deferred", POST_DEFERRED.load(Relaxed)),
+        ("indirect.clamp_post_coalesced", POST_COALESCED.load(Relaxed)),
+        ("indirect.clamp_post_elided", POST_ELIDED.load(Relaxed)),
+        ("indirect.clamp_post_merged", POST_MERGED.load(Relaxed)),
     ]
 }
 

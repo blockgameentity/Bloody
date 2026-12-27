@@ -9,6 +9,7 @@ use ash::vk::Handle as _;
 use smallvec::SmallVec;
 
 use super::ahead::{Ahead, POST};
+use super::lazy_post::LazyPost;
 use super::dedup::{self, Cache, RingCursor};
 use super::emit::{align16, span};
 use super::gpu::{
@@ -119,6 +120,8 @@ pub struct Replay<'p> {
     scope_enabled: bool,
     /// Cached `VICTORY_CLAMP_DEDUP` toggle for this stream recording.
     dedup_enabled: bool,
+    /// Deferred `POST` barrier state (`VICTORY_CLAMP_LAZY_POST=1`).
+    lazy_post: LazyPost,
     /// Cached device clamp resources for this stream recording (avoids locking `RES` per batch).
     cached_res: Option<(u64, Option<Arc<Resources>>)>,
     /// Per-stream buffer device address cache (buffers stay live for the recording).
@@ -152,6 +155,7 @@ impl<'p> Replay<'p> {
             covered: false,
             scope_enabled: super::scope::enabled(),
             dedup_enabled: switches::dedup(),
+            lazy_post: LazyPost::new(switches::lazy_post()),
             cached_res: None,
             addr_cache: Map::default(),
             ahead: Ahead::new(),
@@ -298,6 +302,30 @@ impl<'p> Replay<'p> {
         }
     }
 
+    /// Notifies `lazy_post` that `barriers` will execute after any preceding clamp pass.
+    #[inline]
+    pub fn note_post_satisfied(&mut self, barriers: &[Barrier]) {
+        self.lazy_post.on_barriers(barriers);
+    }
+
+    /// Takes a deferred `POST` barrier (`merged` = destination batch already non-empty).
+    #[inline]
+    pub fn take_lazy_post(&mut self, merged: bool) -> bool {
+        self.lazy_post.take_for(merged)
+    }
+
+    /// Whether `VICTORY_CLAMP_LAZY_POST=1` is active (caller must not assume `POST` ran in `run`).
+    #[inline]
+    pub fn lazy_post_enabled(&self) -> bool {
+        self.lazy_post.enabled()
+    }
+
+    /// Called at stream end to drop/account any unconsumed deferred `POST`.
+    #[inline]
+    pub fn finish_lazy_post(&mut self) {
+        self.lazy_post.finish();
+    }
+
     fn emit_post_barrier(
         &mut self,
         commands: &CommandBuffer<'_>,
@@ -305,11 +333,13 @@ impl<'p> Replay<'p> {
         batch_count: usize,
         pre: Option<Barrier>,
     ) {
-        match pending {
-            Some((p, coalesce)) => p.push_slice(commands, &[POST], *coalesce),
-            None => commands.barrier(&[POST]),
+        if self.lazy_post.on_clamp_pass() {
+            match pending {
+                Some((p, coalesce)) => p.push_slice(commands, &[POST], *coalesce),
+                None => commands.barrier(&[POST]),
+            }
+            crate::barrier_census::clamp_post();
         }
-        crate::barrier_census::clamp_post();
         let more = batch_count.saturating_sub(1) as u64;
         PRE_SHARED.fetch_add(more, Relaxed);
         POST_SHARED.fetch_add(more, Relaxed);

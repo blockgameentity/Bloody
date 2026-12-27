@@ -9,18 +9,18 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(super) type Slice = (u32, u64);
 #[derive(Clone, Copy)]
-pub(super) struct Sample {
-    pub(super) at: u64,
-    pub(super) host: u64,
-    pub(super) len: u64,
-    pub(super) stamped: u64,
-    pub(super) record: [u32; 3],
+pub(in crate::list::roots) struct Sample {
+    pub(in crate::list::roots) at: u64,
+    pub(in crate::list::roots) host: u64,
+    pub(in crate::list::roots) len: u64,
+    pub(in crate::list::roots) stamped: u64,
+    pub(in crate::list::roots) record: [u32; 3],
     /// A root pointer: `at` is its slot in the parameter slice.
-    pub(super) root: bool,
+    pub(in crate::list::roots) root: bool,
 }
 
-pub(super) type Samples = rustc_hash::FxHashMap<Slice, Vec<Sample>>;
-pub(super) static PENDING: std::sync::LazyLock<parking_lot::Mutex<Samples>> = std::sync::LazyLock::new(Default::default);
+pub(in crate::list::roots) type Samples = rustc_hash::FxHashMap<Slice, Vec<Sample>>;
+pub(in crate::list::roots) static PENDING: std::sync::LazyLock<parking_lot::Mutex<Samples>> = std::sync::LazyLock::new(Default::default);
 
 /// Slices kept. Discarded lists never reach issue, so there is a limit; up to 19,616 slices wait for issue at once
 /// (`xqueue.async_max_unissued_slices`, w314..w322).
@@ -37,7 +37,7 @@ static SAMPLES: AtomicU64 = AtomicU64::new(0);
 
 /// What [`add`] had to drop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Dropped {
+pub(in crate::list::roots) enum Dropped {
     Nothing,
     /// Every sample so far.
     All,
@@ -46,7 +46,7 @@ pub(super) enum Dropped {
 }
 
 /// `held`: a move is under way or just happened, so nothing may be dropped (it lasts seconds: the limits may be passed).
-pub(super) fn add(pending: &mut Samples, key: Slice, mut new: Vec<Sample>, held: bool) -> Dropped {
+pub(in crate::list::roots) fn add(pending: &mut Samples, key: Slice, mut new: Vec<Sample>, held: bool) -> Dropped {
     use std::collections::hash_map::Entry;
     let mut dropped = Dropped::Nothing;
     let most = if held { usize::MAX } else { SAMPLES_MOST };
@@ -80,6 +80,39 @@ pub(super) fn add(pending: &mut Samples, key: Slice, mut new: Vec<Sample>, held:
     dropped
 }
 
+/// Slice-borrowed counterpart to [`add`]: updates occupied entries without allocating a
+/// temporary `Vec<Sample>` and uses a single hash-map probe on the hot path.
+pub(in crate::list::roots) fn add_slice(pending: &mut Samples, key: Slice, new: &[Sample], held: bool) -> Dropped {
+    use std::collections::hash_map::Entry;
+    let mut dropped = Dropped::Nothing;
+    let most = if held { usize::MAX } else { SAMPLES_MOST };
+    match pending.entry(key) {
+        Entry::Vacant(e) => {
+            let own = if new.len() > most {
+                dropped = Dropped::From(most);
+                new[..most].to_vec()
+            } else {
+                new.to_vec()
+            };
+            e.insert(own);
+        }
+        Entry::Occupied(mut e) => {
+            let slots = e.get_mut();
+            let before = slots.len();
+            for (i, &sample) in new.iter().enumerate() {
+                if let Some(s) = slots[..before].iter_mut().find(|s| (s.at, s.root) == (sample.at, sample.root)) {
+                    *s = sample;
+                } else if slots.len() < most {
+                    slots.push(sample);
+                } else if dropped == Dropped::Nothing {
+                    dropped = Dropped::From(i);
+                }
+            }
+        }
+    }
+    dropped
+}
+
 /// The samples of one flush, while it looks at its tables.
 pub(super) fn gather(key: Option<Slice>, look: impl FnOnce(&mut Vec<Sample>)) {
     thread_local! {
@@ -89,19 +122,17 @@ pub(super) fn gather(key: Option<Slice>, look: impl FnOnce(&mut Vec<Sample>)) {
         new.clear();
         look(new);
         if let Some(key) = key.filter(|_| !new.is_empty()) {
-            remember(key, new);
+            if super::super::ei_flush_fast::enabled() {
+                remember_fast(key, new);
+            } else {
+                remember(key, new);
+            }
         }
     });
 }
 
-pub(super) fn remember(key: Slice, new: &[Sample]) {
-    // Copied before the lock.
-    let own = new.to_vec();
-    // `counters::begin` decides under this lock: a drop is either known to it or comes after it and does not happen.
-    let mut pending = PENDING.lock();
-    FLUSHES.fetch_add(1, Relaxed);
-    SAMPLES.fetch_add(new.len() as u64, Relaxed);
-    match add(&mut pending, key, own, counters::held()) {
+fn record_dropped(dropped: Dropped, new: &[Sample]) {
+    match dropped {
         Dropped::Nothing => {}
         Dropped::All => {
             FULL.fetch_add(1, Relaxed);
@@ -119,6 +150,31 @@ pub(super) fn remember(key: Slice, new: &[Sample]) {
     }
 }
 
+pub(in crate::list::roots) fn remember_fast(key: Slice, new: &[Sample]) {
+    let mut pending = PENDING.lock();
+    FLUSHES.fetch_add(1, Relaxed);
+    SAMPLES.fetch_add(new.len() as u64, Relaxed);
+    let held = counters::held();
+    let dropped = if !held && pending.len() >= SLICES_MOST && !pending.contains_key(&key) {
+        pending.clear();
+        let inner = add_slice(&mut pending, key, new, held);
+        if inner == Dropped::Nothing { Dropped::All } else { inner }
+    } else {
+        add_slice(&mut pending, key, new, held)
+    };
+    record_dropped(dropped, new);
+}
+
+pub(in crate::list::roots) fn remember(key: Slice, new: &[Sample]) {
+    // Copied before the lock.
+    let own = new.to_vec();
+    // `counters::begin` decides under this lock: a drop is either known to it or comes after it and does not happen.
+    let mut pending = PENDING.lock();
+    FLUSHES.fetch_add(1, Relaxed);
+    SAMPLES.fetch_add(new.len() as u64, Relaxed);
+    record_dropped(add(&mut pending, key, own, counters::held()), new);
+}
+
 /// `f` with no sample added or dropped meanwhile.
 pub(crate) fn locked<R>(f: impl FnOnce() -> R) -> R {
     let _pending = PENDING.lock();
@@ -132,7 +188,7 @@ pub(super) fn counts() -> [(&'static str, u64); 5] {
 }
 
 /// The samples of `slices`, whose lists are recorded: nothing is added to them any more.
-pub(super) fn take(pending: &parking_lot::Mutex<Samples>, slices: &[Slice]) -> Vec<(Slice, Sample)> {
+pub(in crate::list::roots) fn take(pending: &parking_lot::Mutex<Samples>, slices: &[Slice]) -> Vec<(Slice, Sample)> {
     let (mut out, mut taken) = (Vec::new(), Vec::<(Slice, Vec<Sample>)>::with_capacity(TAKEN_AT_ONCE.min(slices.len())));
     for piece in slices.chunks(TAKEN_AT_ONCE) {
         {
