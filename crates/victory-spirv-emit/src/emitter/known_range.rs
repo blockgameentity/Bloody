@@ -121,7 +121,7 @@ enum By {
     Bool(bool),
 }
 
-struct Ranges<'a> {
+pub(super) struct Ranges<'a> {
     w: &'a [u32],
     meta: &'a ModMeta,
     defs: HashMap<u32, Inst>,
@@ -133,7 +133,7 @@ struct Ranges<'a> {
 }
 
 impl<'a> Ranges<'a> {
-    fn new(w: &'a [u32], insts: &[Inst], meta: &'a ModMeta) -> Ranges<'a> {
+    pub(super) fn new(w: &'a [u32], insts: &[Inst], meta: &'a ModMeta) -> Ranges<'a> {
         // `def_id` knows the instructions of functions only.
         let constant = |i: Inst| matches!(i.op, OP_CONSTANT | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE).then(|| w[i.at + 2]);
         let defs = insts.iter().filter_map(|&i| Some((def_id(w, i).or_else(|| constant(i))?, i))).collect();
@@ -265,7 +265,7 @@ impl<'a> Ranges<'a> {
         self.inputs.get(&o[2])?.get(self.constant(o[3])? as usize).copied()
     }
 
-    fn of(&mut self, id: u32, depth: u32) -> Range {
+    pub(super) fn of(&mut self, id: u32, depth: u32) -> Range {
         if let Some(v) = self.constant(id) {
             return (v, v);
         }

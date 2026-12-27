@@ -220,6 +220,8 @@ const KEYED: &[&str] = &[
     "VICTORY_READ_LOAD_CSE",
     "VICTORY_PSB_LOAD_HOIST",
     "VICTORY_ROOT_LOAD_CSE",
+    // `1`: the rows of a record behind one check share its guarded address (`emitter/guard_row_share.rs`).
+    "VICTORY_GUARD_ROW_SHARE",
     "VICTORY_SAMPLER_PICK_REUSE",
     "VICTORY_QUAD_SWIZZLE",
     "VICTORY_RESOLVE_BATCH",

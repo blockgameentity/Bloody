@@ -244,6 +244,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
       change, 69 leave the exact plan; `9e89c994` (fog volumes) 28 barriers -> 0.
     - `VICTORY_SAMPLER_PICK_REUSE=1` (2026-12-26, **off**, CPU-proved only, needs a warm): one sampler hash for all samples through the same
       sampler. 272 cached modules: 8,541 -> 1,678 hashes, SPIR-V -7.5 %; `emitter/pick_reuse.rs`.
+    - `VICTORY_GUARD_ROW_SHARE=1` (2026-12-27, **off**, keyed, CPU-proved only, needs a warm; only with the flat guard and `VICTORY_ZERO_REDIRECT`): loads of one record behind one
+      check (the 16-byte rows of a descriptor) share one guarded address instead of a zero-page select each. 25 top cached modules: guard selects 2,603 -> 2,287, SPIR-V ops -0.35 % (ped pixel
+      programs -1.4 %, -27 % selects). Static counts only; GPU time not measured. `emitter/guard_row_share.rs`.
     - `VICTORY_TAA_WIDTH` (2026-12-26, on only with a `VICTORY_OUTPUT` that is not 16:9; `=0` = the title's 2560) and `VICTORY_PYRAMID_4X3`
       (the same rule; the 4x3 depth pyramid reads all 12 texels, so nothing seen through a gap is culled): CPU-proved only. `VICTORY_OUTPUT` is in the key as the width written, so an
       ultrawide run warms a folder of its own and a normal run's does not move. `docs/ultrawide.md`.

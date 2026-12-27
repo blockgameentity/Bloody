@@ -162,6 +162,11 @@ impl Main {
         to_bytes(&words)
     }
 
+    /// The guard header's address.
+    pub(super) fn header_id(&self) -> u32 {
+        self.body[self.header][2]
+    }
+
     /// The next free id, for a pass that makes its own ([`super::resolve_batch`]).
     pub(super) fn bound(&self) -> u32 {
         self.bound

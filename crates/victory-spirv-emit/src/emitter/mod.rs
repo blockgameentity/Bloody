@@ -103,6 +103,7 @@ mod pure_dce_blood;
 mod guard_dyn_emit;
 mod guard_dyn_match;
 pub(crate) mod guard_dyn_coalesce;
+mod guard_row_share;
 mod guard_spv;
 pub(crate) mod guard_view_opt;
 #[cfg(test)]
