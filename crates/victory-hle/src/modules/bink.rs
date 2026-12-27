@@ -1,10 +1,19 @@
-//! Skipping the title's Bink movies (`VICTORY_SKIP_BINK`). The title's own
+let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
+        let skip = m.frames > 0 && skips(mode, looping, first);
+        // The conversion draws of a skipped movie are left out (its planes were never
+        // decoded); those of a movie that plays must run.
+        if mode == Mode::Boot as u8 {
+            victory_gpu::set_skip_all_movies(skip);
+        }//! Skipping the title's Bink movies (`VICTORY_SKIP_BINK`). The title's own
 //! Bink DLL stays loaded and opens every movie as before, but a movie that is
 //! skipped is put on its last frame before its first one is shown and no
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
 //! once. Off unless asked for: `1` skips the movies that do not loop (logos,
 //! intros), `all` those that loop too (menu backgrounds, which then stay
 //! dark).
+//! `boot` skips only the first movie the title opens, its boot logo. The
+//! opening cutscene has movies of its own, shown over a flat green card in
+//! the scene; skipping those leaves the card in the picture.
 //!
 //! Only the exports a player loop calls on an open movie are wrapped; they
 //! all take the movie first and at most three integer or pointer arguments,
@@ -30,7 +39,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -43,6 +52,8 @@ enum Mode {
     /// Movies that play once.
     NotLooping,
     All,
+    /// The first movie the title opens (the boot logo); every later one plays.
+    Boot,
 }
 
 fn parse_mode(value: Option<&OsStr>) -> Mode {
@@ -53,10 +64,11 @@ fn parse_mode(value: Option<&OsStr>) -> Mode {
         "" | "0" => Mode::Off,
         "1" => Mode::NotLooping,
         v if v.eq_ignore_ascii_case("all") => Mode::All,
+        v if v.eq_ignore_ascii_case("boot") => Mode::Boot,
         v => {
             tracing::warn!(
                 value = v,
-                "VICTORY_SKIP_MOVIE: expected 1 or all; not skipping"
+                "VICTORY_SKIP_MOVIE: expected 1, all or boot; not skipping"
             );
             Mode::Off
         }
@@ -117,6 +129,8 @@ static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 /// Open movies seen so far, and whether each is skipped.
 static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// Whether a movie was decided yet: the one that finds this false is the boot logo.
+static FIRST_SEEN: AtomicBool = AtomicBool::new(false);
 
 /// The address an import of `dll!name` found at `address` is bound to: a
 /// wrapper for a wrapped Bink export (whether or not movies are skipped).
@@ -146,8 +160,8 @@ fn mode() -> Mode {
 /// looks a Bink export up would never log anything -- so a run whose movies
 /// were meant to be skipped and whose title is stuck before its first
 /// `BinkWait` looks the same as one that was never asked. This makes the
-/// setting visible in a report either way, and a value that is not `1` or
-/// `all` is reported at startup instead of at the first movie.
+/// setting visible in a report either way, and a value that is not `1`,
+/// `all` or `boot` is reported at startup instead of at the first movie.
 pub fn announce() {
     let mode = mode();
     let asked = std::env::var_os("VICTORY_SKIP_MOVIE")
@@ -194,6 +208,16 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
 
 fn movies() -> parking_lot::MutexGuard<'static, Option<HashMap<usize, bool>>> {
     MOVIES.lock()
+}
+
+/// Whether `mode` skips a movie that loops or not, `first` being the first one opened.
+fn skips(mode: u8, looping: bool, first: bool) -> bool {
+    match mode {
+        m if m == Mode::All as u8 => true,
+        m if m == Mode::NotLooping as u8 => !looping,
+        m if m == Mode::Boot as u8 => first,
+        _ => false,
+    }
 }
 
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie

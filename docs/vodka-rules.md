@@ -216,6 +216,20 @@ or bloom adjustments were made. Frame 7443 still presented black despite
 50.41% nonzero RGB in the composite target at pass 139. Pass 152 was a
 separate 3840x2160 image with zero RGB and opaque alpha.
 
+### Cutscene movies (2026-12-27)
+
+The opening cutscene opens movies of its own. With `--skip-movie all` their
+conversion draws are left out and their surface is cleared to transparent, so
+what lies behind them is shown. At 0-7 s that is a card with the constant
+albedo (0, 255, 18) over all of G-buffer RT0 (w400 at-w0.4, at-w4.2). A movie
+of 217 frames (7.23 s) opens with the shot in all six runs w400..w410. Movies
+of 127, 256, 84 and 85 frames open 4-6 s before the empty sky shots at 22, 38
+and 64 s; that they belong to those shots is inferred.
+
+`--skip-movie boot` skips the first movie only (the boot logo). A timed dump
+waits while a movie is shown: set `VICTORY_DUMP_AT_MOVIE_CAP_S=0` with it.
+Decoded video has not been checked on a picture of this title yet.
+
 ### Opaque overlays from skipped movies
 
 In b76 frame 8197, skipping the Bink conversion left its initialized

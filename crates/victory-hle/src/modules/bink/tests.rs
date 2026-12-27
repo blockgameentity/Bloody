@@ -9,7 +9,20 @@ fn mode_values() {
     assert_eq!(mode("1"), Mode::NotLooping);
     assert_eq!(mode("all"), Mode::All);
     assert_eq!(mode(" ALL "), Mode::All);
+    assert_eq!(mode("Boot"), Mode::Boot);
     assert_eq!(mode("yes"), Mode::Off);
+}
+
+#[test]
+fn boot_skips_the_first_movie_only() {
+    let boot = Mode::Boot as u8;
+    assert!(skips(boot, false, true));
+    assert!(!skips(boot, false, false), "a cutscene's movie plays");
+    assert!(!skips(boot, true, false), "a menu's movie plays");
+    assert!(skips(Mode::All as u8, true, false));
+    assert!(skips(Mode::NotLooping as u8, false, false));
+    assert!(!skips(Mode::NotLooping as u8, true, true));
+    assert!(!skips(Mode::Off as u8, false, true));
 }
 
 static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -104,6 +117,13 @@ fn skips_movies_and_passes_the_rest_through() {
     assert_eq!(wait(menu_ptr, 0, 0, 0), 0);
     assert_eq!(menu.frame_num, 120);
     close(menu_ptr, 0, 0, 0);
+    // With `boot`, a movie after the first one plays through the DLL.
+    bind(Mode::Boot, dll, "BinkWait", dll_wait);
+    let mut overlay = movie(217, 0);
+    let overlay_ptr: *mut Movie = &mut *overlay;
+    assert_eq!(wait(overlay_ptr, 0, 0, 0), 7);
+    assert_eq!(overlay.frame_num, 1);
+    close(overlay_ptr, 0, 0, 0);
     // A null handle (a failed open) goes to the DLL.
     assert_eq!(wait(std::ptr::null_mut(), 0, 0, 0), 7);
 }

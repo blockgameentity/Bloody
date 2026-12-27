@@ -245,6 +245,7 @@ pub static REGISTRY: &[SettingMeta] = &[
         help: "Skip startup Bink2 movies to reach gameplay faster.",
         values: &[
             Choice { value: "all", label: "Skip All" },
+            Choice { value: "boot", label: "Skip Boot Logo" },
             Choice { value: "1", label: "Play Once" },
             Choice { value: "off", label: "Keep All" },
         ],
