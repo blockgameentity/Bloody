@@ -25,6 +25,9 @@ pub mod bc6h_decode;
 pub mod gfx10_decode;
 pub mod rgba_scan;
 pub mod bc7_decode;
+pub mod tile_fast;
+
+pub use tile_fast::tile_fast;
 
 use victory_formats::texture::{Layout, WalkInput};
 

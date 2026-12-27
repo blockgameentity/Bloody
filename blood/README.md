@@ -201,3 +201,29 @@ Never loaded: the 5.58 % of the CPU `resolve_roots_with` had in w438b holds more
 - `list/table_shared.rs` (`note_texture_batch`, `validate`): even with patched Blood (`u8x16`, `trusted_abi`), SwissSet loses to live `TexBloom` below ~64 textures (live tables average ~11 slots); a flat key table beats live Rust by **1.25–1.37x** at 12–32 textures but ties safe Rust (**0.91–1.01x**). 4x unrolled `validate` ties safe Rust (`7.85 ns` at 16 textures).
 - `stamp_cbv/low.rs::walk`: Blood SIMD is **1–4% slower** than live Rust on game-shaped mixed tables (~144 of 218 ns is atomic CAS writes + counters; decode is only ~10–23 ns).
 - `shape_cache` (removed): lost to Rust.
+
+## Linear rows into tiled memory (`kernels/tile_fast.blood`, `victory_blood::tile_fast`, 2026-12-27)
+
+The reverse of `detile_fast`, for `XGTextureComputer`'s copies (`victory-hle/src/modules/xg/copy.rs`, `VICTORY_BLOOD_XG_TILE=0` = Rust).
+The bytes of `Layout::tile` in all 2,490 subresources of `tests/tile_parity.rs`; it does 1,960 itself and refuses 530 (rows whose runs differ in size),
+which go to `Layout::tile`. No `ud2` in the machine code. `cargo bench -p victory-blood --bench tile_fast`, one P core, load 50-60, GiB/s
+fastest of 400 turns, two rounds:
+
+| texture | Rust `Layout::tile` | Blood | |
+|---|---|---|---|
+| `bc7_2048_64kb_d` | 14.2, 12.8 | 15.4, 14.6 | 1.09-1.14x |
+| `bc1_1024_64kb_s` | 17.8, 16.4 | 22.2, 20.9 | 1.25-1.27x |
+| `rgba8_1024_4kb_s` | 8.7, 8.8 | 9.0, 8.9 | level |
+| `rgba8_128_64kb_d` | 13.8, 15.0 | 17.3, 18.0 | 1.20-1.25x |
+| `bc7_2048_64kb_d_x` | 9.1, 8.9 | 13.1, 13.0 | 1.44-1.47x |
+| `bc7_2048_64kb_s_x` | 5.7, 6.7 | 11.7, 14.9 | 2.04-2.22x |
+| `bc7_2048_64kb_r_x` | 9.2, 11.1 | 13.0, 14.4 | 1.30-1.41x |
+| `bc1_2048_4kb_s_x` | 6.3, 7.3 | 14.2, 18.0 | 2.26-2.47x |
+| `rgba8_1024_64kb_r_x` | 5.6, 7.4 | 10.3, 14.4 | 1.84-1.93x |
+| `rgba16f_512_64kb_s_x` | 5.9, 7.3 | 14.0, 18.2 | 2.37-2.50x |
+
+On an E core the XOR modes and `bc7_2048_64kb_d` keep a lead (1.1-1.9x); the other three pattern textures are level (0.9-1.05x).
+`Layout::tile` has no fixed-size copies in the XOR modes (`Layout::detile` has): part of the lead there is that, not the language.
+Copies *out*: `Layout::detile` splits 256 KiB and more over rayon. Against it `detile_fast` (one thread) is ahead at the median up to 2 MiB
+(1.5-3.5x on the P cores) and mostly behind at 4 MiB (0.5-1.1x), so `xg/copy.rs` uses it up to 2 MiB only (`BENCH_DETILE=1`). That is on a busy
+machine: by the fastest turns, with idle cores to split over, Rust leads from 2 MiB on (0.6x).
