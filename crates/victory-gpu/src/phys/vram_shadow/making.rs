@@ -9,7 +9,7 @@
 //! 3. the seal is committed once, for all: before it nothing is published and no host byte is changed, and all may still give up;
 //! 4. edges and state of each; the gates open; the windows go in; the seal opens.
 //!
-//! With `VICTORY_SHADOW_COPY` (default) the bytes of all members go in one submission (`together.rs`); without it, or where that has no staging buffer, one after another.
+//! With `VICTORY_SHADOW_COPY=1` the bytes of all members go in one submission (`together.rs`); without it, or where that has no staging buffer, one after another.
 //!
 //! A member that a CPU touch overtook, or whose copy failed, leaves alone; the others go on. So does one whose turn to be copied comes after `copy_most`: submissions
 //! are held and the GPU has nothing to do while bytes are copied.

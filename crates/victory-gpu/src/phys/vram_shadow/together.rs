@@ -1,4 +1,4 @@
-//! `VICTORY_SHADOW_COPY` (default 6 helper threads, `=<n>` from 2 that many, `=0` = old: range after range, a piece at a time; runtime, no warm): the bytes of
+//! `VICTORY_SHADOW_COPY` (off since w427; `=1` = 6 helper threads, `=<n>` from 2 that many; off: range after range, a piece at a time; runtime, no warm): the bytes of
 //! all members of a move go into one staging buffer side by side and to VRAM in one submission.
 //!
 //! **Why.** Title submissions are held and the GPU has nothing to do while a move copies. In w421 that ran at 417 MB/s (600 MB in 1.44 s). For each piece of each range the old way
@@ -69,7 +69,7 @@ fn timed<R>(sum: &AtomicU64, f: impl FnOnce() -> R) -> R {
 
 fn helpers(var: Option<&str>, cpus: usize) -> usize {
     match var.and_then(|v| v.trim().parse().ok()) {
-        Some(0) => 0,
+        None | Some(0) => 0,
         Some(n @ 2..) => usize::min(n, 16),
         _ => HELPERS.min(cpus / 2).max(1),
     }

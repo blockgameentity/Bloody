@@ -225,8 +225,8 @@ fn rounds_cover_every_byte_once_and_stay_in_the_buffer() {
 
 #[test]
 fn the_switch() {
-    assert_eq!([None, Some("0"), Some("1"), Some("3"), Some("99"), Some("x")].map(|v| helpers(v, 28)), [6, 0, 6, 3, 16, 6]);
-    assert_eq!(helpers(None, 4), 2);
+    assert_eq!([None, Some("0"), Some("1"), Some("3"), Some("99"), Some("x")].map(|v| helpers(v, 28)), [0, 0, 6, 3, 16, 0]);
+    assert_eq!(helpers(Some("1"), 4), 2);
 }
 
 /// The CPU's part of both ways, 64 MiB in 2.4 MiB ranges as in w421: `cargo-slot nextest run --release -p victory-gpu --lib --run-ignored only --no-capture bench_shadow_copy`.
