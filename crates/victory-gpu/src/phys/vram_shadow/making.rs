@@ -9,10 +9,11 @@
 //! 3. the seal is committed once, for all: before it nothing is published and no host byte is changed, and all may still give up;
 //! 4. edges and state of each; the gates open; the windows go in; the seal opens.
 //!
-//! A member that a CPU touch overtook, or whose copy failed, leaves alone; the others go on.
+//! A member that a CPU touch overtook, or whose copy failed, leaves alone; the others go on. So does one whose turn to be copied comes after `copy_most`: submissions
+//! are held and the GPU has nothing to do while bytes are copied.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, MutexGuard};
@@ -50,10 +51,26 @@ pub(super) struct Settled {
     pub(super) results: Vec<Result<(), Why>>,
     /// The seal broke (or the GPU did not idle behind it): nothing moved.
     pub(super) broke: bool,
+    /// A submission could wait no longer (and not: one ahead of the seal was not issued in time).
+    pub(super) held_out: bool,
 }
 
-/// Moves the bytes of `members`, sealed or not. `idle(gates, seal)`: `gpu_wait::idle_ungated`.
-pub(super) fn settle<M: Member>(members: &[M], sealed: bool, idle: impl FnOnce(&mut [MutexGuard<'_, State>], &mut dyn FnMut() -> bool) -> bool) -> Settled {
+static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
+static COPY_US: AtomicU64 = AtomicU64::new(0);
+static COPY_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+/// `(bytes, us)` of all copies so far.
+pub(super) fn copied() -> (u64, u64) {
+    (COPY_BYTES.load(Relaxed), COPY_US.load(Relaxed))
+}
+
+pub(super) fn counts() -> [(&'static str, u64); 3] {
+    let (bytes, us) = copied();
+    [("copy_bytes", bytes), ("copy_us", us), ("copy_max_us", COPY_MAX_US.load(Relaxed))]
+}
+
+/// Moves the bytes of `members`, sealed (a submission is held `hold` at most) or not. `idle(gates, seal)`: `gpu_wait::idle_ungated`.
+pub(super) fn settle<M: Member>(members: &[M], sealed: bool, hold: Duration, copy_most: Duration, idle: impl FnOnce(&mut [MutexGuard<'_, State>], &mut dyn FnMut() -> bool) -> bool) -> Settled {
     let ranges: Vec<(u64, u64)> = members.iter().map(Member::range).collect();
     let (first, all) = (ranges.first().map_or(0, |r| r.0), ranges.iter().map(|r| r.1 - r.0).sum());
     let mark = watch::enter("create", Phase::GpuWait, first, all);
@@ -64,7 +81,7 @@ pub(super) fn settle<M: Member>(members: &[M], sealed: bool, idle: impl FnOnce(&
         if !sealed {
             return true;
         }
-        closed = Some(seal::close(&ranges));
+        closed = Some(seal::close(&ranges, hold));
         seal::drained()
     });
     let mut broke = closed.is_some() && !ok;
@@ -73,17 +90,29 @@ pub(super) fn settle<M: Member>(members: &[M], sealed: bool, idle: impl FnOnce(&
         tracing::warn!(start = format_args!("{first:#x}"), len = all, members = members.len(), "VICTORY_VRAM_SHADOW: the GPU did not idle in time; no shadow for this range");
     }
     mark.phase(Phase::Fill);
+    let (copying, mut copied) = (Instant::now(), 0);
     for (i, m) in members.iter().enumerate() {
         broke |= closed.as_ref().is_some_and(|s| !s.holds());
         let r = match () {
             () if broke => break,
             () if !ok => Err(Why::Device("the GPU did not idle in time".into())),
             () if m.aborted() => Err(Why::Aborted),
+            () if copied > 0 && copying.elapsed() > copy_most => Err(Why::Later),
             () => m.fill(),
         };
+        if r.is_ok() {
+            copied += ranges[i].1 - ranges[i].0;
+        }
         results[i] = r.map_err(|why| m.give_up(&mut gates[i], why));
     }
+    if copied > 0 {
+        let us = copying.elapsed().as_micros() as u64;
+        COPY_BYTES.fetch_add(copied, Relaxed);
+        COPY_US.fetch_add(us, Relaxed);
+        COPY_MAX_US.fetch_max(us, Relaxed);
+    }
     broke = broke || closed.as_ref().is_some_and(|s| !s.commit());
+    let held_out = broke && closed.as_ref().is_some_and(|s| !s.holds());
     for (i, m) in members.iter().enumerate() {
         if results[i].is_ok() {
             let r = if broke { Err(Why::Aborted) } else { m.go_live() };
@@ -111,7 +140,7 @@ pub(super) fn settle<M: Member>(members: &[M], sealed: bool, idle: impl FnOnce(&
     drop(mark);
     drop(closed);
     live().for_each(Member::made);
-    Settled { results, broke }
+    Settled { results, broke, held_out }
 }
 
 impl Member for Arc<Shadow> {

@@ -76,6 +76,7 @@ mod cands;
 mod cands_large;
 pub(crate) mod large_move;
 mod budget;
+mod calm;
 mod coherence;
 pub(crate) mod counters;
 mod edge;
@@ -293,6 +294,7 @@ fn counts(out: &mut Vec<(String, u64)>) {
     audit::counts(out);
     watch::counts(out);
     gpu_wait::counts(out);
+    calm::counts(out);
     named::counts(out);
     standing::counts(out);
     steady::counts(out);

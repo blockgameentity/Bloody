@@ -82,6 +82,8 @@ pub(super) enum Why {
     Unwatched,
     /// A CPU touch overtook the creation (the pages are open, nothing was read back).
     Aborted,
+    /// Its batch had copied for long enough before its turn came (`batch.rs`); it is tried again.
+    Later,
     /// The copy into VRAM ran past `VICTORY_VRAM_SHADOW_FILL_MS`.
     Slow,
     Device(String),
@@ -248,7 +250,7 @@ pub(super) fn create(start: u64, len: u64, by: By) -> Result<(), Why> {
     let watched = sh.plan.is_small() || super::counters::watches_medium(len);
     // Until the window is in, no list that names the range is issued (`seal.rs`).
     let sealed = super::large_move::sealed(start, len) || watched && super::counters::enabled() && super::wide::sealed(by == By::Wide || super::args::inside(start, len) && !super::wide::gave_up(start));
-    let mut done = settle(&[sh], sealed, gpu_wait::idle_ungated);
+    let mut done = settle(&[sh], sealed, super::seal::HOLD, std::time::Duration::MAX, gpu_wait::idle_ungated);
     if done.broke {
         super::wide::broke(start);
     }

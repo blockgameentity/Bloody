@@ -23,8 +23,10 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
-/// The longest a submission is held for a creation that has not committed.
-const HOLD: Duration = Duration::from_millis(250);
+/// The longest a submission is held for a creation that has not committed; a move may ask for less ([`close`]).
+pub(super) const HOLD: Duration = Duration::from_millis(250);
+/// The longest a closed seal waits for the submissions that were past it. They are only issued then; one that takes longer is stuck, and others are held meanwhile.
+const DRAIN: Duration = Duration::from_millis(60);
 /// The longest one is held after the commit (the import table may be busy).
 const LATE: Duration = Duration::from_secs(2);
 
@@ -47,6 +49,8 @@ struct Book {
     next: u64,
     /// The last number given before the seal closed.
     before: u64,
+    /// The longest this move holds a submission.
+    hold: Duration,
 }
 
 struct Gate {
@@ -64,7 +68,7 @@ static TOO_LATE: AtomicU64 = AtomicU64::new(0);
 
 impl Gate {
     const fn new() -> Gate {
-        Gate { book: Mutex::new(Book { phase: Phase::Open, ranges: Vec::new(), issuing: Vec::new(), next: 0, before: 0 }), changed: Condvar::new() }
+        Gate { book: Mutex::new(Book { phase: Phase::Open, ranges: Vec::new(), issuing: Vec::new(), next: 0, before: 0, hold: HOLD }), changed: Condvar::new() }
     }
 
     fn enter(&self, names: impl Fn(u64, u64) -> bool, hold: Duration, late: Duration) -> u64 {
@@ -73,7 +77,7 @@ impl Gate {
         let mut waited = false;
         while matches!(b.phase, Phase::Closed | Phase::Committed) && b.ranges.iter().any(|r| names(r.0, r.1)) {
             waited = true;
-            let limit = if b.phase == Phase::Closed { hold } else { late };
+            let limit = if b.phase == Phase::Closed { hold.min(b.hold) } else { late };
             if !self.changed.wait_until(&mut b, began + limit).timed_out() {
                 continue;
             }
@@ -107,11 +111,25 @@ impl Gate {
         }
     }
 
-    fn close(&self, ranges: &[(u64, u64)]) {
+    fn close(&self, ranges: &[(u64, u64)], hold: Duration) {
         let mut b = self.book.lock();
         debug_assert_eq!(b.phase, Phase::Open, "one move at a time");
         (b.phase, b.ranges) = (Phase::Closed, ranges.to_vec());
         b.before = b.next;
+        b.hold = hold;
+    }
+
+    /// Waits until every submission between its repair and its issue now is issued; nobody is held. `false`: not in `limit`.
+    fn passed(&self, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        let before = self.book.lock().next;
+        while self.book.lock().issuing.iter().any(|i| *i <= before) {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        true
     }
 
     /// Waits until every submission that passed before [`Gate::close`] is issued. `false`: not in time, or the seal broke.
@@ -164,15 +182,21 @@ pub(crate) fn enter(names: impl Fn(u64, u64) -> bool) -> Issuing {
 pub(super) struct Sealed(());
 
 /// Seals every `[start, end)` of `ranges`; the shadow worker makes one move at a time.
-pub(super) fn close(ranges: &[(u64, u64)]) -> Sealed {
+/// A submission that names one waits `hold` at most ([`HOLD`]: the most there is).
+pub(super) fn close(ranges: &[(u64, u64)], hold: Duration) -> Sealed {
     CLOSED.fetch_add(1, Relaxed);
-    GATE.close(ranges);
+    GATE.close(ranges, hold);
     Sealed(())
 }
 
 /// Waits for the submissions that passed before the seal.
 pub(super) fn drained() -> bool {
-    GATE.drained(HOLD)
+    GATE.drained(DRAIN)
+}
+
+/// Whether the submissions on their way now were issued within `limit`; no seal is closed.
+pub(super) fn passed(limit: Duration) -> bool {
+    GATE.passed(limit)
 }
 
 impl Sealed {

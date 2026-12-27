@@ -57,6 +57,17 @@ fn idle_after(seal: impl FnOnce() -> bool) -> bool {
     ok
 }
 
+/// Waits until the backlog is issued and the GPU has finished it, `limit` at most; how long the GPU took.
+pub(super) fn issued_done(limit: Duration) -> Duration {
+    let lanes = crate::devmem::issued_after_backlog();
+    let began = Instant::now();
+    if let Some(q) = crate::record::shared() {
+        q.wait_lane_value_for(QueueLane::Graphics, lanes[0], limit);
+        q.wait_lane_value_for(QueueLane::Compute, lanes[1], limit.saturating_sub(began.elapsed()));
+    }
+    began.elapsed()
+}
+
 /// Waits by what waited: how often, how long in all, the longest (us). `[creation (worker), demotion (whoever needs the bytes)]`.
 static SPENT: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
 

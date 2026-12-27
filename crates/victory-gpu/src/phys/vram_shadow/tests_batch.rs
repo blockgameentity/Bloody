@@ -4,7 +4,7 @@ const MS: fn(u64) -> Duration = Duration::from_millis;
 
 #[test]
 fn a_batch_ends_at_its_members_its_bytes_and_its_time() {
-    let b = Bounds::halved(64, 0);
+    let b = Bounds::halved(64, 0, (0, 0));
     assert!(b.takes(63, 0, BYTES, MS(0)) && !b.takes(64, 0, 4, MS(0)));
     assert!(!b.takes(1, BYTES - 4, 8, MS(0)) && !b.takes(1, 0, 4, PREPARE));
     assert!(b.takes(0, 0, 4 * BYTES, PREPARE), "a range over the limit moves by itself");
@@ -12,9 +12,9 @@ fn a_batch_ends_at_its_members_its_bytes_and_its_time() {
 
 #[test]
 fn breaks_end_at_a_batch_of_one() {
-    let last = Bounds::halved(64, HALVED_MOST);
+    let last = Bounds::halved(64, HALVED_MOST, (0, 0));
     assert_eq!((last.members, last.bytes), (1, BYTES >> HALVED_MOST));
-    assert_eq!(Bounds::halved(8, HALVED_MOST).members, 1);
+    assert_eq!(Bounds::halved(8, HALVED_MOST, (0, 0)).members, 1);
     assert!(last.takes(0, 0, BYTES, MS(0)) && !last.takes(1, 4, 4, MS(0)));
 }
 
@@ -45,16 +45,37 @@ fn a_broken_batch_keeps_its_ranges_as_candidates_and_halves_the_next() {
     super::super::life::TEST_NO_TICKS.store(true, Relaxed);
     let before = HALVED.swap(0, Relaxed);
     let ranges = [(0x6c90_0000_0000, 2048, true), (0x6c90_0010_0000, 1 << 20, false)];
-    broke(&ranges);
+    broke(&ranges, false);
+    assert_eq!(HALVED.load(Relaxed), 0, "one ahead of it was stuck: not its size");
+    broke(&ranges, true);
     assert_eq!(HALVED.load(Relaxed), 1);
     assert!(ranges.iter().all(|r| !wide::gave_up(r.0)), "the batch broke, not a range");
     let ripe = super::super::ripe();
     assert!(ranges.iter().all(|r| ripe.contains(r)), "{ripe:x?}");
-    broke(&ranges[..1]);
-    broke(&ranges[..1]);
+    broke(&ranges[..1], true);
+    broke(&ranges[..1], true);
     assert!(wide::gave_up(ranges[0].0) && !wide::gave_up(ranges[1].0));
     super::super::ripe();
     wide::test_reset();
     HALVED.store(before, Relaxed);
     super::super::life::TEST_NO_TICKS.store(false, Relaxed);
+}
+
+#[test]
+fn a_batch_is_as_large_as_the_measured_rate_allows() {
+    let at = |bytes, us| Bounds::halved(64, 0, (bytes, us)).bytes;
+    assert_eq!(at(100, 90_000), BYTES, "nothing worth measuring was copied yet");
+    assert_eq!(at(100 << 20, 100_000), 12 << 20, "1 MiB a ms");
+    assert_eq!(at(100 << 20, 1_000), BYTES);
+    assert_eq!(at(4 << 20, 4_000_000), BYTES_LEAST);
+}
+
+#[test]
+fn few_small_ranges_wait_for_company_but_not_for_long() {
+    let (t, mut since) = (Instant::now(), None);
+    assert!(!waits_for_more(&mut since, 0, false, t) && since.is_none());
+    assert!(!waits_for_more(&mut since, FEW, false, t) && !waits_for_more(&mut since, 1, true, t));
+    assert!(waits_for_more(&mut since, 2, false, t) && waits_for_more(&mut since, 3, false, t + GATHER / 2));
+    assert!(!waits_for_more(&mut since, 3, false, t + GATHER));
+    assert!(waits_for_more(&mut since, 1, false, t + GATHER), "the next few wait anew");
 }

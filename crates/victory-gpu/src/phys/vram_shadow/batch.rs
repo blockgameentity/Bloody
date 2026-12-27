@@ -8,26 +8,45 @@
 //! makes that harmless: no list that names a member is issued between the wait and the moment the new address is known. *Every* member is sealed, also the
 //! small ones that move unsealed by themselves. The rest (nobody looks at their lists, or their seal broke twice) moves alone, as before.
 //!
-//! **Bounds.** A batch is at most [`BYTES`] and the switch's number of members, and takes no further member once its preparation took [`PREPARE`]. A submission waits
-//! at most `seal::HOLD`; then the whole batch gives up with nothing moved, its members stay candidates, and from then on batches are half as large. A batch of one that breaks counts
-//! against the range (`wide::broke`), so this ends after a few tries. The budget is asked for each member, and counts those before it.
+//! **Bounds** (w407: one batch held the title for 500 ms). A batch has at most the switch's number of members and [`BYTES`], or what the copies so far say
+//! takes [`COPY_AIM`]; past [`COPY_MOST`] of copying the rest waits for the next batch (`Why::Later`). It takes no further member once its preparation took [`PREPARE`].
+//! It starts in a calm moment (`calm.rs`), and between two batches the title has [`GAP`] to itself. A submission waits at most [`SHARED_HOLD`] for a
+//! batch, `seal::HOLD` for a batch of one; then the whole batch gives up with nothing moved, its members stay candidates, and the next one is half as large; each that goes
+//! through doubles them again. A batch of one that breaks counts against the range (`wide::broke`), so this ends after a few tries. The budget is asked for each member, and counts those before it.
 //!
-//! Counters `vram_shadow.batch.{moves,members,most,broken,longest_us}`.
+//! **Few and small ones are gathered**: under [`FEW`] ranges, none of them large, wait up to [`GATHER`] for company, as every batch costs the GPU a drain
+//! (w407: 13 of the first 17 batches had one to eight members).
+//!
+//! Counters `vram_shadow.batch.{moves,members,most,broken,later,gathered,longest_us,copy_bytes,copy_us,copy_max_us}`.
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+
 use super::counters::{self, Moving};
 use super::large_move::{self, Step};
 use super::life::{By, Why, create, prepare};
-use super::{gpu_wait, is_medium_len, is_small_len, making, notes, verdict, wide};
+use super::{calm, gpu_wait, is_medium_len, is_small_len, making, notes, seal, verdict, wide};
 
 /// The most bytes of one batch (a longer range is a batch of its own): ~20 ms of copies.
 const BYTES: u64 = 64 << 20;
 /// The pages of the first member stay trapped while the others are prepared.
 const PREPARE: Duration = Duration::from_millis(100);
+/// What the copy of a batch should take, by the rate of those before it, and what it may.
+const COPY_AIM: Duration = Duration::from_millis(12);
+const COPY_MOST: Duration = Duration::from_millis(25);
+/// The least a batch may hold whatever the rate.
+const BYTES_LEAST: u64 = 2 << 20;
+/// The longest a submission waits for a batch of several.
+const SHARED_HOLD: Duration = Duration::from_millis(100);
+/// Between two batches of a tick.
+const GAP: Duration = Duration::from_millis(50);
+/// Fewer ranges than this wait [`GATHER`] for others.
+const FEW: usize = 8;
+const GATHER: Duration = Duration::from_millis(900);
 /// Breaks after which a batch is not halved further (64 members: one is left).
 const HALVED_MOST: u32 = 6;
 
@@ -36,6 +55,10 @@ static MEMBERS: AtomicU64 = AtomicU64::new(0);
 static MOST: AtomicU64 = AtomicU64::new(0);
 static BROKEN: AtomicU64 = AtomicU64::new(0);
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
+static LATER: AtomicU64 = AtomicU64::new(0);
+static GATHERED: AtomicU64 = AtomicU64::new(0);
+/// Since when few ranges wait for others.
+static FEW_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 static HALVED: AtomicU32 = AtomicU32::new(0);
 
 /// `(start, len, wide)`.
@@ -64,8 +87,10 @@ struct Bounds {
 }
 
 impl Bounds {
-    fn halved(members: usize, times: u32) -> Bounds {
-        Bounds { members: (members >> times).max(1), bytes: BYTES >> times }
+    fn halved(members: usize, times: u32, (bytes, us): (u64, u64)) -> Bounds {
+        // Under a few MiB the calls are timed, not the bytes.
+        let by_rate = if bytes < BYTES_LEAST { BYTES } else { (u128::from(bytes) * COPY_AIM.as_micros() / u128::from(us.max(1))) as u64 };
+        Bounds { members: (members >> times).max(1), bytes: by_rate.clamp(BYTES_LEAST, BYTES) >> times }
     }
 
     /// Whether a batch of `n` members and `bytes`, begun `since` ago, takes one of `len` more.
@@ -143,11 +168,46 @@ pub(super) fn take(ripe: Vec<Range>) {
     let (mut shared, single): (Vec<Range>, Vec<Range>) = ripe.into_iter().partition(|r| members() > 0 && may_share(*r));
     // The long ones first: they are what the slow kernels write.
     shared.sort_by_key(|r| (std::cmp::Reverse(r.1), r.0));
+    let large = shared.iter().any(|r| large_move::watches(r.1) || crate::phys::vram_tiles::written::ring::fast_track(r.0, r.1));
+    if waits_for_more(&mut FEW_SINCE.lock(), shared.len(), large, Instant::now()) {
+        GATHERED.fetch_add(shared.len() as u64, Relaxed);
+        shared.drain(..).for_each(again);
+    }
     let mut rest = VecDeque::from(shared);
+    let mut first = true;
     while !rest.is_empty() {
-        together(&mut rest, Bounds::halved(members(), HALVED.load(Relaxed)));
+        if !std::mem::take(&mut first) {
+            std::thread::sleep(GAP);
+        }
+        if !calm::wait() {
+            rest.drain(..).for_each(again);
+            break;
+        }
+        together(&mut rest, Bounds::halved(members(), HALVED.load(Relaxed), making::copied()));
     }
     single.into_iter().for_each(alone);
+}
+
+/// Whether `n` ranges stay candidates for now; `since`: when the first such few came.
+fn waits_for_more(since: &mut Option<Instant>, n: usize, large: bool, now: Instant) -> bool {
+    if n == 0 {
+        return false;
+    }
+    let wait = n < FEW && !large && now.duration_since(*since.get_or_insert(now)) < GATHER;
+    if !wait {
+        *since = None;
+    }
+    wait
+}
+
+/// The range stays a candidate, and looked at.
+fn again((start, len, wide): Range) {
+    notes::keep_as(start, len, wide);
+    if large_move::watches(len) {
+        counters::look_at_large(start, len);
+    } else {
+        counters::still_waiting(start, len);
+    }
 }
 
 /// One batch off the front of `rest`.
@@ -180,16 +240,22 @@ fn together(rest: &mut VecDeque<Range>, most: Bounds) {
     }
     if !members.is_empty() {
         let began = Instant::now();
-        let done = making::settle(&members, true, gpu_wait::idle_ungated);
+        let done = making::settle(&members, true, if members.len() > 1 { SHARED_HOLD } else { seal::HOLD }, COPY_MOST, gpu_wait::idle_ungated);
         LONGEST_US.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
         MOVES.fetch_add(1, Relaxed);
         MOST.fetch_max(members.len() as u64, Relaxed);
         if done.broke {
-            broke(&ranges);
+            broke(&ranges, done.held_out);
         } else {
             MEMBERS.fetch_add(done.results.iter().filter(|r| r.is_ok()).count() as u64, Relaxed);
+            let _ = HALVED.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
             for (r, result) in ranges.iter().zip(&done.results) {
-                ended(*r, true, result);
+                if matches!(result, Err(Why::Later)) {
+                    LATER.fetch_add(1, Relaxed);
+                    again(*r);
+                } else {
+                    ended(*r, true, result);
+                }
             }
         }
     }
@@ -199,26 +265,24 @@ fn together(rest: &mut VecDeque<Range>, most: Bounds) {
     }
 }
 
-/// A batch gave up with nothing moved: its ranges stay candidates, and looked at.
-fn broke(ranges: &[Range]) {
+/// A batch gave up with nothing moved: its ranges stay candidates. `held_out`: a submission waited for it as long as it could, so the next is smaller.
+fn broke(ranges: &[Range], held_out: bool) {
     BROKEN.fetch_add(1, Relaxed);
-    if let [(start, ..)] = ranges {
-        wide::broke(*start);
-    }
-    let _ = HALVED.try_update(Relaxed, Relaxed, |n| (n < HALVED_MOST).then_some(n + 1));
-    for &(start, len, wide) in ranges {
-        notes::keep_as(start, len, wide);
-        if large_move::watches(len) {
-            counters::look_at_large(start, len);
-        } else {
-            counters::still_waiting(start, len);
+    if held_out {
+        if let [(start, ..)] = ranges {
+            wide::broke(*start);
         }
+        let _ = HALVED.try_update(Relaxed, Relaxed, |n| (n < HALVED_MOST).then_some(n + 1));
     }
+    ranges.iter().copied().for_each(again);
 }
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
-    for (n, v) in [("moves", &MOVES), ("members", &MEMBERS), ("most", &MOST), ("broken", &BROKEN), ("longest_us", &LONGEST_US)] {
+    for (n, v) in [("moves", &MOVES), ("members", &MEMBERS), ("most", &MOST), ("broken", &BROKEN), ("later", &LATER), ("gathered", &GATHERED), ("longest_us", &LONGEST_US)] {
         out.push((format!("vram_shadow.batch.{n}"), v.load(Relaxed)));
+    }
+    for (n, v) in making::counts() {
+        out.push((format!("vram_shadow.batch.{n}"), v));
     }
 }
 

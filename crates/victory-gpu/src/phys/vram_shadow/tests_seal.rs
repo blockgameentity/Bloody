@@ -19,7 +19,7 @@ fn moved(sealed: bool, round: u64) -> u64 {
         s.spawn(|| {
             start.wait();
             if sealed {
-                gate.close(&[R]);
+                gate.close(&[R], HOLD);
                 assert!(gate.drained(MS(5_000)));
             }
             shadow.store(host.load(SeqCst), SeqCst);
@@ -56,7 +56,7 @@ fn a_list_issued_during_the_move_loses_nothing_behind_the_seal() {
 #[test]
 fn only_a_submission_that_names_the_range_waits() {
     let g = Gate::new();
-    g.close(&[R]);
+    g.close(&[R], HOLD);
     let began = Instant::now();
     for host in [0x4fff, 0x9000] {
         let id = g.enter(names(host), MS(5_000), MS(5_000));
@@ -69,13 +69,13 @@ fn only_a_submission_that_names_the_range_waits() {
 #[test]
 fn a_submission_held_too_long_breaks_the_seal_and_the_move_gives_up() {
     let g = Gate::new();
-    g.close(&[R]);
+    g.close(&[R], HOLD);
     let id = g.enter(names(0x5000), MS(5), MS(5_000));
     assert!(!g.drained(MS(0)) && !g.commit(), "nothing may be published");
     g.issued(id);
     assert!(!g.commit(), "nor later");
     g.open();
-    g.close(&[R]);
+    g.close(&[R], HOLD);
     assert!(g.commit(), "the next move starts anew");
 }
 
@@ -83,7 +83,7 @@ fn a_submission_held_too_long_breaks_the_seal_and_the_move_gives_up() {
 fn the_move_waits_for_what_passed_before_the_seal_and_not_for_what_came_after() {
     let g = Gate::new();
     let before = g.enter(names(0x5000), MS(5), MS(5));
-    g.close(&[R]);
+    g.close(&[R], HOLD);
     let after = g.enter(names(0x1000), MS(5), MS(5));
     assert!(!g.drained(MS(5)));
     g.issued(before);
@@ -94,7 +94,7 @@ fn the_move_waits_for_what_passed_before_the_seal_and_not_for_what_came_after() 
 #[test]
 fn a_committed_move_is_not_broken_but_does_not_hold_for_ever() {
     let g = Gate::new();
-    g.close(&[R]);
+    g.close(&[R], HOLD);
     assert!(g.commit());
     let id = g.enter(names(0x5000), MS(1), MS(10));
     assert_eq!(g.book.lock().phase, Phase::Committed);
@@ -105,7 +105,7 @@ fn a_committed_move_is_not_broken_but_does_not_hold_for_ever() {
 #[test]
 fn a_seal_over_several_ranges_holds_a_submission_that_names_any_of_them() {
     let g = Gate::new();
-    g.close(&[R, (0x20000, 0x21000)]);
+    g.close(&[R, (0x20000, 0x21000)], HOLD);
     for free in [0x9000, 0x1ffff, 0x21000] {
         g.issued(g.enter(names(free), MS(5_000), MS(5_000)));
     }
@@ -114,7 +114,35 @@ fn a_seal_over_several_ranges_holds_a_submission_that_names_any_of_them() {
     assert!(!g.holds() && !g.commit(), "no member may be published");
     g.issued(held);
     g.open();
-    g.close(&[(0x20000, 0x21000)]);
+    g.close(&[(0x20000, 0x21000)], HOLD);
     g.issued(g.enter(names(0x6000), MS(5_000), MS(5_000)));
     assert!(g.commit(), "a range of the seal before is free again");
+}
+
+#[test]
+fn a_move_that_asks_for_a_short_hold_lets_the_submission_go_then() {
+    let g = Gate::new();
+    g.close(&[R], MS(10));
+    let began = Instant::now();
+    let id = g.enter(names(0x5000), MS(5_000), MS(5_000));
+    assert!(began.elapsed() >= MS(10) && began.elapsed() < MS(2_000));
+    assert!(!g.holds() && !g.commit(), "the move gives up");
+    g.issued(id);
+}
+
+#[test]
+fn the_look_before_the_seal_sees_a_submission_that_is_stuck_and_holds_nobody() {
+    let g = Gate::new();
+    assert!(g.passed(MS(0)), "none on its way");
+    let stuck = g.enter(names(0x5000), HOLD, LATE);
+    assert!(!g.passed(MS(5)));
+    let other = g.enter(names(0x5000), MS(0), LATE);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(MS(5));
+            g.issued(stuck);
+            g.issued(other);
+        });
+        assert!(g.passed(MS(5_000)));
+    });
 }

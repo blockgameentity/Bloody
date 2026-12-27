@@ -38,7 +38,7 @@ fn kind(why: &Result<(), Why>) -> usize {
         Err(Why::Excluded) => 4,
         Err(Why::NotPhysical) => 5,
         Err(Why::CpuWritten { .. }) => 6,
-        Err(Why::Aborted) => 7,
+        Err(Why::Aborted | Why::Later) => 7,
         Err(Why::Slow) => 8,
         Err(Why::Device(_)) => 9,
         Err(Why::Standing) => 10,

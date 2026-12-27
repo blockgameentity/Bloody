@@ -114,7 +114,7 @@ fn beside_writers(words: &[Word], sealed: bool) -> (Settled, bool) {
                 }
             });
         }
-        let done = settle(words, sealed, idle);
+        let done = settle(words, sealed, seal::HOLD, Duration::MAX, idle);
         std::thread::sleep(Duration::from_millis(1));
         stop.store(true, SeqCst);
         done
@@ -147,7 +147,7 @@ fn a_broken_seal_leaves_every_member_where_it_was() {
     let _serial = crate::test_serial::lock();
     let words: Vec<Word> = (0..3).map(Word::new).collect();
     let done = std::thread::scope(|s| {
-        settle(&words, true, |gates, seal| {
+        settle(&words, true, seal::HOLD, Duration::MAX, |gates, seal| {
             let ok = idle(gates, seal);
             // The GPU waits for a point that only the held submission makes.
             s.spawn(|| words[1].write()).join().unwrap();
@@ -162,7 +162,7 @@ fn a_broken_seal_leaves_every_member_where_it_was() {
 #[test]
 fn a_gpu_that_does_not_idle_gives_all_back() {
     let words: Vec<Word> = (0..3).map(Word::new).collect();
-    let done = settle(&words, false, |_, seal| {
+    let done = settle(&words, false, seal::HOLD, Duration::MAX, |_, seal| {
         assert!(seal());
         false
     });
@@ -232,7 +232,37 @@ fn a_member_that_went_home_before_its_window_was_in_leaves_none_behind() {
     let _serial = crate::test_serial::lock();
     let windows: Vec<AtomicBool> = (0..3).map(|_| AtomicBool::new(false)).collect();
     let members: Vec<Touched> = (0..3).map(|me| Touched { word: Word::new(me as u64), goes_home: me == 0, windows: &windows, me }).collect();
-    let done = settle(&members, true, idle);
+    let done = settle(&members, true, seal::HOLD, Duration::MAX, idle);
     assert!(!done.broke && done.results.iter().all(Result::is_ok));
     assert_eq!(windows.iter().map(|w| w.load(SeqCst)).collect::<Vec<_>>(), [false, true, true]);
+}
+
+#[test]
+fn a_copy_that_takes_too_long_leaves_the_rest_for_the_next_batch() {
+    let _serial = crate::test_serial::lock();
+    let words: Vec<Word> = (0..4).map(Word::new).collect();
+    let done = settle(&words, true, seal::HOLD, Duration::ZERO, idle);
+    assert!(!done.broke && done.results[0].is_ok(), "one is always copied");
+    for (w, r) in words.iter().zip(&done.results).skip(1) {
+        assert!(matches!(r, Err(Why::Later)));
+        assert!(*w.gate.lock() == State::Gone && !w.known.load(SeqCst), "where it was");
+    }
+    assert!(copied().0 >= LEN);
+}
+
+#[test]
+fn a_submission_that_is_stuck_ahead_of_the_seal_is_not_the_batchs_size() {
+    let _serial = crate::test_serial::lock();
+    let words: Vec<Word> = (0..2).map(Word::new).collect();
+    let stuck = seal::enter(|_, _| false);
+    let done = settle(&words, true, seal::HOLD, Duration::MAX, idle);
+    assert!(done.broke && !done.held_out);
+    drop(stuck);
+    let done = settle(&(2..4).map(Word::new).collect::<Vec<_>>(), true, Duration::from_millis(1), Duration::MAX, |gates, seal| {
+        idle(gates, seal) && {
+            drop(seal::enter(|_, _| true));
+            true
+        }
+    });
+    assert!(done.broke && done.held_out);
 }
