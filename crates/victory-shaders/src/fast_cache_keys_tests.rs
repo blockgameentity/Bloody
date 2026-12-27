@@ -14,6 +14,8 @@ const NOT_OUTPUT: &[&str] = &[
     // Dumps and traces: files and log lines beside the module.
     // An ignored test reads modules from it.
     "VICTORY_CHECK_SPV_DIR",
+    // The same words from Blood and from Rust (`emitter/tests_pure_dce_blood.rs`).
+    "VICTORY_BLOOD_SPIRV_DCE",
     "VICTORY_LICM_TRACE",
     "VICTORY_EMIT_CENSUS",
     "VICTORY_PROLOGUE_STATS",

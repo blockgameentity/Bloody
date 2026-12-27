@@ -10,6 +10,8 @@ use std::path::Path;
 /// Read by the translator, but tooling rather than translation: dumps, traces and
 /// the validator's plumbing. They change no emitted module.
 const TOOLING: &[&str] = &[
+    // The same words from Blood and from Rust (`emitter/tests_pure_dce_blood.rs`).
+    "VICTORY_BLOOD_SPIRV_DCE",
     "VICTORY_LICM_TRACE",
     "VICTORY_EMIT_CENSUS",
     "VICTORY_PROLOGUE_STATS",

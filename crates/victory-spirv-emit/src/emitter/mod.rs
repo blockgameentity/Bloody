@@ -99,6 +99,7 @@ mod flow;
 mod guard;
 mod bool_select_opt;
 pub(crate) mod guard_coalesce;
+mod pure_dce_blood;
 mod guard_dyn_emit;
 mod guard_dyn_match;
 pub(crate) mod guard_dyn_coalesce;

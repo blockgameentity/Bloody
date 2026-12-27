@@ -228,6 +228,8 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - **Pixel and mesh programs against the console (2026-12-27):** `CONSOLE_LIST=<file> ARCHDIFF_SAME_MATH=1 ARCHDIFF_BOOLMASK=1 ... --lib pixel_census --no-capture`; `PIXEL_SETTLED=<file>` goes on where it stopped, `PIXEL_FOR=<s>` ends it, `CONSOLE_FIRST=1` names the first
       difference. No faults: `image:missing` in `PS_*AlphaPrepass*` (the simulator has no interlock), `mrtN: no such output` (outputs are packed by `CB_SHADER_MASK`; the module routes them), one or two pixels of `PS_DeferredTextured_{4dbafe93,9e3a1555}` (a wave-wide branch: which pixels share a wave).
     - `VICTORY_CVT_RPI`: round half up.
+    - `VICTORY_BLOOD_SPIRV_DCE` (2026-12-27, default on, `=0` = the Rust walk; not keyed, as it changes no word: 3,235 cached modules three ways): `guard_coalesce::pure_dce` runs in
+      Blood, 4.5-7.9 times faster than before (the same walk in safe Rust ties); translation time only, whole-translation gain not measured. The emitter's source changed, so the next load needs a warm. `emitter/pure_dce_blood.rs`.
     - `VICTORY_LEGACY_MUL_OPT=1` (2026-12-27, **off**, keyed, CPU-proved only, needs a warm): pixel and vertex programs drop the DX9 zero test
       beside a finite factor, as compute and mesh do. Static, from cached SPIR-V: at least 0.3-0.8 % of the ops of the top pixel programs. Do not expect
       more from the legacy multiply: the guards left test factors nothing can prove finite, NVIDIA offers no `f32` flush-to-zero mode, and the console's

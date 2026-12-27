@@ -83,5 +83,12 @@ fn main() {
         fnv(&mut state, rel.as_bytes());
         fnv(&mut state, &std::fs::read(&p).unwrap_or_default());
     }
+    // `pure_dce` runs in Blood (`emitter/pure_dce_blood.rs`).
+    for rel in ["victory-blood/src/spirv_dce.rs", "../blood/kernels/spirv_dce.blood"] {
+        let p = crates.join(rel);
+        println!("cargo:rerun-if-changed={}", p.display());
+        fnv(&mut state, rel.as_bytes());
+        fnv(&mut state, &std::fs::read(&p).unwrap_or_default());
+    }
     println!("cargo:rustc-env=VICTORY_TRANSLATOR_HASH={state:016x}");
 }

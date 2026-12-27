@@ -262,7 +262,7 @@ fn pure_value_op(op: u32, ops: &[u32]) -> bool {
     }
 }
 
-fn pure_dce_op(op: u32) -> bool {
+pub(super) fn pure_dce_op(op: u32) -> bool {
     // Includes SampledImage (86), Image (100), ImageQuerySizeLod (103),
     // ImageQuerySize (104), and ImageQueryLevels (106).
     matches!(op, 65..=67 | 77..=84 | 86 | 100 | 103 | 104 | 106 | 109..=124 | 126..=205)
@@ -499,7 +499,7 @@ pub(super) fn fold_empty_diamonds(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Drops dead pure value instructions (excluding loads/calls/side effects) in one O(N) pass.
 pub(super) fn pure_dce(bytes: &[u8]) -> Option<Vec<u8>> {
-    pure_dce_with(bytes, |_, _| false)
+    super::pure_dce_blood::run(bytes).unwrap_or_else(|| pure_dce_with(bytes, |_, _| false))
 }
 
 /// [`pure_dce`], which also drops the unused results of instructions `more` names by opcode and operands.
