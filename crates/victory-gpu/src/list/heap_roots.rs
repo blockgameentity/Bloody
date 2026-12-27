@@ -29,6 +29,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 #[path = "heap_light.rs"]
 mod light;
+#[path = "heap_pending.rs"]
+mod heap_pending;
 #[path = "heap_scan.rs"]
 mod heap_scan;
 #[path = "heap_stamp.rs"]
@@ -451,11 +453,13 @@ pub(crate) fn set_geometry(start: u64, count: u32, step: u64) {
     *GEOMETRY.write() = (start != 0).then_some((start, count, step));
     super::heap_transient::reset();
     {
-        let mut pending = DIRTY_PENDING.lock();
-        pending.clear();
-        STEP.store(step, Ordering::Relaxed);
-        RANGE.0.store(start, Ordering::Relaxed);
-        RANGE.1.store(start + u64::from(count) * step, Ordering::Release);
+        heap_pending::clear_all_and(|| {
+            let mut pending = DIRTY_PENDING.lock();
+            pending.clear();
+            STEP.store(step, Ordering::Relaxed);
+            RANGE.0.store(start, Ordering::Relaxed);
+            RANGE.1.store(start + u64::from(count) * step, Ordering::Release);
+        });
     }
     FAST_NEEDS_WORK.store(true, Ordering::Release);
     crate::phys::vram_tiles::note_heap_changed();
@@ -473,11 +477,13 @@ pub(crate) fn retire(start: u64, count: u32) {
         *GEOMETRY.write() = None;
         super::heap_transient::reset();
         {
-            let mut pending = DIRTY_PENDING.lock();
-            pending.clear();
-            STEP.store(32, Ordering::Relaxed);
-            RANGE.0.store(0, Ordering::Relaxed);
-            RANGE.1.store(0, Ordering::Release);
+            heap_pending::clear_all_and(|| {
+                let mut pending = DIRTY_PENDING.lock();
+                pending.clear();
+                STEP.store(32, Ordering::Relaxed);
+                RANGE.0.store(0, Ordering::Relaxed);
+                RANGE.1.store(0, Ordering::Release);
+            });
         }
         FAST_NEEDS_WORK.store(true, Ordering::Release);
         heap_stamp::clear_urgent();
@@ -539,10 +545,27 @@ pub(crate) fn bench_heap(start: u64, count: u32, ring: u32) {
 pub(crate) fn bench_drain() {
     FAST_NEEDS_WORK.store(false, Ordering::Release);
     DIRTY_PENDING.lock().clear();
+    heap_pending::clear_all();
+}
+
+#[cfg(test)]
+pub(crate) fn test_drain_count() -> usize {
+    let mut heap = HEAP.lock();
+    heap.drain_pending();
+    let n = heap.dirty.len();
+    heap.dirty.clear();
+    n
 }
 
 /// The title wrote `count` descriptors at `at` (a create call or a copy).
 pub(crate) fn wrote(at: u64, count: u32) {
+    wrote_kind(at, count, true);
+}
+
+/// [`wrote`] when the caller knows whether any slot written can be a table-entry record (`kind == 0`).
+/// When `may_be_table_entry` is `false` (inline CBV or inline placed view), skips `target::prep::wrote`
+/// because `names_table_entry` would return `false` for those exact bytes.
+pub(crate) fn wrote_kind(at: u64, count: u32, may_be_table_entry: bool) {
     super::table_cache::bump_range(at, at.saturating_add(u64::from(count.max(1)) * 32));
     if count == 0 {
         return;
@@ -560,11 +583,27 @@ pub(crate) fn wrote(at: u64, count: u32) {
             && RANGE.0.load(Ordering::Acquire) == lo
             && RANGE.1.load(Ordering::Acquire) == hi
         {
-            crate::target::prep::wrote(at, count, 32);
+            if may_be_table_entry {
+                crate::target::prep::wrote(at, count, 32);
+            }
             return;
         }
     }
-    let Some((end, step)) = ({
+    let Some((end, step)) = (if crate::pipeline::hook_switch::BIND_DESC_FAST.on() {
+        let mut pending = heap_pending::lock_my_shard();
+        // `set()`/`retire()` update `STEP`/`RANGE` while holding every shard lock.
+        let (start, cur_hi) = (RANGE.0.load(Ordering::Relaxed), RANGE.1.load(Ordering::Relaxed));
+        if at < start || at >= cur_hi {
+            None
+        } else {
+            let step = STEP.load(Ordering::Relaxed);
+            let end = pending.note_wrote(start, step, at, count);
+            if !FAST_NEEDS_WORK.load(Ordering::Relaxed) {
+                FAST_NEEDS_WORK.store(true, Ordering::Release);
+            }
+            Some((end, step))
+        }
+    } else {
         let mut pending = DIRTY_PENDING.lock();
         // `set()`/`retire()` update `STEP`/`RANGE` while holding `DIRTY_PENDING`, so re-checking
         // here prevents recording a write against a replaced or retired heap.
@@ -585,7 +624,9 @@ pub(crate) fn wrote(at: u64, count: u32) {
         return;
     };
     crate::counters::heap_written(end);
-    crate::target::prep::wrote(at, count, step);
+    if may_be_table_entry {
+        crate::target::prep::wrote(at, count, step);
+    }
 }
 
 /// Descriptor slots whose texture the `tex-make-N` threads dropped or could not make.
@@ -645,8 +686,7 @@ impl Heap {
         (end, self.step)
     }
 
-    fn drain_pending(&mut self) {
-        let mut p = DIRTY_PENDING.lock();
+    fn drain_one_pending(&mut self, p: &mut DirtyPending) {
         if p.dirty.is_empty() && !p.rescan && p.high_written == 0 {
             return;
         }
@@ -667,6 +707,14 @@ impl Heap {
         } else {
             p.dirty.clear();
         }
+    }
+
+    fn drain_pending(&mut self) {
+        {
+            let mut p = DIRTY_PENDING.lock();
+            self.drain_one_pending(&mut p);
+        }
+        heap_pending::drain_all(|p| self.drain_one_pending(p));
     }
 
     /// Compare the first 12 bytes per slot. The optional separate sweep finds

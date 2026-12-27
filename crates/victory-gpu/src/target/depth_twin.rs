@@ -34,7 +34,16 @@ thread_local! {
     /// The compute pipeline this thread bound last, and a stencil-plane UAV view
     /// created since (resource key, view dxgi, frame) that no pipeline has claimed.
     static LAST_COMPUTE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static LAST_COMPUTE_ARC: std::cell::RefCell<Option<std::sync::Arc<str>>> = const { std::cell::RefCell::new(None) };
     static PENDING_STENCIL: std::cell::Cell<Option<(usize, u32, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn last_compute_string() -> String {
+    if let Some(h) = LAST_COMPUTE_ARC.with(|l| l.borrow().clone()) {
+        return h.to_string();
+    }
+    LAST_COMPUTE.with(|l| l.borrow().clone())
 }
 
 /// A compute pipeline was bound on this thread. A UAV is created before the
@@ -50,10 +59,36 @@ pub(crate) fn note_compute_bound(hash: &str) {
             "stencil-plane UAV not routed: the compute pipeline bound after its creation"
         );
     }
+    LAST_COMPUTE_ARC.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.is_some() {
+            *l = None;
+        }
+    });
     LAST_COMPUTE.with(|l| {
         let mut l = l.borrow_mut();
         l.clear();
         l.push_str(hash);
+    });
+}
+
+/// [`note_compute_bound`] sharing the pipeline's `Arc<str>` without copying bytes on every bind.
+pub(crate) fn note_compute_bound_arc(hash: &std::sync::Arc<str>) {
+    if let Some((key, view_dxgi, frame)) = PENDING_STENCIL.take() {
+        tracing::warn!(
+            key = format_args!("{key:#x}"),
+            view_dxgi,
+            frame,
+            next_compute = hash.as_ref(),
+            "stencil-plane UAV not routed: the compute pipeline bound after its creation"
+        );
+    }
+    LAST_COMPUTE_ARC.with(|l| {
+        let mut l = l.borrow_mut();
+        if l.as_ref().is_some_and(|cur| std::sync::Arc::ptr_eq(cur, hash)) {
+            return;
+        }
+        *l = Some(std::sync::Arc::clone(hash));
     });
 }
 
@@ -242,7 +277,7 @@ pub(super) fn storage_view_for_depth(
                 key = format_args!("{key:#x}"),
                 view_dxgi,
                 frame,
-                previous_compute = LAST_COMPUTE.with(|l| l.borrow().clone()),
+                previous_compute = last_compute_string(),
                 "stencil-plane UAV on depth texture not routed to depth twin"
             );
         }

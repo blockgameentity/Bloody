@@ -122,7 +122,7 @@ pub(crate) mod alias_census;
 pub(crate) mod footprint;
 pub(crate) use depth_twin::{
     BOTH_PLANES, barrier_planes, depth_uav_twin_copy, has_any_depth_uav_twin, has_depth_uav_twin,
-    note_compute_bound, note_twin_barrier,
+    note_compute_bound, note_compute_bound_arc, note_twin_barrier,
 };
 pub(crate) use depth_twin_array::{
     cross_format_depth_copy, fields as depth_twin_fields, note_sync_copies as note_depth_twin_copies,

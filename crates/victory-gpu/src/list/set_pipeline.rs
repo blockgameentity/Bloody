@@ -201,7 +201,10 @@ fn finish_graphics_bind(
     if !draw.blend_rest.is_empty() && !skipped {
         crate::pipeline::independent_blend::note_bind();
     }
-    let command = crate::pipeline::vulkan::kept::bind(&draw, shaders, keys).filter(|_| !skipped);
+    let command = match keys {
+        Some(keys) => crate::pipeline::vulkan::kept::bind_checked(&draw, shaders, keys, skipped),
+        None => crate::pipeline::vulkan::kept::bind(&draw, shaders, None).filter(|_| !skipped),
+    };
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
     if let Some(command) = command {
         set_policy_draw(this, crate::work_books::DRAW_NONE);

@@ -44,14 +44,27 @@ pub(super) fn bind(this: This, pipeline: This, f: &Compute) {
         victory_vulkan::repeat_probe::allow(*pipeline);
     }
     let list = this as usize;
+    let fast = crate::pipeline::hook_switch::BIND_DESC_FAST.on();
     crate::reuse_census::compute_bind(list, std::ptr::from_ref(f) as usize, bound);
-    crate::target::note_compute_bound(&f.hash);
+    if fast {
+        crate::target::note_compute_bound_arc(&f.hash);
+    } else {
+        crate::target::note_compute_bound(&f.hash);
+    }
     crate::taint::set_pipeline_facts(list, &f.hash, || f.accumulates(), bound);
     crate::bvh_audit::note_compute_bind(list, &f.hash);
     if let Some(parts) = &f.hint {
-        crate::dispatch_hint::set_bound(list, parts);
+        if fast {
+            crate::dispatch_hint::set_bound_fast(list, parts);
+        } else {
+            crate::dispatch_hint::set_bound(list, parts);
+        }
     }
-    crate::skin_alloc::set_pipeline(list, &f.hash, command.is_some());
+    if fast {
+        crate::skin_alloc::set_pipeline_fast(list, &f.hash, command.is_some(), f.is_ring);
+    } else {
+        crate::skin_alloc::set_pipeline(list, &f.hash, command.is_some());
+    }
     crate::indirect_audit::note_compute_pipeline_arc(list, &f.hash, command.is_some());
     if crate::phys::vram_shadow::audit::all_enabled() {
         crate::phys::vram_shadow::audit::note_compute_shader(&f.hash, f.shader.container());
@@ -92,3 +105,7 @@ mod bind_hooks_bench;
 #[cfg(test)]
 #[path = "bind_hooks_tests.rs"]
 mod bind_hooks_tests;
+
+#[cfg(test)]
+#[path = "bind_desc_fast_tests.rs"]
+mod bind_desc_fast_tests;

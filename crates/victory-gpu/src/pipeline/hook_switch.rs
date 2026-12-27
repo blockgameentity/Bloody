@@ -17,6 +17,10 @@ pub(crate) struct Switch {
     pub(crate) force: AtomicU8,
 }
 
+/// Off unless `VICTORY_BIND_DESC_FAST=1`: opt-in fast paths for `set_pipeline` (`.key`, `.books`,
+/// `.delta`) and `descriptor.{create,copy}`.
+pub(crate) static BIND_DESC_FAST: Switch = Switch::opt_in("VICTORY_BIND_DESC_FAST");
+
 impl Switch {
     pub(crate) const fn new(env: &'static str) -> Switch {
         Switch::with(env, true)

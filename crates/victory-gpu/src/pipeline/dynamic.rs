@@ -388,10 +388,15 @@ fn apply_partial(
         }
     }
     if mask & draw_state::DIRTY_VERTEX != 0 {
-        let vi = vertex_input(d, shaders);
-        if *sink.slot(1) != vi {
-            emit(Command::Dynamic(vi.clone()));
-            sink.set(1, vi);
+        let skip_empty = super::hook_switch::BIND_DESC_FAST.on()
+            && (d.stride.unwrap_or(0) == 0 || !shaders.iter().any(|s| s.stage == "vertex"))
+            && matches!(sink.slot(1), DynamicState::VertexInput { bindings, attributes } if bindings.is_empty() && attributes.is_empty());
+        if !skip_empty {
+            let vi = vertex_input(d, shaders);
+            if *sink.slot(1) != vi {
+                emit(Command::Dynamic(vi.clone()));
+                sink.set(1, vi);
+            }
         }
     }
     if mask & draw_state::DIRTY_BLEND != 0 {

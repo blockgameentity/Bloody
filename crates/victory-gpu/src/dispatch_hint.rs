@@ -258,6 +258,20 @@ pub(crate) fn set_bound(list: usize, parts: &Bound) {
     bound_shard(list).lock().get_or_insert_with(Default::default).insert(list, parts.clone());
 }
 
+/// [`set_bound`], skipping the `Arc<str>` clone/drop when `list` already holds the same parts.
+pub(crate) fn set_bound_fast(list: usize, parts: &Bound) {
+    let mut guard = bound_shard(list).lock();
+    let map = guard.get_or_insert_with(Default::default);
+    if let Some(cur) = map.get(&list)
+        && cur.0 == parts.0
+        && Arc::ptr_eq(&cur.1, &parts.1)
+        && cur.2 == parts.2
+    {
+        return;
+    }
+    map.insert(list, parts.clone());
+}
+
 /// A compute pipeline was bound on `list`.
 pub(crate) fn set_pipeline(list: usize, hash: &str, container: &[u8]) {
     let mode = hint_mode();

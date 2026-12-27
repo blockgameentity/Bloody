@@ -44,6 +44,8 @@ pub(crate) struct Compute {
     accumulates: OnceLock<bool>,
     /// Its name if it is part of a bake (`list::bake`).
     pub(crate) bake: Option<&'static str>,
+    /// Whether `hash` is in `skin_alloc`'s immutable skinning-ring hash set.
+    pub(crate) is_ring: bool,
     /// `(skipped, why)` by whether ray tracing is on (the movie policy only names pixel programs).
     skip: [OnceLock<(bool, Option<&'static str>)>; 2],
     /// The count of binds left out by policy, made at the first one.
@@ -211,6 +213,7 @@ fn build(p: &Pipeline) -> Option<Facts> {
     let hash: Arc<str> = shader.hash().into();
     Some(Facts::Compute(Compute {
         bake: crate::list::bake::among(std::iter::once(shader.hash())),
+        is_ring: crate::skin_alloc::is_ring_hash(&hash),
         slot: compute::slot_handle(&shader),
         hint: crate::dispatch_hint::bind_parts(&hash, shader.container()),
         hash,

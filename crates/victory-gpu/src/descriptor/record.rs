@@ -48,7 +48,12 @@ pub(super) fn write_record_slot(handle: u64, name: &'static str, words: [u32; 2]
             ((handle + 28) as *mut u32).write_unaligned(crate::list::seal_of(i, generation));
         }
     }
-    crate::list::heap_roots::wrote(handle, 1);
+    let may_be_table = (generation >> KIND_SHIFT) == 0;
+    if crate::pipeline::hook_switch::BIND_DESC_FAST.on() {
+        crate::list::heap_roots::wrote_kind(handle, 1, may_be_table);
+    } else {
+        crate::list::heap_roots::wrote(handle, 1);
+    }
 }
 
 #[inline]

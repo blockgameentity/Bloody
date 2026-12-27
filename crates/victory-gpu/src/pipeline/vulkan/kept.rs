@@ -153,6 +153,32 @@ impl Keys {
     }
 }
 
+/// Everything `shape_of` checks besides `effective_shaders_opt` and `skipped_among`, for callers
+/// (`list::set_pipeline::graphics_bind`) that already resolved the vignette swap and policy skip.
+#[inline]
+fn shape_of_checked(draw: &State, shaders: &Shaders) -> Option<Shape> {
+    use crate::pipeline::{dual_source, dynamic};
+    let formats = draw.formats.as_ref()?;
+    if shaders.is_empty() || draw.quad_bits.is_some() || formats.0.len() > TARGETS {
+        return None;
+    }
+    debug_assert!(
+        crate::pipeline::pc_graphics::effective_shaders_opt(shaders).is_none(),
+        "bind_checked caller must pass vignette-resolved shaders"
+    );
+    let mut color = [0; TARGETS];
+    color[..formats.0.len()].copy_from_slice(&formats.0);
+    Some(Shape {
+        color,
+        targets: formats.0.len(),
+        depth: formats.1.filter(|_| dynamic::uses_depth(draw)),
+        topology: draw.topology_class(),
+        int_inputs: draw.int_inputs,
+        elements: draw.elements.len(),
+        dual: dual_source::wanted(draw),
+    })
+}
+
 /// [`bind_command`] for a pipeline whose facts hold `keys`.
 pub(crate) fn bind(draw: &State, shaders: &Shaders, keys: Option<&Keys>) -> Option<Command> {
     match keys {
@@ -162,8 +188,35 @@ pub(crate) fn bind(draw: &State, shaders: &Shaders, keys: Option<&Keys>) -> Opti
     }
 }
 
+/// [`bind`] when the caller already checked policy skip (`skipped`) and resolved vignette swaps
+/// (`shaders`). Behind `VICTORY_BIND_DESC_FAST=1`, skips re-running `effective_shaders_opt` and
+/// `skipped_among` on every bind.
+pub(crate) fn bind_checked(
+    draw: &State,
+    shaders: &Shaders,
+    keys: &Keys,
+    skipped: bool,
+) -> Option<Command> {
+    if skipped {
+        return None;
+    }
+    if crate::pipeline::hook_switch::BIND_DESC_FAST.on() && !crate::ab::variants::on() {
+        return bind_kept_with(draw, shaders, keys, shape_of_checked);
+    }
+    bind(draw, shaders, Some(keys))
+}
+
 fn bind_kept(draw: &State, shaders: &Shaders, keys: &Keys) -> Option<Command> {
-    let Some(shape) = shape_of(draw, shaders) else {
+    bind_kept_with(draw, shaders, keys, shape_of)
+}
+
+fn bind_kept_with(
+    draw: &State,
+    shaders: &Shaders,
+    keys: &Keys,
+    shape_fn: impl FnOnce(&State, &Shaders) -> Option<Shape>,
+) -> Option<Command> {
+    let Some(shape) = shape_fn(draw, shaders) else {
         return bind_command(draw, shaders);
     };
     if let Some(entry) = keys.find(shaders, &shape) {
@@ -188,6 +241,15 @@ fn bind_kept(draw: &State, shaders: &Shaders, keys: &Keys) -> Option<Command> {
         KEPT.add(1);
     }
     Some(command)
+}
+
+#[cfg(test)]
+pub(crate) fn test_shape_check(draw: &State, shaders: &Shaders, checked: bool) -> bool {
+    if checked {
+        shape_of_checked(draw, shaders).is_some()
+    } else {
+        shape_of(draw, shaders).is_some()
+    }
 }
 
 #[cfg(test)]

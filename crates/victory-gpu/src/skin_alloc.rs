@@ -218,10 +218,31 @@ pub(crate) fn keep_ring_host(list: usize) {
     }
 }
 
+/// Whether `hash` is in the immutable skinning-ring hash set.
+#[inline]
+pub(crate) fn is_ring_hash(hash: &str) -> bool {
+    ring_hashes().contains(hash)
+}
+
 /// A compute program was bound on `list` (`ready`: with a pipeline).
 pub(crate) fn set_pipeline(list: usize, hash: &str, ready: bool) {
     if crate::phys::vram_tiles::written::ring::switch() {
         note_ring_list(list, ring_hashes().contains(hash));
+    }
+    let Some(set) = hashes() else { return };
+    let mut bound = BOUND.lock();
+    let map = bound.get_or_insert_with(HashMap::new);
+    if set.contains(hash) {
+        map.insert(list, (hash.to_owned(), ready));
+    } else {
+        map.remove(&list);
+    }
+}
+
+/// [`set_pipeline`] with `is_ring` precomputed once in `bind_facts::Compute`.
+pub(crate) fn set_pipeline_fast(list: usize, hash: &str, ready: bool, is_ring: bool) {
+    if crate::phys::vram_tiles::written::ring::switch() {
+        note_ring_list(list, is_ring);
     }
     let Some(set) = hashes() else { return };
     let mut bound = BOUND.lock();

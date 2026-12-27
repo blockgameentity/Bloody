@@ -383,14 +383,40 @@ fn bind_on(d: &mut Draw, command: Command, shaders: &Shaders) {
     let topo = state.topology_class();
     state.bind_topology = Some(topo);
     state.ab_frame = crate::ab::scoped_frame();
-    if let Some((old_cmd, old_shaders)) = state.bind.as_mut()
-        && Arc::ptr_eq(old_shaders, shaders)
-    {
+    let dirty = if let Some((old_cmd, old_shaders)) = state.bind.as_mut() {
+        if Arc::ptr_eq(old_shaders, shaders) {
+            *old_cmd = command;
+            return;
+        }
+        let dirty = if super::hook_switch::BIND_DESC_FAST.on() {
+            // Only `vertex_input`, the 16-byte alpha-blend fallback, and rectangle culling
+            // inspect `state.bind`'s shaders (`State` field edits already dirtied everything else).
+            let old_vs = old_shaders.iter().find(|s| s.stage == "vertex").map(Arc::as_ptr);
+            let new_vs = shaders.iter().find(|s| s.stage == "vertex").map(Arc::as_ptr);
+            let mut m = 0u8;
+            if old_vs != new_vs {
+                m |= DIRTY_VERTEX;
+            }
+            if old_vs.is_some() != new_vs.is_some() {
+                if state.blend.is_none() && state.stride == Some(16) {
+                    m |= DIRTY_BLEND;
+                }
+                if state.topology == Some(super::topology::RECTANGLES) {
+                    m |= DIRTY_DEPTH;
+                }
+            }
+            m
+        } else {
+            DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH
+        };
         *old_cmd = command;
-        return;
-    }
-    state.bind = Some((command, Arc::clone(shaders)));
-    d.dirty_mask |= DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH;
+        *old_shaders = Arc::clone(shaders);
+        dirty
+    } else {
+        state.bind = Some((command, Arc::clone(shaders)));
+        DIRTY_VERTEX | DIRTY_BLEND | DIRTY_DEPTH
+    };
+    d.dirty_mask |= dirty;
 }
 
 /// `VICTORY_BIND_ONE_LOCK` (default on: -3.8 % and -2.5 % of a frame in w362 and w367, paired; `=0` = old): a graphics bind files itself and works out its dynamic-state

@@ -211,8 +211,23 @@ pub(super) fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: 
             _ => 6,
         })
     };
-    for w in &mut desc[(start + used).min(10)..10] {
-        *w = 0;
+    if crate::pipeline::hook_switch::BIND_DESC_FAST.on() {
+        let tail = (start + used).min(10);
+        match tail {
+            0..=2 => desc[2..10].fill(0),
+            3 => desc[3..10].fill(0),
+            4 => desc[4..10].fill(0),
+            5 => desc[5..10].fill(0),
+            6 => desc[6..10].fill(0),
+            7 => desc[7..10].fill(0),
+            8 => desc[8..10].fill(0),
+            9 => desc[9] = 0,
+            _ => {}
+        }
+    } else {
+        for w in &mut desc[(start + used).min(10)..10] {
+            *w = 0;
+        }
     }
     // A buffer view of a buffer: its first element into its address
     // (`VICTORY_PLACED_FOLD=1`; off by default). With it on, characters'
@@ -296,11 +311,36 @@ pub(super) fn copy_run(count: u32, dst: u64, src: u64, kind: u32) {
         crate::desc_trace::note_copy(dst, src, count, step);
     }
     if dst != 0 && src != 0 {
-        // SAFETY: both ranges are descriptor slots the title owns.
-        // SAFETY: as above.
-        unsafe {
-            std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
-        };
+        if crate::pipeline::hook_switch::BIND_DESC_FAST.on() {
+            // Overlap-safe register copies for the common 1-sampler (16 B), 1-view (32 B),
+            // and 2-view (64 B) descriptor runs: avoids libc `memmove` PLT/branch overhead.
+            // SAFETY: both ranges are descriptor slots the title owns; loads finish before stores.
+            unsafe {
+                match len {
+                    32 => {
+                        let v = (src as *const [u64; 4]).read_unaligned();
+                        (dst as *mut [u64; 4]).write_unaligned(v);
+                    }
+                    16 => {
+                        let v = (src as *const [u64; 2]).read_unaligned();
+                        (dst as *mut [u64; 2]).write_unaligned(v);
+                    }
+                    64 => {
+                        let lo = (src as *const [u64; 4]).read_unaligned();
+                        let hi = ((src + 32) as *const [u64; 4]).read_unaligned();
+                        (dst as *mut [u64; 4]).write_unaligned(lo);
+                        ((dst + 32) as *mut [u64; 4]).write_unaligned(hi);
+                    }
+                    _ => std::ptr::copy(src as *const u8, dst as *mut u8, len as usize),
+                }
+            }
+        } else {
+            // SAFETY: both ranges are descriptor slots the title owns.
+            // SAFETY: as above.
+            unsafe {
+                std::ptr::copy(src as *const u8, dst as *mut u8, len as usize)
+            };
+        }
     }
     // After the bytes are in: the heap's dirty note, the table generations and the tex-prep filter read the
     // slots the copy just wrote (`wrote` came first before, so a scan could take the range and read the old words).
