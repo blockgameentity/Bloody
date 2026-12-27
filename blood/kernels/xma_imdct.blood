@@ -1,0 +1,406 @@
+/// The arithmetic of the XMA2 decoder (`victory_formats::xma`): half-length inverse MDCT, window and overlap-add,
+/// 16-bit PCM. Every result has the bits of the Rust code: the same butterflies with the same rotations in the same
+/// order (`f64`, no fused multiply-add), only laid out so that four fit a register and no point is bit-reversed.
+///
+/// 100% safe Blood (no `std.Unsafe`), `@c_fn(..., signal_safe: true, trusted_abi: true)`, no trap in a loop.
+namespace kernels
+
+
+@inline(always)
+fn xma_at(xs: [f64], at: u64) -> simd<f64, 4> {
+    if at + 4 > xs.len() { return std.simd.f64x4.splat(0.0) }
+    std.simd.f64x4.load_slice(xs, at)
+}
+
+/// Lanes 0, 2, 4, 6.
+@inline(always)
+fn xma_evens(v: simd<f32, 8>) -> simd<f64, 4> {
+    let a = std.simd.f32x8.to_array(v)
+    std.simd.f64x4.from_array([a[0].to_f64(), a[2].to_f64(), a[4].to_f64(), a[6].to_f64()])
+}
+
+/// Lanes 7, 5, 3, 1.
+@inline(always)
+fn xma_odds_back(v: simd<f32, 8>) -> simd<f64, 4> {
+    let a = std.simd.f32x8.to_array(v)
+    std.simd.f64x4.from_array([a[7].to_f64(), a[5].to_f64(), a[3].to_f64(), a[1].to_f64()])
+}
+
+/// `e0 o3 e1 o2 e2 o1 e3 o0`, times `by`. The product stands before the shuffle so that four doubles become floats at
+/// once and one permutation follows; the other way round it was six.
+@inline(always)
+fn xma_weave(e: simd<f64, 4>, o: simd<f64, 4>, by: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f64x4.to_array(e)
+    let b = std.simd.f64x4.to_array(o)
+    let c = std.simd.f32x8.to_array(std.simd.f32x8.from_array([
+        a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32(),
+        b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32(),
+    ]) * by)
+    std.simd.f32x8.from_array([c[0], c[7], c[1], c[6], c[2], c[5], c[3], c[4]])
+}
+
+@inline(always)
+fn xma_back(v: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.to_array(v)
+    std.simd.f32x8.from_array([a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]])
+}
+
+/// Stores four vectors as the columns of a 4x4 block at `at`.
+@inline(always) @overflow(wrap)
+fn xma_store_columns(a: simd<f64, 4>, b: simd<f64, 4>, c: simd<f64, 4>, d: simd<f64, 4>, mut dst: [f64], at: u64) {
+    if at + 16 > dst.len() { return }
+    let a0 = std.simd.f64x4.to_array(a)
+    let a1 = std.simd.f64x4.to_array(b)
+    let a2 = std.simd.f64x4.to_array(c)
+    let a3 = std.simd.f64x4.to_array(d)
+    // Stage 1: interleave pairs (triggers vunpcklpd / vunpckhpd).
+    let t0 = std.simd.f64x4.from_array([a0[0], a1[0], a0[2], a1[2]])
+    let t1 = std.simd.f64x4.from_array([a0[1], a1[1], a0[3], a1[3]])
+    let t2 = std.simd.f64x4.from_array([a2[0], a3[0], a2[2], a3[2]])
+    let t3 = std.simd.f64x4.from_array([a2[1], a3[1], a2[3], a3[3]])
+    // Stage 2: merge halves (triggers vinsertf128 / vperm2f128).
+    let t0a = std.simd.f64x4.to_array(t0)
+    let t1a = std.simd.f64x4.to_array(t1)
+    let t2a = std.simd.f64x4.to_array(t2)
+    let t3a = std.simd.f64x4.to_array(t3)
+    std.simd.f64x4.store_slice(std.simd.f64x4.from_array([t0a[0], t0a[1], t2a[0], t2a[1]]), mut dst, at)
+    std.simd.f64x4.store_slice(std.simd.f64x4.from_array([t1a[0], t1a[1], t3a[0], t3a[1]]), mut dst, at + 4)
+    std.simd.f64x4.store_slice(std.simd.f64x4.from_array([t0a[2], t0a[3], t2a[2], t2a[3]]), mut dst, at + 8)
+    std.simd.f64x4.store_slice(std.simd.f64x4.from_array([t1a[2], t1a[3], t3a[2], t3a[3]]), mut dst, at + 12)
+}
+
+/// Two radix-2 stages, `l` and `2l`, from `x` to `y` (real parts at 0, imaginary parts at `m`).
+@inline(always) @overflow(wrap)
+fn xma_radix4(x: [f64], mut y: [f64], tw: [f64], m: u64, l: u64) {
+    if y.len() < 2 * m || x.len() < 2 * m || tw.len() < 2 * m { return }
+    let q = m >> 2
+    let j: u64 = 0
+    while j < q {
+        let k: u64 = 0
+        while k < l {
+            let i = j + k
+            let w1r = xma_at(tw, l + k)
+            let w1i = xma_at(tw, m + l + k)
+            let br = xma_at(x, i + 2 * q)
+            let bi = xma_at(x, m + i + 2 * q)
+            let dr = xma_at(x, i + 3 * q)
+            let di = xma_at(x, m + i + 3 * q)
+            let ar = xma_at(x, i)
+            let ai = xma_at(x, m + i)
+            let cr = xma_at(x, i + q)
+            let ci = xma_at(x, m + i + q)
+            let tr = br * w1r - bi * w1i
+            let ti = br * w1i + bi * w1r
+            let ur = dr * w1r - di * w1i
+            let ui = dr * w1i + di * w1r
+            let p0r = ar + tr
+            let p0i = ai + ti
+            let p1r = ar - tr
+            let p1i = ai - ti
+            let q0r = cr + ur
+            let q0i = ci + ui
+            let q1r = cr - ur
+            let q1i = ci - ui
+            let w2r = xma_at(tw, 2 * l + k)
+            let w2i = xma_at(tw, m + 2 * l + k)
+            let w3r = xma_at(tw, 3 * l + k)
+            let w3i = xma_at(tw, m + 3 * l + k)
+            let vr = q0r * w2r - q0i * w2i
+            let vi = q0r * w2i + q0i * w2r
+            let zr = q1r * w3r - q1i * w3i
+            let zi = q1r * w3i + q1i * w3r
+            let o = 4 * j + k
+            std.simd.f64x4.store_slice(p0r + vr, mut y, o)
+            std.simd.f64x4.store_slice(p1r + zr, mut y, o + l)
+            std.simd.f64x4.store_slice(p0r - vr, mut y, o + 2 * l)
+            std.simd.f64x4.store_slice(p1r - zr, mut y, o + 3 * l)
+            std.simd.f64x4.store_slice(p0i + vi, mut y, m + o)
+            std.simd.f64x4.store_slice(p1i + zi, mut y, m + o + l)
+            std.simd.f64x4.store_slice(p0i - vi, mut y, m + o + 2 * l)
+            std.simd.f64x4.store_slice(p1i - zi, mut y, m + o + 3 * l)
+            k += 4
+        }
+        j += l
+    }
+}
+
+/// Rotates the coefficients into `x`.
+@inline(always) @overflow(wrap)
+fn xma_pre(input: [f32], mut x: [f64], rot: [f64], m: u64) {
+    let k: u64 = 0
+    while k < m >> 1 {
+        let h = m - 4 - k
+        let lo = std.simd.f32x8.load_slice(input, 2 * k)
+        let hi = std.simd.f32x8.load_slice(input, 2 * h)
+        let a = xma_evens(lo)
+        let b = xma_odds_back(hi)
+        let c = xma_at(rot, k)
+        let s = xma_at(rot, m + k)
+        std.simd.f64x4.store_slice(a * c - b * s, mut x, k)
+        std.simd.f64x4.store_slice(a * s + b * c, mut x, m + k)
+        let a2 = xma_evens(hi)
+        let b2 = xma_odds_back(lo)
+        let c2 = xma_at(rot, h)
+        let s2 = xma_at(rot, m + h)
+        std.simd.f64x4.store_slice(a2 * c2 - b2 * s2, mut x, h)
+        std.simd.f64x4.store_slice(a2 * s2 + b2 * c2, mut x, m + h)
+        k += 4
+    }
+}
+
+/// The first two stages, whose outputs interleave.
+@inline(always) @overflow(wrap)
+fn xma_first(x: [f64], mut y: [f64], tw: [f64], m: u64) {
+    let q = m >> 2
+    let one = std.simd.f64x4.splat(tw[1])
+    let nil = std.simd.f64x4.splat(tw[m + 1])
+    let c0 = std.simd.f64x4.splat(tw[2])
+    let s0 = std.simd.f64x4.splat(tw[m + 2])
+    let c1 = std.simd.f64x4.splat(tw[3])
+    let s1 = std.simd.f64x4.splat(tw[m + 3])
+    let j: u64 = 0
+    while j < q {
+        let ar = xma_at(x, j)
+        let ai = xma_at(x, m + j)
+        let cr = xma_at(x, j + q)
+        let ci = xma_at(x, m + j + q)
+        let br = xma_at(x, j + 2 * q)
+        let bi = xma_at(x, m + j + 2 * q)
+        let dr = xma_at(x, j + 3 * q)
+        let di = xma_at(x, m + j + 3 * q)
+        // The rotation (1, 0) is multiplied out too: it decides the sign of a zero.
+        let tr = br * one - bi * nil
+        let ti = br * nil + bi * one
+        let ur = dr * one - di * nil
+        let ui = dr * nil + di * one
+        let p0r = ar + tr
+        let p0i = ai + ti
+        let p1r = ar - tr
+        let p1i = ai - ti
+        let q0r = cr + ur
+        let q0i = ci + ui
+        let q1r = cr - ur
+        let q1i = ci - ui
+        let vr = q0r * c0 - q0i * s0
+        let vi = q0r * s0 + q0i * c0
+        let zr = q1r * c1 - q1i * s1
+        let zi = q1r * s1 + q1i * c1
+        xma_store_columns(p0r + vr, p1r + zr, p0r - vr, p1r - zr, mut y, 4 * j)
+        xma_store_columns(p0i + vi, p1i + zi, p0i - vi, p1i - zi, mut y, m + 4 * j)
+        j += 4
+    }
+}
+
+/// The last stage of an odd number of them.
+@inline(always) @overflow(wrap)
+fn xma_radix2(x: [f64], mut y: [f64], tw: [f64], m: u64) {
+    let l = m >> 1
+    let k: u64 = 0
+    while k < l {
+        let wr = xma_at(tw, l + k)
+        let wi = xma_at(tw, m + l + k)
+        let ar = xma_at(x, k)
+        let ai = xma_at(x, m + k)
+        let br = xma_at(x, l + k)
+        let bi = xma_at(x, m + l + k)
+        let tr = br * wr - bi * wi
+        let ti = br * wi + bi * wr
+        std.simd.f64x4.store_slice(ar + tr, mut y, k)
+        std.simd.f64x4.store_slice(ai + ti, mut y, m + k)
+        std.simd.f64x4.store_slice(ar - tr, mut y, l + k)
+        std.simd.f64x4.store_slice(ai - ti, mut y, m + l + k)
+        k += 4
+    }
+}
+
+/// Rotates the transform and stores the samples, each block of four points with its mirror.
+@inline(always) @overflow(wrap)
+fn xma_post(x: [f64], mut out: [f32], rot: [f64], m: u64, scale: f32) {
+    let sc = std.simd.f32x8.splat(scale)
+    let k: u64 = 0
+    while k < m >> 1 {
+        let h = m - 4 - k
+        let r = xma_at(x, k)
+        let i = xma_at(x, m + k)
+        let c = xma_at(rot, 2 * m + k)
+        let s = xma_at(rot, 3 * m + k)
+        let r2 = xma_at(x, h)
+        let i2 = xma_at(x, m + h)
+        let c2 = xma_at(rot, 2 * m + h)
+        let s2 = xma_at(rot, 3 * m + h)
+        let wr = r * c - i * s
+        let wi = r * s + i * c
+        let wr2 = r2 * c2 - i2 * s2
+        let wi2 = r2 * s2 + i2 * c2
+        std.simd.f32x8.store_slice(xma_weave(-wi, wr2, sc), mut out, 2 * k)
+        std.simd.f32x8.store_slice(xma_weave(-wi2, wr, sc), mut out, 2 * h)
+        k += 4
+    }
+}
+
+/// `m` is a constant at each call below, so every index is known to fit.
+@inline(always) @overflow(wrap)
+fn xma_imdct_m(input: [f32], mut out: [f32], rot: [f64], tw: [f64], mut a: [f64], mut b: [f64], scale: f32, m: u64) {
+    xma_pre(input, mut a, rot, m)
+    xma_first(a, mut b, tw, m)
+    xma_radix4(b, mut a, tw, m, 4)
+    if m == 64 {
+        xma_radix4(a, mut b, tw, m, 16)
+        xma_post(b, mut out, rot, m, scale)
+    } else if m == 128 {
+        xma_radix4(a, mut b, tw, m, 16)
+        xma_radix2(b, mut a, tw, m)
+        xma_post(a, mut out, rot, m, scale)
+    } else {
+        xma_radix4(a, mut b, tw, m, 16)
+        xma_radix4(b, mut a, tw, m, 64)
+        xma_post(a, mut out, rot, m, scale)
+    }
+}
+
+@inline(always)
+fn xma_sized(input: [f32], out: [f32], rot: [f64], tw: [f64], a: [f64], b: [f64], n: u64) -> bool {
+    input.len() == n && out.len() == n && rot.len() == 2 * n && tw.len() == n && a.len() == n && b.len() == n
+}
+
+/// `n` = 128, 256 or 512 coefficients to samples, `m = n / 2`. `rot`: `4m` words, the rotations before (real, imaginary)
+/// and after. `tw`: `2m` words, real and imaginary, the stage of half length `l` at `l`. `a`, `b`: `2m` words of scratch.
+/// 1 = done, 0 = another size or a slice of the wrong length (nothing written).
+@c_fn("victory_blood_xma_imdct", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_xma_imdct(
+    input: [f32],
+    mut out: [f32],
+    rot: [f64],
+    tw: [f64],
+    mut a: [f64],
+    mut b: [f64],
+    scale: f32,
+) -> u32 {
+    // Each length against the constant itself: that is what tells the compiler that every index fits.
+    if xma_sized(input, out, rot, tw, a, b, 128) {
+        xma_imdct_m(input, mut out, rot, tw, mut a, mut b, scale, 64)
+    } else if xma_sized(input, out, rot, tw, a, b, 256) {
+        xma_imdct_m(input, mut out, rot, tw, mut a, mut b, scale, 128)
+    } else if xma_sized(input, out, rot, tw, a, b, 512) {
+        xma_imdct_m(input, mut out, rot, tw, mut a, mut b, scale, 256)
+    } else {
+        return 0
+    }
+    1
+}
+
+/// `n` is a constant at each call below.
+@inline(always) @overflow(wrap)
+fn xma_window_n(mut block: [f32], window: [f32], n: u64) {
+    let k: u64 = 0
+    while k < n >> 1 {
+        let h = n - 8 - k
+        let s0 = std.simd.f32x8.load_slice(block, k)
+        let s1 = xma_back(std.simd.f32x8.load_slice(block, h))
+        let wi = std.simd.f32x8.load_slice(window, k)
+        let wj = xma_back(std.simd.f32x8.load_slice(window, h))
+        std.simd.f32x8.store_slice(s0 * wj - s1 * wi, mut block, k)
+        std.simd.f32x8.store_slice(xma_back(s0 * wi + s1 * wj), mut block, h)
+        k += 8
+    }
+}
+
+/// Window and overlap-add in place: the first half of `block` is the previous block's tail, the second this one's head.
+/// Both are 128, 256 or 512 long. 1 = done, 0 = refused.
+@c_fn("victory_blood_xma_window", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_xma_window(mut block: [f32], window: [f32]) -> u32 {
+    let n = window.len()
+    if block.len() != n {
+        return 0
+    }
+    if n == 128 {
+        xma_window_n(mut block, window, 128)
+    } else if n == 256 {
+        xma_window_n(mut block, window, 256)
+    } else if n == 512 {
+        xma_window_n(mut block, window, 512)
+    } else {
+        return 0
+    }
+    1
+}
+
+/// `round(v * 32768)`, halves away from zero, held to 16 bits; NaN is 0.
+@inline(always)
+fn xma_round(v: simd<f32, 8>) -> simd<i32, 8> {
+    let x = v * std.simd.f32x8.splat(32768.0f32)
+    let lo = std.simd.f32x8.splat(-32768.0f32)
+    let hi = std.simd.f32x8.splat(32767.0f32)
+    // These selects keep a NaN.
+    let y = std.simd.f32x8.select(x < lo, lo, x)
+    let z = std.simd.f32x8.select(y > hi, hi, y)
+    // The largest value under one half: adding one half itself would round 0.49999997 up.
+    let half = std.simd.f32x8.splat(0.49999997f32)
+    let xs = std.simd.f32x8.to_array(z + std.simd.f32x8.select(z < std.simd.f32x8.splat(0.0f32), -half, half))
+    std.simd.i32x8.from_array([xs[0].to_i32(), xs[1].to_i32(), xs[2].to_i32(), xs[3].to_i32(),
+                                xs[4].to_i32(), xs[5].to_i32(), xs[6].to_i32(), xs[7].to_i32()])
+}
+
+/// One channel. The lengths are equal, a multiple of 8 up to 4096. 1 = done, 0 = refused.
+@c_fn("victory_blood_xma_pcm1", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_xma_pcm1(l: [f32], mut out: [i16]) -> u32 {
+    let n = l.len()
+    if out.len() != n || (n & 7) != 0 || n < 8 || n > 4096 {
+        return 0
+    }
+    let i: u64 = 0
+    let last = n - 8
+    while i <= last {
+        let a = std.simd.i32x8.to_array(xma_round(std.simd.f32x8.load_slice(l, i)))
+        std.simd.i16x8.store_slice(std.simd.i16x8.from_array([
+            a[0].to_i16(), a[1].to_i16(), a[2].to_i16(), a[3].to_i16(),
+            a[4].to_i16(), a[5].to_i16(), a[6].to_i16(), a[7].to_i16(),
+        ]), mut out, i)
+        i += 8
+    }
+    1
+}
+
+/// Two channels, interleaved into `out`. 1 = done, 0 = refused.
+@c_fn("victory_blood_xma_pcm2", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_xma_pcm2(l: [f32], r: [f32], mut out: [i16]) -> u32 {
+    let n = l.len()
+    if n < 8 || n > 4096 || r.len() != n || out.len() != 2 * n || (n & 7) != 0 {
+        return 0
+    }
+    let i: u64 = 0
+    let last = n - 8
+    while i <= last {
+        let a = xma_round(std.simd.f32x8.load_slice(l, i))
+        let b = xma_round(std.simd.f32x8.load_slice(r, i))
+        // A pair of samples is one 32-bit word.
+        let w = (a & std.simd.i32x8.splat(0xffffi32)) | (b << std.simd.i32x8.splat(16i32))
+        let p = std.simd.i32x8.to_array(w)
+        std.simd.i16x16.store_slice(std.simd.i16x16.from_array([
+            p[0].to_i16(), (p[0] >> 16).to_i16(), p[1].to_i16(), (p[1] >> 16).to_i16(),
+            p[2].to_i16(), (p[2] >> 16).to_i16(), p[3].to_i16(), (p[3] >> 16).to_i16(),
+            p[4].to_i16(), (p[4] >> 16).to_i16(), p[5].to_i16(), (p[5] >> 16).to_i16(),
+            p[6].to_i16(), (p[6] >> 16).to_i16(), p[7].to_i16(), (p[7] >> 16).to_i16(),
+        ]), mut out, 2 * i)
+        i += 8
+    }
+    1
+}
+
+extern service XmaSyms {
+    @c_symbol("victory_blood_xma_imdct")
+    fn imdct() -> std.ffi.CFn<fn([f32], mut [f32], [f64], [f64], mut [f64], mut [f64], f32) -> u32>
+    @c_symbol("victory_blood_xma_window")
+    fn window() -> std.ffi.CFn<fn(mut [f32], [f32]) -> u32>
+    @c_symbol("victory_blood_xma_pcm1")
+    fn pcm1() -> std.ffi.CFn<fn([f32], mut [i16]) -> u32>
+    @c_symbol("victory_blood_xma_pcm2")
+    fn pcm2() -> std.ffi.CFn<fn([f32], [f32], mut [i16]) -> u32>
+}
+
+/// Roots the `@c_fn` symbols in the staticlib.
+@export("victory_blood_xma_anchor")
+pub fn victory_blood_xma_anchor() -> u64 needs { XmaSyms } {
+    (std.ffi.CFn.raw(XmaSyms.imdct()) ^ std.ffi.CFn.raw(XmaSyms.window()))
+        ^ (std.ffi.CFn.raw(XmaSyms.pcm1()) ^ std.ffi.CFn.raw(XmaSyms.pcm2()))
+}

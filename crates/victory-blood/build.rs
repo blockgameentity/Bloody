@@ -47,6 +47,7 @@ fn main() {
         "spirv_scan.blood",
         "mapped_diff.blood",
         "dirty_fold.blood",
+        "xma_imdct.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

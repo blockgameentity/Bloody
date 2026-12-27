@@ -11,10 +11,12 @@
 //! under GPL-3.0-or-later) restricted to what XMA needs: at most two
 //! channels, four subframe sizes (512 down to 128), no LFE channel.
 
+mod kernels;
 mod tables;
 
 use std::sync::OnceLock;
 
+pub use kernels::{Kernels, RUST};
 use tables::*;
 
 pub const PACKET_BYTES: usize = 2048;
@@ -564,6 +566,7 @@ impl Channel {
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
+    kernels: &'static Kernels,
     channels: usize,
     num_sfb: [usize; BLOCK_SIZES],
     sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
@@ -586,6 +589,15 @@ pub struct Decoder {
 /// the sample rate, which sets the scale factor band layout.
 impl Decoder {
     pub fn new(channels: usize, sample_rate: u32) -> Decoder {
+        Self::with_kernels(channels, sample_rate, &RUST)
+    }
+
+    /// [`Decoder::new`] with other versions of its arithmetic.
+    pub fn with_kernels(
+        channels: usize,
+        sample_rate: u32,
+        kernels: &'static Kernels,
+    ) -> Decoder {
         let channels = channels.clamp(1, 2);
         let rate = match sample_rate {
             r if r > 44_100 => 48_000,
@@ -629,6 +641,7 @@ impl Decoder {
             }
         }
         Decoder {
+            kernels,
             channels,
             num_sfb,
             sfb_offsets,
@@ -675,11 +688,9 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        for i in 0..FRAME_SAMPLES {
-            for c in 0..self.channels {
-                out.push(to_i16(self.ch[c].out[i]));
-            }
-        }
+        let [left, right] = &self.ch;
+        let right = (self.channels > 1).then_some(&right.out[..FRAME_SAMPLES]);
+        (self.kernels.pcm)(&left.out[..FRAME_SAMPLES], right, out);
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
         }
@@ -1123,7 +1134,7 @@ impl Decoder {
                         *t = c * quant;
                     }
                 }
-                imdct_half(
+                (self.kernels.imdct)(
                     &tmp[..subframe_len],
                     &mut ch.out[at..at + subframe_len],
                     scale,
@@ -1144,7 +1155,7 @@ impl Decoder {
                 start += (winlen - subframe_len) / 2;
                 winlen = subframe_len;
             }
-            window_overlap(
+            (self.kernels.window)(
                 &mut ch.out[start..start + winlen],
                 &windows()[log2(winlen) as usize - 7],
             );

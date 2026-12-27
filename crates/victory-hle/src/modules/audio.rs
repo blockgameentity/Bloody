@@ -313,6 +313,16 @@ pub extern "win64" fn AcpHalReleaseShapeContexts() -> HRESULT {
 
 use victory_formats::xma;
 
+fn xma_kernels() -> &'static xma::Kernels {
+    static K: OnceLock<&'static xma::Kernels> = OnceLock::new();
+    *K.get_or_init(|| {
+        if std::env::var_os("VICTORY_BLOOD_XMA").is_some_and(|v| v == "0") {
+            return &xma::RUST;
+        }
+        victory_blood::xma::kernels().unwrap_or(&xma::RUST)
+    })
+}
+
 const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
 const DISABLE_XMA: u32 = 7;
@@ -612,7 +622,7 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     };
     let decoder = voice.decoder.get_or_insert_with(|| {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
+        xma::Decoder::with_kernels(channels, RATES[context.field(1, 27, 2) as usize], xma_kernels())
     });
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
