@@ -117,9 +117,21 @@ pub fn hash16(container: &[u8]) -> String {
 /// `ARCHDIFF_PS_OPEN=1` (with `ARCHDIFF_PS_AS_CS`): no branch is taken and no lane leaves EXEC, so every instruction runs
 /// once, in code order, in every lane, on both sides. For what lies behind tests of depth and coverage, which no seed
 /// passes while the position reads zero. The control flow itself is not compared then.
+///
+/// `s_ff1` of a lane mask for a `v_readlane` finds the first live lane of EXEC, not of the mask: behind an open guard the
+/// mask can be empty, and lane -1 is lane 63 on the console and 31 in a half (nothing reads it with the guard in place).
 fn open_guards(code: &mut [u8], list: &[victory_shader::gfx10::Instruction]) {
     const NOP: u32 = 0xBF80_0000;
-    for inst in list {
+    for (k, inst) in list.iter().enumerate() {
+        if matches!(inst.name(), Some("s_ff1_i32_b64" | "s_ff1_i32_b32")) {
+            let picks = u32::from_le_bytes(code[inst.offset..][..4].try_into().unwrap()) >> 16 & 0x7f;
+            // VOP3 `v_readlane_b32`: the lane select is source 1.
+            let reads = |i: &victory_shader::gfx10::Instruction| i.name() == Some("v_readlane_b32") && i.words[1] >> 9 & 0x1ff == picks;
+            if list[k + 1..].iter().take(200).any(reads) {
+                code[inst.offset] = 126;
+                continue;
+            }
+        }
         let name = inst.name().unwrap_or("");
         let w = inst.words[0];
         let dst = w >> 16 & 0x7f;
@@ -199,4 +211,22 @@ pub fn ps_as_cs(program: NativeProgram) -> NativeProgram {
     // host halves at host wave 32.
     let threads = std::env::var("ARCHDIFF_PS_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
     NativeProgram { stage: HwStage::Cs, io: StageIo::Cs(ComputeIo { rsrc2: users << 1, threads: [threads, 1, 1] }), code, ..program }
+}
+
+/// The first live lane for a `v_readlane` is taken from EXEC (`2c44e4b2`'s idiom); a bit search for anything else stays.
+#[test]
+fn open_guards_never_reads_lane_minus_one() {
+    let words = [
+        0x8780_7E4Cu32, // s_and_b64 s[0:1], s[76:77], exec
+        0xBE80_1400,    // s_ff1_i32_b64 s0, s[0:1]
+        0xD760_0016,    // v_readlane_b32 s22, v50, s0
+        0x0000_0132,
+        0xBE84_1404, // s_ff1_i32_b64 s4, s[4:5], read by no v_readlane
+        0xBF81_0000,
+    ];
+    let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let list = victory_shader::gfx10::decode(&code).unwrap();
+    open_guards(&mut code, &list);
+    let after: Vec<u32> = code.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    assert_eq!(after, [words[0], 0xBE80_147E, words[2], words[3], words[4], words[5]]);
 }

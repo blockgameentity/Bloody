@@ -529,6 +529,8 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   Run three kinds of data (default, `ARCHDIFF_FLOATS=1`, `CENSUS_SMALL=1`): `e484f336` has a store block only a constant 0 reaches. `CENSUS_SPV=<dir>` compares modules taken from a run's SPIR-V cache.
 - **Is a program the console's? (2026-12-26):** `CONSOLE_LIST=<file of hashes> CENSUS_CODE=0..16001 cargo nextest run -p victory-spirv-emit --lib console_census --no-capture` runs each compute program
   on 3 seeds against the RDNA2 reference. `STORES` = the shipped module stores something else (look at it); `registers only` = a dead leftover. `CONSOLE_FIRST=1` names the first differing instruction.
+  Pixel programs: `ARCHDIFF_STAGE=ps ARCHDIFF_PS_AS_CS=1 ARCHDIFF_PS_OPEN=1` (guards forced open) with `ARCHDIFF_NEAR=1 ARCHDIFF_SAME_MATH=1` (last bits of `sin`, `cos`, `exp2`, `log2` are no
+  difference). `ARCHDIFF_IGNORE=Scc,ub:` lets `CONSOLE_FIRST=1` pass over dead SCCs and simulator notes. With `ARCHDIFF_TEXEL` a first difference at a d16, gather, 1D or 3D image read is the texture model: run again without it.
 - **Refused loads read a zero page, and compares with a known answer are gone (2026-12-25, `VICTORY_ZERO_REDIRECT`, `VICTORY_KNOWN_RANGE`, default on, keyed;
   `VICTORY_SPILL_LANES` and `VICTORY_IMAGE_QUERY_NESTED` are on now too).** ~7 % less machine code in the heavy kernels; frame time not proved (one load, void). Which other
   switches were priced and left off: `docs/status/zero-redirect-known-range-2026-12-25.md`.

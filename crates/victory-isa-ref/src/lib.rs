@@ -67,6 +67,7 @@ pub mod buffer;
 pub mod corpus;
 pub mod float;
 pub mod half;
+pub mod host_math;
 pub mod lane;
 pub mod mask;
 pub mod op;

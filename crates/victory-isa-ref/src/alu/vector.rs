@@ -11,6 +11,7 @@ use crate::bits::{
     reverse_bits32, shl32,
 };
 use crate::float::{clamp_01, frexp_exp, frexp_mant, ldexp, max_num, min_num, mul_legacy};
+use crate::host_math;
 use crate::op::{Dest, Op};
 use crate::reg::{Mask, WAVE_LANES};
 use crate::run::{Field, Operands, Outputs};
@@ -223,11 +224,11 @@ pub(super) fn eval(op: Op, operands: &Operands, field: Field, out: &mut Outputs)
         VRcpF32 | VRcpIflagF32 => (finish(operands, (1.0 / f64::from(f32::from_bits(a))) as f32), None),
         VRsqF32 => (finish(operands, (1.0 / f64::from(f32::from_bits(a)).sqrt()) as f32), None),
         VSqrtF32 => (finish(operands, f64::from(f32::from_bits(a)).sqrt() as f32), None),
-        VExpF32 => (finish(operands, f64::from(f32::from_bits(a)).exp2() as f32), None),
-        VLogF32 => (finish(operands, f64::from(f32::from_bits(a)).log2() as f32), None),
+        VExpF32 => (finish(operands, host_math::exp2(f32::from_bits(a))), None),
+        VLogF32 => (finish(operands, host_math::log2(f32::from_bits(a))), None),
         // `v_sin_f32`/`v_cos_f32` take their input in revolutions.
-        VSinF32 => (finish(operands, turns(f32::from_bits(a), 0)), None),
-        VCosF32 => (finish(operands, turns(f32::from_bits(a), 1)), None),
+        VSinF32 => (finish(operands, host_math::turns(f32::from_bits(a), 0)), None),
+        VCosF32 => (finish(operands, host_math::turns(f32::from_bits(a), 1)), None),
 
         _ => unreachable!("{} is not a vector value instruction", op.name()),
     };
@@ -473,31 +474,4 @@ fn compare(op: Op, operands: &Operands, out: &mut Outputs) {
 /// Bits 23:0 of a word, sign-extended from bit 23.
 fn i24(x: u32) -> i32 {
     ((x << 8) as i32) >> 8
-}
-
-/// The sine of `x` turns (`quarter` 0) or its cosine (1), exact at the quarter turns: `cos(0.25)` is 0, where the cosine
-/// of a rounded `pi / 2` is 6e-17, and a program that divides by it or stores it has something else.
-fn turns(x: f32, quarter: i64) -> f32 {
-    if x == 0.0 && quarter == 0 {
-        return x; // RDNA2 ISA, V_SIN_F32: sin(-0) is -0
-    }
-    let t = f64::from(x) - f64::from(x).round();
-    let q = (t * 4.0).round();
-    let (sin, cos) = ((t - q / 4.0) * std::f64::consts::TAU).sin_cos();
-    let v = match (q as i64 + quarter).rem_euclid(4) {
-        0 => sin,
-        1 => cos,
-        2 => -sin,
-        _ => -cos,
-    };
-    (v + 0.0) as f32
-}
-
-#[test]
-fn quarter_turns_are_exact() {
-    let all = |q| [0.0, 0.25, 0.5, 0.75, 1.0, -0.25, 7.5].map(|x| turns(x, q));
-    assert_eq!(all(0), [0.0, 1.0, 0.0, -1.0, 0.0, -1.0, 0.0]);
-    assert_eq!(all(1), [1.0, 0.0, -1.0, 0.0, 1.0, 0.0, -1.0]);
-    assert!(turns(-0.0, 0).is_sign_negative());
-    assert!((turns(0.1, 0) - 0.587_785_24).abs() < 1e-6 && (turns(1.9, 1) - 0.809_017).abs() < 1e-6);
 }

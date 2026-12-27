@@ -159,6 +159,8 @@ thread_local! {
 /// Runs `program`'s workgroup for `seed` on a host of `host`-lane subgroups (32 or 64).
 pub fn compare(program: &NativeProgram, seed: u64, host: u32, live: Option<&BTreeSet<Reg>>) -> WgVerdict {
     silence_panics();
+    // `ARCHDIFF_SAME_MATH=1`: last bits of sine, cosine, `exp2` and `log2` are not a difference (`victory_isa_ref::host_math`).
+    victory_isa_ref::host_math::set(std::env::var_os("ARCHDIFF_SAME_MATH").is_some());
     match super::float_env::scoped(program, || inner(program, seed, host, live)) {
         Ok(v) => v,
         Err(e) => WgVerdict::Skip(e),

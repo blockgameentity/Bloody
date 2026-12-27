@@ -24,7 +24,7 @@ pub fn first_divergence(e: &Entry, seed: u64, host: u32, stride: usize) -> Optio
     let cut = |k: usize| {
         let program = archive::end_after(&e.program, &list, k);
         let live = archive::read_after(&e.program, list[k].offset);
-        wg::compare(&program, seed, host, Some(&live))
+        leave_out(wg::compare(&program, seed, host, Some(&live)))
     };
     let stride = stride.max(1);
     // `ARCHDIFF_FROM=<k>`: start the scan at instruction k (past a divergence already explained).
@@ -40,6 +40,14 @@ pub fn first_divergence(e: &Entry, seed: u64, host: u32, stride: usize) -> Optio
         }
     }
     None
+}
+
+/// `ARCHDIFF_IGNORE=Scc,ub:`: the scan passes over differences whose class holds one of these words (a dead SCC, the
+/// simulator's notes on unset registers), so it names the first one that matters.
+fn leave_out(verdict: WgVerdict) -> WgVerdict {
+    let (WgVerdict::Mismatch(m), Ok(words)) = (&verdict, std::env::var("ARCHDIFF_IGNORE")) else { return verdict };
+    let left: Vec<_> = m.iter().filter(|c| !words.split(',').any(|w| !w.is_empty() && c.0.contains(w))).cloned().collect();
+    if left.is_empty() { WgVerdict::Match { invocations: 0, registers: 0, stores: 0 } } else { WgVerdict::Mismatch(left) }
 }
 
 #[test]
