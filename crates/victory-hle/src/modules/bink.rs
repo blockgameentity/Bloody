@@ -1,10 +1,4 @@
-let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
-        let skip = m.frames > 0 && skips(mode, looping, first);
-        // The conversion draws of a skipped movie are left out (its planes were never
-        // decoded); those of a movie that plays must run.
-        if mode == Mode::Boot as u8 {
-            victory_gpu::set_skip_all_movies(skip);
-        }//! Skipping the title's Bink movies (`VICTORY_SKIP_BINK`). The title's own
+//! Skipping the title's Bink movies (`VICTORY_SKIP_BINK`). The title's own
 //! Bink DLL stays loaded and opens every movie as before, but a movie that is
 //! skipped is put on its last frame before its first one is shown and no
 //! frame of it is decoded, so the title's own end-of-movie check ends it at
@@ -234,7 +228,13 @@ fn skipped(movie: *mut Movie) -> bool {
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
         let looping = m.open_flags & WILL_LOOP != 0;
-        let skip = mode != Mode::Off as u8 && m.frames > 0 && (!looping || mode == Mode::All as u8);
+        let first = !FIRST_SEEN.swap(true, Ordering::Relaxed);
+        let skip = m.frames > 0 && skips(mode, looping, first);
+        // The conversion draws of a skipped movie are left out (its planes were never
+        // decoded); those of a movie that plays must run.
+        if mode == Mode::Boot as u8 {
+            victory_gpu::set_skip_all_movies(skip);
+        }
         // The movie is on screen from the first player call until BinkClose,
         // including skipped movies held on their last frame and long gaps
         // between wrapped calls. Keep frame generation off for all of it.
