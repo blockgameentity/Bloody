@@ -334,10 +334,15 @@ fn detect_context(header: &[u32; 5], insts: &[Inst]) -> Option<ModuleCtx> {
             }
             let Some(&bank_k) = defs.get(&slot.ops[2]) else { return false };
             let bank = &insts[bank_k];
-            if bank.op != OP_IMUL || bank.ops.len() != 4 {
-                return false;
-            }
-            if const_val.get(&bank.ops[3]) != Some(&half) {
+            let is_mul = bank.op == OP_IMUL
+                && bank.ops.len() == 4
+                && const_val.get(&bank.ops[3]) == Some(&half);
+            let is_shl = super::wave_barrier_opt::enabled()
+                && bank.op == OP_SHIFT_LEFT_LOGICAL
+                && bank.ops.len() == 4
+                && half.is_power_of_two()
+                && const_val.get(&bank.ops[3]) == Some(&half.trailing_zeros());
+            if !is_mul && !is_shl {
                 return false;
             }
             insts[k + 1..insts.len().min(k + 8)].iter().any(|b| {

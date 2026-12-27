@@ -206,6 +206,14 @@ fn scan_module(w: &[u32], insts: &[Inst]) -> Option<Meta> {
             continue;
         }
         match i.op {
+            OP_VARIABLE => {
+                // Only an initializer operand (o[3..]) is a use; o[1] is the variable's own definition.
+                for &id in o.get(3..).unwrap_or(&[]) {
+                    if let Some(&root) = derived.get(&id) {
+                        disqualified.insert(root);
+                    }
+                }
+            }
             OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if o.len() >= 3 => {
                 if let Some(&root) = derived.get(&o[2]) {
                     if o[3..].iter().any(|id| derived.contains_key(id)) {
