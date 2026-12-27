@@ -435,6 +435,7 @@ mod dual_source_spirv;
 pub(crate) mod quad_mask;
 mod quad_mask_spirv;
 mod output_kinds;
+mod vertex_fit;
 pub(crate) mod vertex_layout;
 pub mod vk_cache;
 mod vk_cache_rotate;

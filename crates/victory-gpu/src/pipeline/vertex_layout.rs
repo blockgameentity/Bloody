@@ -46,6 +46,9 @@ pub(crate) fn described(attributes: &[(u32, u8)], stride: u32, elements: &Arc<[(
         3 => victory_vulkan::stream::handles::format(106), // R32G32B32_SFLOAT
         _ => victory_vulkan::stream::handles::format(109), // R32G32B32A32_SFLOAT
     };
+    // Joined by component count where the list position is wrong or nothing was stated.
+    let fitted = super::vertex_fit::fit(attributes, stride, elements);
+    let elements: &[(u32, u32, u32)] = fitted.as_deref().unwrap_or(elements);
     let use_pso = elements.len() == attributes.len() && !elements.is_empty();
     // A single 3- or 4-component float attribute packed into an 8-byte vertex
     // (light volume spheres/cones: `VSPointLight`, `VSSpotLight`, `VSCapsuleLight`,

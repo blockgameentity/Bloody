@@ -230,6 +230,14 @@ and 64 s; that they belong to those shots is inferred.
 waits while a movie is shown: set `VICTORY_DUMP_AT_MOVIE_CAP_S=0` with it.
 Decoded video has not been checked on a picture of this title yet.
 
+w418 is the first run that played them. The DLL decodes on the CPU and the
+planes arrived; the quad was drawn wrong. `VS_Bink` (`3dd54c557d5b49aa`)
+declares position, uv, colour, the 24-byte vertex holds position, colour, uv,
+and its pipeline states no input elements. We read the colour at byte 20, the
+uv's v: 1.0f as RGBA8 is (0, 0, 0.5, 0.25). The movie was thus multiplied by
+blue and blended at up to 25 %, and sampled along its left column only.
+Fixed by `pipeline/vertex_fit.rs` (`VICTORY_VERTEX_FIT=0` = old).
+
 ### Opaque overlays from skipped movies
 
 In b76 frame 8197, skipping the Bink conversion left its initialized

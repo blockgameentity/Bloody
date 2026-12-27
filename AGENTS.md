@@ -163,6 +163,9 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_MAP_READBACK` (default on 2026-12-26, CPU-proved only, no warm; `=0` = title memory): a read lock of a texture the GPU
       writes (the exposure value) is answered with a host buffer filled behind each writing submission; it never waits. Read
       `map_readback.{map_buffer,copied,written}`. The water's CPU views do not use `Map` and still read old memory.
+    - `VICTORY_VERTEX_FIT` (default on 2026-12-27, CPU-proved only, runtime, no warm; `=0` = old): vertex attributes are joined with the input elements by component count
+      where position in the list is wrong, and a pipeline that states no elements takes the title's 24 or 36 byte vertex (position, [normal,] colour, uv). `VS_Bink` read its colour from
+      the uv: the cutscene's movies were a blue tint. Also moves the uv of `vs_moon`, `PS_BrightPass`, `PS_PostFXFootage_*`. Check: `the vertex input a list sets` log lines. `pipeline/vertex_fit.rs`.
     - `VICTORY_DEPTH_BIAS` (default on 2026-12-26, CPU-proved only; `=0` = old): the depth bias, clamp and slope of stream pipelines, read and dropped
       before (~8,600 pipelines a run, shadow casters by their values). Dynamic state: no key and no translation moves, but every graphics pipeline
       needs **one warm** (`warm-state-5`); the switch itself needs none. Read `depth_bias.*` and the `depth bias: constant=...` log lines (first 32); a
