@@ -10,6 +10,8 @@ use std::path::Path;
 /// Read by the translator, but tooling rather than translation: dumps, traces and
 /// the validator's plumbing. They change no emitted module.
 const TOOLING: &[&str] = &[
+    // The same decoded GFX10 instruction stream from Blood and from Rust (`victory_shader::gfx10`).
+    "VICTORY_BLOOD_GFX10_DECODE",
     // The same words from Blood and from Rust (`emitter/tests_pure_dce_blood.rs`).
     "VICTORY_BLOOD_SPIRV_DCE",
     // The same instruction list from Blood and from Rust (`victory_spirv::parse`).
