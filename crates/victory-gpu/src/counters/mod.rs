@@ -405,6 +405,7 @@ pub fn fields() -> Vec<(String, u64)> {
         out.push((format!("view_first.{name}"), n));
     }
     out.push(("imgview.uav_1d_mip".to_string(), crate::list::stamp_view::uav_1d_mip()));
+    out.push(("imgview.plane_mip".to_string(), crate::list::stamp_view::plane_mip()));
     for (name, n) in victory_vulkan::component_mapping::counts() {
         out.push((format!("srv_swizzle.{name}"), n));
     }

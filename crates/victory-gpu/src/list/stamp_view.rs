@@ -66,6 +66,37 @@ fn uav_first_mip_with(view: &[u32], d1_on: bool) -> u32 {
     }
 }
 
+/// `VICTORY_VIEW_MIP_PLANE` (default on, `=0` = old: committed depth/stencil SRVs drop `MostDetailedMip`).
+fn plane_mip_on() -> bool {
+    static ON: std::sync::atomic::OnceLock<bool> = std::sync::atomic::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_MIP_PLANE").is_none_or(|v| v != "0"))
+}
+
+static PLANE_MIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stamps of committed depth/stencil SRVs with `MostDetailedMip > 0` (`imgview.plane_mip`).
+pub(crate) fn plane_mip() -> u64 {
+    PLANE_MIP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// First level for a committed SRV (`Plane::Default`, `Depth`, or `Stencil`).
+pub(super) fn srv_first_mip(plane: crate::target::Plane, desc: &[u32]) -> u32 {
+    let mip = committed_mip(crate::resource::first_mip(desc), false);
+    if plane != crate::target::Plane::Default && mip != 0 {
+        // Counted with the switch off too: 0 for a whole run = the title makes no such view.
+        let n = PLANE_MIP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() {
+            tracing::info!(n, ?plane, mip, dxgi = desc[0], "a committed depth/stencil SRV starts past level 0");
+        }
+        return if plane_mip_on() { mip } else { 0 };
+    }
+    srv_first_mip_with(plane, mip, true)
+}
+
+fn srv_first_mip_with(plane: crate::target::Plane, mip: u32, plane_on: bool) -> u32 {
+    if plane == crate::target::Plane::Default || plane_on { mip } else { 0 }
+}
+
 
 /// Computes `(first_byte_offset, view_byte_size, element_stride)` for a D3D12
 /// SRV (`unordered = false`) or UAV (`unordered = true`) buffer view descriptor.
@@ -177,5 +208,18 @@ mod tests {
         assert_eq!(uav_first_mip(&[28, 6, 3, 0, 1]), 0);
         assert_eq!(uav_first_mip(&[28, 7, 3, 0, 1]), 0);
         assert_eq!(uav_first_mip(&[28, 2]), 0);
+    }
+
+    #[test]
+    fn committed_depth_and_stencil_srvs_keep_most_detailed_mip() {
+        use crate::target::Plane;
+        // R24_UNORM_X8_TYPELESS (46) = Depth, X24_TYPELESS_G8_UINT (47) = Stencil.
+        for (dxgi, plane) in [(28, Plane::Default), (46, Plane::Depth), (47, Plane::Stencil)] {
+            assert_eq!(srv_first_mip(plane, &[dxgi, 4, 0x1688, 0, 2, 1, 0, 0]), 2, "dxgi {dxgi}");
+        }
+        // Old rule kept Default and dropped Depth/Stencil.
+        assert_eq!(srv_first_mip_with(Plane::Default, 2, false), 2);
+        assert_eq!(srv_first_mip_with(Plane::Depth, 2, false), 0);
+        assert_eq!(srv_first_mip_with(Plane::Stencil, 2, false), 0);
     }
 }
