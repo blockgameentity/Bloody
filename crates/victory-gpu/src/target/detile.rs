@@ -506,6 +506,33 @@ mod tests {
             assert_eq!(got, expected, "swizzle={swizzle:?}");
         }
     }
+
+    /// The clouds' noise volumes (128x128x128 BC5 with 8 levels, 32x32x32 R8 with 6): each element of each level
+    /// comes from the address the layout names for it.
+    #[test]
+    fn noise_volumes_detile_every_level() {
+        let _serial = crate::test_serial::lock();
+        for (side, mips, element_bytes, block) in [(128, 8, 16, 4), (32, 6, 1, 1)] {
+            for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_D] {
+                let desc = Desc { dimension: Dimension::Tex3d, width: side, height: side, depth: side, mips, element_bytes, block, samples: 1, swizzle };
+                let Ok(layout) = Layout::new(&desc) else { continue };
+                let n = element_bytes as usize;
+                let tiled: Vec<u8> = (0..layout.size as u32).map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8).collect();
+                let mut used = std::collections::HashSet::new();
+                for (mip, m) in layout.mips.iter().enumerate() {
+                    let (row, rows) = (m.width as usize * n, m.height as usize);
+                    let mut got = vec![0u8; row * rows * m.depth as usize];
+                    detile_into(&layout, &tiled, mip as u32, 0, &mut got, row, row * rows).expect("detile");
+                    for (i, e) in got.chunks_exact(n).enumerate() {
+                        let (x, y, z) = (i % m.width as usize, i / m.width as usize % rows, i / m.width as usize / rows);
+                        let at = layout.offset(mip as u32, x as u32, y as u32, z as u32).expect("inside") as usize;
+                        assert_eq!(e, &tiled[at..at + n], "{swizzle:?} mip {mip} ({x}, {y}, {z})");
+                        assert!(used.insert(at), "{swizzle:?} mip {mip}: two elements at {at:#x}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
