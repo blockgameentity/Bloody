@@ -131,6 +131,11 @@ pub(crate) use inplace::{
     take_pending as take_remake_pending,
 };
 mod content_hash;
+#[cfg(test)]
+pub(crate) use content_hash::BESIDE_TITLE;
+pub(crate) use content_hash::title_bytes;
+#[cfg(all(test, target_os = "linux"))]
+mod beside_title_tests;
 mod dirty;
 pub(crate) mod freshen;
 pub(crate) mod heap_fresh;

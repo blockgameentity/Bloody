@@ -290,7 +290,7 @@ fn limit() -> u64 {
 }
 
 /// The bytes to hash for a placed texture at `addr`, when it is one this module checks.
-fn span(addr: u64, desc: &ResourceDesc) -> Option<&'static [u8]> {
+fn span(addr: u64, desc: &ResourceDesc) -> Option<std::borrow::Cow<'static, [u8]>> {
     if desc.gpu_writable() {
         return None;
     }
@@ -304,7 +304,7 @@ fn span(addr: u64, desc: &ResourceDesc) -> Option<&'static [u8]> {
         return None;
     }
     // SAFETY: `readable_end` says `addr..addr + len` is mapped and readable.
-    Some(unsafe { std::slice::from_raw_parts(addr as *const u8, len as usize) })
+    unsafe { crate::target::title_bytes(addr, len as usize) }
 }
 
 /// Whether a placed texture is one this module checks once a frame (so a cache
@@ -338,7 +338,7 @@ pub(crate) struct Before {
 
 fn hashed(addr: u64, desc: &ResourceDesc) -> Option<(u64, u64)> {
     let frame = crate::frame::current();
-    span(addr, desc).map(|bytes| (hash(bytes), frame))
+    span(addr, desc).map(|bytes| (hash(&bytes), frame))
 }
 
 /// Call before anything reads the texture's memory, with no lock held.
@@ -414,7 +414,7 @@ pub(super) fn compare(addr: u64, desc: &ResourceDesc, due: Due) -> bool {
         }
         return false;
     };
-    let now = hash(bytes);
+    let now = hash(&bytes);
     #[cfg(test)]
     if let Some(step) = TEST_HASHED.with(|t| t.borrow_mut().take()) {
         step();

@@ -47,6 +47,7 @@ pub(crate) fn start() {
         }
         crate::counters::register_provider(fields);
         let run = || {
+            super::content_hash::BESIDE_TITLE.set(true);
             let mut looked = Looked::default();
             loop {
                 std::thread::sleep(EVERY);
