@@ -1,0 +1,377 @@
+/// Zero-trap, 100%-safe Blood RDNA2/GFX10 instruction stream pre-scanner.
+///
+/// Decodes a `u32` instruction word stream into flat 16-byte compact records
+/// (`DecodedRec` in `out_recs`) plus a parallel `out_offs: [u32]` array of dword
+/// offsets, using packed bitmask/nibble LUTs in register constants.
+///
+/// Record layout (`DecodedRec`, 16 bytes):
+/// - `r0`: `encoding | (word_len << 8) | (flags << 12) | (opcode << 16)`
+///   - `encoding` (`0..=19`): matches `victory_shader::gfx10::Encoding`
+///   - `word_len` (`1..=5`): instruction length in 32-bit dwords
+///   - `flags`: bit 0 = has literal/extra dword, bit 1 = stop, bit 2 = jump,
+///              bit 3 = branch (`FLOW_INDIRECT` = stop|jump = 6 for `s_setpc_b64`)
+///   - `opcode`: 10-bit opcode (`0..=0x3FF`)
+/// - `r1`: `dst | (src0 << 16)`
+/// - `r2`: `src1 | (src2 << 16)`
+/// - `r3`: literal/extra dword (or `w1` for 2+ dword non-literal encodings; `0` for 1-dword)
+///
+/// Return value (packed `u64`): `count | (status << 56)`
+/// (0=OK, 1=FULL, 2=BAD_ENC, 3=BAD_FLAT, 4=TRUNC).
+///
+/// Exported via `@c_fn(..., signal_safe: true, trusted_abi: true)` with zero
+/// `std.Unsafe`, zero `setjmp`, zero `ud2`, and zero inner-loop bounds traps.
+namespace kernels
+
+const GFX10_ENC_SOP2: u32 = 0
+const GFX10_ENC_SOPK: u32 = 1
+const GFX10_ENC_SOP1: u32 = 2
+const GFX10_ENC_SOPC: u32 = 3
+const GFX10_ENC_SOPP: u32 = 4
+const GFX10_ENC_SMEM: u32 = 5
+const GFX10_ENC_VOP2: u32 = 6
+const GFX10_ENC_VOP1: u32 = 7
+const GFX10_ENC_VOPC: u32 = 8
+const GFX10_ENC_VOP3: u32 = 9
+const GFX10_ENC_VOP3P: u32 = 10
+const GFX10_ENC_VINTRP: u32 = 11
+const GFX10_ENC_DS: u32 = 12
+const GFX10_ENC_MUBUF: u32 = 13
+const GFX10_ENC_MTBUF: u32 = 14
+const GFX10_ENC_MIMG: u32 = 15
+const GFX10_ENC_EXP: u32 = 16
+const GFX10_ENC_FLAT: u32 = 17
+
+const GFX10_FLAG_LIT: u32 = 1
+const GFX10_FLAG_STOP: u32 = 2
+const GFX10_FLAG_JUMP: u32 = 4
+const GFX10_FLAG_BRANCH: u32 = 8
+
+// `src0` in {0xE9, 0xEA, 0xF9, 0xFA, 0xFF} shifted by 0xE9: bits 0,1,16,17,22.
+const GFX10_VALU_EXTRA_MASK: u32 = 0x0043_0003
+// VOP2 opcodes {0x20, 0x21, 0x2C, 0x2D, 0x37, 0x38} (madmk/madak/fmamk/fmaak).
+const GFX10_VOP2_MK_AK_MASK: u64 = 0x0180_3003_0000_0000
+// SOPP control-flow bitmasks (opcode in 0..32).
+const GFX10_SOPP_STOP_MASK: u32 = 0xC800_0002
+const GFX10_SOPP_CBRANCH_MASK: u32 = 0x0780_03F0
+// 4-bit LUT for `w0 >> 26` in 0x30..=0x3F: stores (enc - 5), or 0xF for invalid.
+const GFX10_TOP6_ENC_LUT: u64 = 0xFB0A_F9F8_C74F_56FF
+// 8-bit LUT for FLAT/SCRATCH/GLOBAL/reserved segment (`(w0 >> 14) & 3`).
+const GFX10_FLAT_SEG_LUT: u32 = 0xFF12_1311
+
+const GFX10_STATUS_OK: u64 = 0
+const GFX10_STATUS_FULL: u64 = 1
+const GFX10_STATUS_BAD_ENC: u64 = 2
+const GFX10_STATUS_BAD_FLAT: u64 = 3
+const GFX10_STATUS_TRUNC: u64 = 4
+
+/// Compact 16-byte decoded GFX10 instruction record.
+@repr(C)
+pub struct DecodedRec {
+    pub r0: u32,
+    pub r1: u32,
+    pub r2: u32,
+    pub r3: u32,
+}
+
+@inline(always) @overflow(wrap)
+fn valu_extra_word(src0: u32) -> u32 {
+    let d = src0 - 0xE9
+    if d < 23 {
+        (GFX10_VALU_EXTRA_MASK >> d) & 1
+    } else {
+        0
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn vop2_is_mk_ak(op: u32) -> u32 {
+    ((GFX10_VOP2_MK_AK_MASK >> (op.to_u64() & 63)) & 1).to_u32()
+}
+
+/// Decodes one instruction given `w0`, `w1`, `w2` into a `DecodedRec`.
+/// On error, sets `r0 = err << 26` (2 or 3). Otherwise bits 8..12 hold `len` (1..=5).
+@inline(always) @overflow(wrap)
+fn decode_one(w0: u32, w1: u32, w2: u32) -> DecodedRec {
+    let enc: u32 = 0
+    let len: u32 = 1
+    let flags: u32 = 0
+    let op: u32 = 0
+    let dst: u32 = 0
+    let src0: u32 = 0
+    let src1: u32 = 0
+    let src2: u32 = 0
+    let lit: u32 = 0
+
+    if (w0 >> 31) == 0 {
+        let s0 = w0 & 0x1FF
+        let extra = valu_extra_word(s0)
+        let top7 = w0 >> 25
+        if top7 == 0x3F {
+            enc = GFX10_ENC_VOP1
+            op = (w0 >> 9) & 0xFF
+            len = 1 + extra
+            dst = (w0 >> 17) & 0xFF
+            src0 = s0
+            if extra != 0 {
+                flags = GFX10_FLAG_LIT
+                lit = w1
+            }
+        } else if top7 == 0x3E {
+            enc = GFX10_ENC_VOPC
+            op = (w0 >> 17) & 0xFF
+            len = 1 + extra
+            src0 = s0
+            src1 = 256 + ((w0 >> 9) & 0xFF)
+            if extra != 0 {
+                flags = GFX10_FLAG_LIT
+                lit = w1
+            }
+        } else {
+            enc = GFX10_ENC_VOP2
+            op = top7
+            let ex = extra | vop2_is_mk_ak(top7)
+            len = 1 + ex
+            dst = (w0 >> 17) & 0xFF
+            src0 = s0
+            src1 = 256 + ((w0 >> 9) & 0xFF)
+            if ex != 0 {
+                flags = GFX10_FLAG_LIT
+                lit = w1
+            }
+        }
+    } else if (w0 >> 30) == 2 {
+        let top9 = w0 >> 23
+        if top9 == 0x17D {
+            enc = GFX10_ENC_SOP1
+            op = (w0 >> 8) & 0xFF
+            let s0 = w0 & 0xFF
+            let is_lit = if s0 == 0xFF { 1u32 } else { 0u32 }
+            len = 1 + is_lit
+            dst = (w0 >> 16) & 0x7F
+            src0 = s0
+            if is_lit != 0 {
+                flags = GFX10_FLAG_LIT
+                lit = w1
+            }
+            if op == 0x20 {
+                flags = flags | GFX10_FLAG_STOP | GFX10_FLAG_JUMP
+            }
+        } else if top9 == 0x17E {
+            enc = GFX10_ENC_SOPC
+            op = (w0 >> 16) & 0x7F
+            let s0 = w0 & 0xFF
+            let s1 = (w0 >> 8) & 0xFF
+            let is_lit = if s0 == 0xFF || s1 == 0xFF { 1u32 } else { 0u32 }
+            len = 1 + is_lit
+            src0 = s0
+            src1 = s1
+            if is_lit != 0 {
+                flags = GFX10_FLAG_LIT
+                lit = w1
+            }
+        } else if top9 == 0x17F {
+            enc = GFX10_ENC_SOPP
+            op = (w0 >> 16) & 0x7F
+            len = 1
+            src0 = w0 & 0xFFFF
+            if op < 32 {
+                let bit = 1u32 << op
+                if (bit & GFX10_SOPP_STOP_MASK) != 0 {
+                    flags = GFX10_FLAG_STOP
+                } else if op == 2 {
+                    flags = GFX10_FLAG_JUMP
+                } else if (bit & GFX10_SOPP_CBRANCH_MASK) != 0 {
+                    flags = GFX10_FLAG_BRANCH
+                }
+            }
+        } else if (w0 >> 28) == 0b1011 {
+            enc = GFX10_ENC_SOPK
+            op = (w0 >> 23) & 0x1F
+            let imm32 = if op == 0x15 { 1u32 } else { 0u32 }
+            len = 1 + imm32
+            dst = (w0 >> 16) & 0x7F
+            src0 = w0 & 0xFFFF
+            if imm32 != 0 {
+                flags = GFX10_FLAG_LIT
+                lit = w1
+            }
+            if op == 0x16 {
+                flags = GFX10_FLAG_BRANCH
+            }
+        } else {
+            enc = GFX10_ENC_SOP2
+            op = (w0 >> 23) & 0x7F
+            let s0 = w0 & 0xFF
+            let s1 = (w0 >> 8) & 0xFF
+            let is_lit = if s0 == 0xFF || s1 == 0xFF { 1u32 } else { 0u32 }
+            len = 1 + is_lit
+            dst = (w0 >> 16) & 0x7F
+            src0 = s0
+            src1 = s1
+            if is_lit != 0 {
+                flags = GFX10_FLAG_LIT
+                lit = w1
+            }
+        }
+    } else {
+        let top6_idx = (w0 >> 26) & 0xF
+        let lut_val = ((GFX10_TOP6_ENC_LUT >> (top6_idx.to_u64() << 2)) & 0xF).to_u32()
+        if lut_val == 0xF {
+            return DecodedRec { r0: GFX10_STATUS_BAD_ENC.to_u32() << 26, r1: 0, r2: 0, r3: 0 }
+        }
+        enc = lut_val + 5
+        if enc == GFX10_ENC_VINTRP {
+            op = (w0 >> 16) & 0x3
+            len = 1
+            dst = (w0 >> 18) & 0xFF
+            src0 = w0 & 0xFF
+            src1 = (w0 >> 8) & 0xFF
+        } else if enc == GFX10_ENC_VOP3 || enc == GFX10_ENC_VOP3P {
+            let s0 = w1 & 0x1FF
+            let s1 = (w1 >> 9) & 0x1FF
+            let s2 = (w1 >> 18) & 0x1FF
+            let has_lit = if s0 == 0xFF || s1 == 0xFF || s2 == 0xFF { 1u32 } else { 0u32 }
+            len = 2 + has_lit
+            op = if enc == GFX10_ENC_VOP3 { (w0 >> 16) & 0x3FF } else { (w0 >> 16) & 0x7F }
+            dst = w0 & 0xFF
+            src0 = s0
+            src1 = s1
+            src2 = s2
+            if has_lit != 0 {
+                flags = GFX10_FLAG_LIT
+                lit = w2
+            } else {
+                lit = w1
+            }
+        } else if enc == GFX10_ENC_FLAT {
+            let fenc = (GFX10_FLAT_SEG_LUT >> (((w0 >> 14) & 3) << 3)) & 0xFF
+            if fenc == 0xFF {
+                return DecodedRec { r0: GFX10_STATUS_BAD_FLAT.to_u32() << 26, r1: 0, r2: 0, r3: 0 }
+            }
+            enc = fenc
+            op = (w0 >> 18) & 0x7F
+            len = 2
+            dst = w1 >> 24
+            src0 = w1 & 0xFF
+            src1 = (w1 >> 8) & 0xFF
+            lit = w1
+        } else if enc == GFX10_ENC_DS {
+            op = (w0 >> 18) & 0xFF
+            len = 2
+            dst = w1 >> 24
+            src0 = w1 & 0xFF
+            src1 = (w1 >> 8) & 0xFF
+            lit = w1
+        } else if enc == GFX10_ENC_MUBUF {
+            op = ((w0 >> 18) & 0x7F) | (((w0 >> 25) & 1) << 7)
+            len = 2
+            dst = (w1 >> 8) & 0xFF
+            src0 = w1 & 0xFF
+            src1 = (w1 >> 16) & 0x1F
+            lit = w1
+        } else if enc == GFX10_ENC_MTBUF {
+            op = ((w0 >> 16) & 0x7) | (((w1 >> 21) & 1) << 3)
+            len = 2
+            dst = (w1 >> 8) & 0xFF
+            src0 = w1 & 0xFF
+            src1 = (w1 >> 16) & 0x1F
+            lit = w1
+        } else if enc == GFX10_ENC_MIMG {
+            op = ((w0 >> 18) & 0x7F) | ((w0 & 1) << 7)
+            len = 2 + ((w0 >> 1) & 3)
+            dst = (w1 >> 8) & 0xFF
+            src0 = w1 & 0xFF
+            src1 = (w1 >> 16) & 0x1F
+            lit = w1
+        } else if enc == GFX10_ENC_SMEM {
+            op = (w0 >> 18) & 0xFF
+            len = 2
+            dst = (w0 >> 6) & 0x7F
+            src0 = (w0 & 0x3F) << 1
+            src1 = (w1 >> 25) & 0x7F
+            lit = w1
+        } else {
+            op = 0
+            len = 2
+            dst = (w0 >> 4) & 0x3F
+            src0 = w1 & 0xFFFF
+            src1 = w1 >> 16
+            lit = w1
+        }
+    }
+
+    let r0 = enc | (len << 8) | (flags << 12) | (op << 16)
+    DecodedRec { r0: r0, r1: dst | (src0 << 16), r2: src1 | (src2 << 16), r3: lit }
+}
+
+/// Decodes a linear RDNA2/GFX10 `u32` instruction stream into flat 16-byte
+/// records (`out_recs`) and dword offsets (`out_offs`).
+@c_fn("victory_blood_gfx10_decode_stream", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_gfx10_decode_stream(
+    words: [u32],
+    mut out_recs: [DecodedRec],
+    mut out_offs: [u32],
+) -> u64 {
+    let n = words.len()
+    let out_cap = out_recs.len()
+    let off_cap = out_offs.len()
+    let cap = if off_cap < out_cap { off_cap } else { out_cap }
+    let i: u64 = 0
+    let count: u64 = 0
+
+    if n >= 5 {
+        let hot_limit = n - 4
+        while i < hot_limit && count < cap {
+            let w0 = words[i]
+            let w1 = words[i + 1]
+            let w2 = words[i + 2]
+            let rec = decode_one(w0, w1, w2)
+            let r0 = rec.r0
+            let err = r0 >> 26
+            if err != 0 {
+                return count | (err.to_u64() << 56)
+            }
+            out_recs[count] = rec
+            out_offs[count] = i.to_u32()
+            i += ((r0 >> 8) & 0xF).to_u64()
+            count += 1
+        }
+    }
+
+    while i < n && count < cap {
+        let w0 = words[i]
+        let w1 = if i + 1 < n { words[i + 1] } else { 0u32 }
+        let w2 = if i + 2 < n { words[i + 2] } else { 0u32 }
+        let rec = decode_one(w0, w1, w2)
+        let r0 = rec.r0
+        let err = r0 >> 26
+        if err != 0 {
+            return count | (err.to_u64() << 56)
+        }
+        let len = ((r0 >> 8) & 0xF).to_u64()
+        if i + len > n {
+            return count | (GFX10_STATUS_TRUNC << 56)
+        }
+        out_recs[count] = rec
+        out_offs[count] = i.to_u32()
+        i += len
+        count += 1
+    }
+
+    if i < n {
+        count | (GFX10_STATUS_FULL << 56)
+    } else {
+        count | (GFX10_STATUS_OK << 56)
+    }
+}
+
+extern service Gfx10DecodeSyms {
+    @c_symbol("victory_blood_gfx10_decode_stream")
+    fn decode_stream() -> std.ffi.CFn<fn([u32], mut [DecodedRec], mut [u32]) -> u64>
+}
+
+/// Roots the `@c_fn(..., signal_safe: true, trusted_abi: true)` symbols in the staticlib.
+@export("victory_blood_gfx10_decode_anchor")
+pub fn victory_blood_gfx10_decode_anchor() -> u64 needs { Gfx10DecodeSyms } {
+    std.ffi.CFn.raw(Gfx10DecodeSyms.decode_stream())
+}

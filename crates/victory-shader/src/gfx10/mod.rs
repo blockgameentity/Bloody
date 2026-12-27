@@ -14,6 +14,7 @@
 //! 111000 MUBUF   111010 MTBUF  111100 MIMG  111101 SMEM  111110 EXP
 //! ```
 
+mod blood_decode;
 mod fields;
 mod opcodes;
 mod sp3;
@@ -67,6 +68,13 @@ impl Instruction {
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
+    if blood_decode::enabled() {
+        return blood_decode::decode(code);
+    }
+    decode_rust(code)
+}
+
+fn decode_rust(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }

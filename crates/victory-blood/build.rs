@@ -31,6 +31,7 @@ fn main() {
         "probe_reduce.blood",
         "span_flips.blood",
         "bc6h_decode.blood",
+        "gfx10_decode.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
