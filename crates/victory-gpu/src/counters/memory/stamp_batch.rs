@@ -1,4 +1,4 @@
-//! `VICTORY_STAMP_WRITE_BATCH=1` (off, runtime, no warm): the tally of the stamp writes is kept by each thread and added to
+//! `VICTORY_STAMP_WRITE_BATCH` (default on; `=0` restores; runtime, no warm): the tally of the stamp writes is kept by each thread and added to
 //! the shared rows every [`FLUSH_AT`] writes and when the thread ends. Without it every written descriptor slot pays two
 //! locked adds for this diagnostic (and two more for its texture slot), between the stamp's own compare-and-swaps.
 //! `mem.write.stamp.*` in a dump then lags by under [`FLUSH_AT`] writes a live thread.
@@ -27,7 +27,7 @@ fn enabled() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_STAMP_WRITE_BATCH").is_some_and(|v| v != "0");
+            let on = std::env::var_os("VICTORY_STAMP_WRITE_BATCH").is_none_or(|v| v != "0");
             ON.store(if on { 2 } else { 1 }, Relaxed);
             on
         }

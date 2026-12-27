@@ -1,4 +1,4 @@
-//! `VICTORY_TRACE_QUIET_YIELD=1` (default off): a yield (`Sleep(0)`, `SwitchToThread`) stays out of the call ring.
+//! `VICTORY_TRACE_QUIET_YIELD` (default on; `=0` restores): a yield (`Sleep(0)`, `SwitchToThread`) stays out of the call ring.
 //!
 //! The title waits for a value with a `Sleep(0)` loop (tens of millions of calls a run). With the call trace on, each
 //! one took an index from the ring's one counter (shared by every thread), wrote a 64-byte slot and returned through a
@@ -14,7 +14,7 @@ use crate::trace_crit::SpinImport;
 /// time: it reads the environment.
 pub(crate) fn of(name: &str) -> SpinImport {
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_QUIET_YIELD").is_some_and(|v| v != "0"));
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_TRACE_QUIET_YIELD").is_none_or(|v| v != "0"));
     kind(on, name)
 }
 

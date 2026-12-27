@@ -38,13 +38,13 @@ use crate::sanitize::TABLE_BYTES;
 /// Table slots kept in rotation by default (sized for `ring depth 16`).
 pub const GENERATIONS: usize = 128;
 
-/// `VICTORY_RING_DEEP` (default off): raises the allowed ring-depth cap from 16 to `32` (`=1|on|true`)
+/// `VICTORY_RING_DEEP` (default on; `=0|off|false` restores 16): raises the allowed ring-depth cap from 16 to `32`
 /// or an explicit `16..=64` value, scaling guard-table generations and retire margin to match.
 pub fn ring_deep_cap(val: Option<&str>) -> usize {
     match val.map(str::trim) {
-        None | Some("" | "0" | "off" | "false") => 16,
-        Some("1" | "on" | "true") => 32,
-        Some(other) => other.parse::<usize>().unwrap_or(16).clamp(16, 64),
+        Some("0" | "off" | "false") => 16,
+        None | Some("" | "1" | "on" | "true") => 32,
+        Some(other) => other.parse::<usize>().unwrap_or(32).clamp(16, 64),
     }
 }
 
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn ring_deep_cap_and_generations_scale_cleanly() {
-        assert_eq!(ring_deep_cap(None), 16);
+        assert_eq!(ring_deep_cap(None), 32);
         assert_eq!(ring_deep_cap(Some("0")), 16);
         assert_eq!(ring_deep_cap(Some("off")), 16);
         assert_eq!(ring_deep_cap(Some("1")), 32);

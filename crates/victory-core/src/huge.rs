@@ -1,4 +1,4 @@
-//! Hot tables on 2 MiB pages (`VICTORY_HUGE_TABLES=1`, off by default; Linux only, elsewhere nothing happens).
+//! Hot tables on 2 MiB pages (`VICTORY_HUGE_TABLES`, default on on Linux; `=0|off|false` disables; elsewhere nothing happens).
 //!
 //! A run holds ~15 GiB in 4 KiB pages, so a random look-up in one of our tables misses the TLB and often the page
 //! table's own cache line too. `docs/status/huge-tables-2026-12-26.md` has the prices. Advice alone is not enough: the
@@ -18,10 +18,13 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 /// The last refusal's errno.
 static ERRNO: AtomicU64 = AtomicU64::new(0);
 
-/// `VICTORY_HUGE_TABLES=1`.
+/// `VICTORY_HUGE_TABLES` (default on on Linux; `=0|off|false` disables).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(target_os = "linux") && std::env::var("VICTORY_HUGE_TABLES").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && !std::env::var("VICTORY_HUGE_TABLES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+    })
 }
 
 /// The whole blocks inside `[start, end)`, as addresses; empty when there is none.

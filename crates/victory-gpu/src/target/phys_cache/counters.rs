@@ -23,7 +23,7 @@ pub(super) fn fast_write_enabled() -> bool {
 }
 
 pub(super) fn skip_ro_from(val: Option<&str>) -> bool {
-    matches!(val.map(str::trim), Some("1" | "on" | "true"))
+    !matches!(val.map(str::trim), Some("0" | "off" | "false"))
 }
 
 #[cold]
@@ -34,7 +34,7 @@ fn init_skip_ro(slot: &std::sync::atomic::AtomicU8) -> bool {
 }
 
 /// Whether read-only placed textures bypass `phys_cache` recording/lookup
-/// (default OFF; `VICTORY_PHYS_CACHE_SKIP_RO=1` enables).
+/// (default ON; `VICTORY_PHYS_CACHE_SKIP_RO=0` disables).
 #[inline]
 pub(super) fn skip_ro_enabled() -> bool {
     static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);

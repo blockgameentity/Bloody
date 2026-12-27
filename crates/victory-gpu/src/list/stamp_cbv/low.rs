@@ -50,7 +50,7 @@ fn enabled() -> bool {
     }
 }
 
-/// `VICTORY_LOW_KEYS_FAST=1` (off, runtime, no warm): a buffer SRV's table key is told with the shape the walk already
+/// `VICTORY_LOW_KEYS_FAST` (default on; `=0` restores; runtime, no warm): a buffer SRV's table key is told with the shape the walk already
 /// has, and the description is read for an alias only when the GPU may have written its address.
 #[inline]
 fn keys_fast() -> bool {
@@ -63,7 +63,7 @@ fn keys_fast() -> bool {
         1 => false,
         2 => true,
         _ => {
-            let on = std::env::var_os("VICTORY_LOW_KEYS_FAST").is_some_and(|v| v != "0");
+            let on = std::env::var_os("VICTORY_LOW_KEYS_FAST").is_none_or(|v| v != "0");
             ON.store(if on { 2 } else { 1 }, Relaxed);
             on
         }

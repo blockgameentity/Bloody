@@ -314,14 +314,14 @@ static SOUND_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static SOUND_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 static SOUND_CV: parking_lot::Condvar = parking_lot::Condvar::new();
 
-/// `VICTORY_WORLD_CLOCK_SOUND_CONDVAR` (default off, `=1|on|true` enables): wake `wait_sound` via
+/// `VICTORY_WORLD_CLOCK_SOUND_CONDVAR` (default on; `=0|off|false` disables): wake `wait_sound` via
 /// a `parking_lot::Condvar` when `sound_due` advances instead of sleeping in 250 us polling slices.
 #[inline]
 fn sound_condvar_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORY_WORLD_CLOCK_SOUND_CONDVAR")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        !std::env::var("VICTORY_WORLD_CLOCK_SOUND_CONDVAR")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
     })
 }
 

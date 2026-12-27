@@ -66,13 +66,13 @@ fn ooo() -> bool {
     *ON.get_or_init(|| !std::env::var("VICTORY_FENCE_ASYNC_OOO").is_ok_and(|v| v.trim() == "0"))
 }
 
-/// `VICTORY_FENCE_ASYNC_SMART_WAKE` (default off, `=1|on|true` enables): skip waking the worker
+/// `VICTORY_FENCE_ASYNC_SMART_WAKE` (default on; `=0|off|false` disables): skip waking the worker
 /// out of `vkWaitSemaphores(ANY)` when a newly pushed due cannot complete before `waiting_need`.
 fn smart_wake() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("VICTORY_FENCE_ASYNC_SMART_WAKE")
-            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+        !std::env::var("VICTORY_FENCE_ASYNC_SMART_WAKE")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
     })
 }
 

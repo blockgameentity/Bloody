@@ -1,4 +1,4 @@
-//! `VICTORY_RECORD_INPLACE=1` (off by default; runtime, no warm): a parallel submission is recorded with its
+//! `VICTORY_RECORD_INPLACE` (default on; `=0` restores old pool-only dispatch; runtime, no warm): a parallel submission is recorded with its
 //! longest list on the calling thread.
 //!
 //! Without it ([`super::Ring::record_zipped_at`]) the release worker hands every list to the `vk-record` threads
@@ -33,7 +33,7 @@ static INLINE: AtomicU64 = AtomicU64::new(0);
 pub fn enabled() -> bool {
     live::get(Live::RecordInPlace).unwrap_or_else(|| {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_INPLACE").is_some_and(|v| v == "1"))
+        *ON.get_or_init(|| std::env::var_os("VICTORY_RECORD_INPLACE").is_none_or(|v| v != "0"))
     })
 }
 

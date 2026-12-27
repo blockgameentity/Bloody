@@ -148,11 +148,12 @@ fn canonical_desc_ignores_alignment_for_aliasing() {
 }
 
 #[test]
-fn skip_ro_defaults_off_and_parses_truthy() {
-    assert!(!counters::skip_ro_from(None));
-    assert!(!counters::skip_ro_from(Some("")));
+fn skip_ro_defaults_on_and_parses_falsy() {
+    assert!(counters::skip_ro_from(None));
+    assert!(counters::skip_ro_from(Some("")));
     assert!(!counters::skip_ro_from(Some("0")));
     assert!(!counters::skip_ro_from(Some("off")));
+    assert!(!counters::skip_ro_from(Some("false")));
     assert!(counters::skip_ro_from(Some("1")));
     assert!(counters::skip_ro_from(Some(" true ")));
     assert!(counters::skip_ro_from(Some("on")));
