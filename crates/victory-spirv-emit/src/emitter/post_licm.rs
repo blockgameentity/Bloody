@@ -116,6 +116,7 @@ fn finish(
         super::read_load_cse::apply(&mut spirv);
     }
     super::pick_reuse::apply(&mut spirv, super::read_load_cse::wants_fresh(program));
+    super::wave_butterfly::apply(&mut spirv);
     super::call_free::apply(stage, &mut spirv);
     if interlock {
         match super::interlock::wrap(&spirv) {

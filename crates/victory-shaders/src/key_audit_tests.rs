@@ -94,6 +94,7 @@ fn todays_ab_switches_are_classified() {
         "VICTORY_LDS_LOOP_BARRIERS",
         "VICTORY_LDS_TABLES",
         "VICTORY_WAVE_REDUCE_SMALL",
+        "VICTORY_WAVE_BUTTERFLY",
         "VICTORY_BARRIER_CLOSED",
         "VICTORY_GVN_LATE",
         "VICTORY_ROTATED_LOOPS",

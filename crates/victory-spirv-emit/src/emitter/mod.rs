@@ -249,6 +249,10 @@ pub(crate) mod lane_ff1_reuse;
 mod lane_uniform;
 pub(crate) mod wave_barrier_opt;
 mod wave_reduce;
+mod wave_butterfly;
+mod wave_butterfly_sym;
+#[cfg(test)]
+mod tests_wave_butterfly;
 mod wave_scan;
 mod unset_words;
 mod wave_small;
