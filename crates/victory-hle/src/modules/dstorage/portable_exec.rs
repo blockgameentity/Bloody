@@ -178,7 +178,7 @@ fn with_source<R>(
     req: &Request,
     prefetched: Option<&Prefetched>,
     src_len: usize,
-    f: impl FnOnce(&[u8]) -> Result<R, i32>,
+    mut f: impl FnOnce(&[u8]) -> Result<R, i32>,
 ) -> Result<R, i32> {
     if let Some(pre) = prefetched {
         return f(pre.slice());
@@ -194,16 +194,20 @@ fn with_source<R>(
     }
     if super::pipe::on_worker() && super::direct::enabled() && plausible_object(req.source) {
         let dfile = file_of(req.source);
+        // `f` runs once: it comes back when nothing was read.
         let tried = ALIGNED_SCRATCH.with(|cell| {
             let mut abuf = cell.borrow_mut();
-            let res = super::direct::read_direct(dfile, req.offset, src_len, &mut abuf)
-                .map(|head| f(&abuf.as_slice()[head..head + src_len]));
+            let res = match super::direct::read_direct(dfile, req.offset, src_len, &mut abuf) {
+                Some(head) => Ok(f(&abuf.as_slice()[head..head + src_len])),
+                None => Err(f),
+            };
             abuf.shrink_if_large();
             res
         });
-        if let Some(res) = tried {
-            return res;
-        }
+        f = match tried {
+            Ok(res) => return res,
+            Err(f) => f,
+        };
         super::direct::note_fallback(src_len);
     }
     SRC_SCRATCH.with(|cell| {
