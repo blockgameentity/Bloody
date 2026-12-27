@@ -3,6 +3,43 @@ use std::time::Duration;
 
 use super::*;
 
+thread_local! {
+    static START: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Only the waiter under test has a sender. Signal after the failed try-lock,
+/// once it has observed the holder and started its timer.
+pub(super) fn wait_started() {
+    if let Some(tx) = START.take() {
+        tx.send(()).unwrap();
+    }
+}
+
+fn contend(lock: Arc<RegLock>, holder: &str) {
+    std::thread::Builder::new()
+        .name(holder.into())
+        .spawn(move || {
+            let guard = lock.lock();
+            let other = lock.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiter = std::thread::Builder::new()
+                .name("devmem-svc-9".into())
+                .spawn(move || {
+                    START.set(Some(tx));
+                    drop(other.lock());
+                })
+                .unwrap();
+            rx.recv_timeout(Duration::from_secs(10)).expect("waiter reached the contended path");
+            std::thread::sleep(Duration::from_millis(60));
+            drop(guard);
+            waiter.join().unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 fn get(site: &str, what: &str) -> u64 {
     let mut out = Vec::new();
     push(&mut out);
@@ -14,23 +51,7 @@ fn get(site: &str, what: &str) -> u64 {
 fn a_waiter_is_charged_to_its_own_site_and_the_holder_to_its_own() {
     let lock = Arc::new(RegLock::default());
     let (w0, wait0, s0, held0) = (get("fault", "waits"), get("fault", "wait_us"), get("census", "scopes"), get("census", "held_us"));
-    let l2 = lock.clone();
-    let holder = std::thread::Builder::new()
-        .name("placement-census".into())
-        .spawn(move || {
-            let g = l2.lock();
-            std::thread::sleep(Duration::from_millis(60));
-            drop(g);
-        })
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(15));
-    let l3 = lock.clone();
-    let waiter = std::thread::Builder::new()
-        .name("devmem-svc-9".into())
-        .spawn(move || drop(l3.lock()))
-        .unwrap();
-    holder.join().unwrap();
-    waiter.join().unwrap();
+    contend(lock, "placement-census");
     assert!(get("fault", "waits") > w0, "the fault server found the lock taken");
     assert!(get("fault", "wait_us") - wait0 >= 20_000, "it waited most of the hold");
     assert!(get("census", "scopes") > s0);
@@ -133,20 +154,7 @@ fn a_wait_is_charged_to_the_site_that_held_the_lock() {
     }
     let lock = Arc::new(RegLock::default());
     let before = (cell("fault", "promoter"), cell("fault", "census"));
-    let l2 = lock.clone();
-    let holder = std::thread::Builder::new()
-        .name("vram-promote".into())
-        .spawn(move || {
-            let g = l2.lock();
-            std::thread::sleep(Duration::from_millis(60));
-            drop(g);
-        })
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(15));
-    let l3 = lock.clone();
-    let waiter = std::thread::Builder::new().name("devmem-svc-8".into()).spawn(move || drop(l3.lock())).unwrap();
-    holder.join().unwrap();
-    waiter.join().unwrap();
+    contend(lock, "vram-promote");
     assert!(cell("fault", "promoter") - before.0 >= 20_000, "charged to the promoter");
     assert_eq!(cell("fault", "census"), before.1, "and to no one else");
     assert_eq!(HOLDER.load(Relaxed), NO_HOLDER, "nobody holds it now");

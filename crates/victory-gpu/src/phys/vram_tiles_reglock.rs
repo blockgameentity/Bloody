@@ -321,6 +321,8 @@ impl RegLock {
         let holder = HOLDER.load(Relaxed);
         let _span = FAMS[site as usize].span();
         let t = Instant::now();
+        #[cfg(test)]
+        tests::wait_started();
         let g = self.0.lock();
         let us = t.elapsed().as_micros() as u64;
         super::remap_fast::begin_lock(inflight);
