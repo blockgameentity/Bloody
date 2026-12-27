@@ -78,6 +78,7 @@ mod compute;
 mod dynamic;
 mod indirect;
 mod indirect_exact;
+pub mod inplace;
 pub mod issued;
 pub mod null_bind;
 mod quad_mask;

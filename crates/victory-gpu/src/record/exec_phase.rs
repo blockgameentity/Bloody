@@ -121,6 +121,7 @@ pub(crate) fn note(phase: Phase, us: u64, value: u64) {
 }
 
 pub(crate) fn counts(out: &mut Vec<(String, u64)>) {
+    out.extend(victory_vulkan::command::inplace::counts().map(|(k, v)| (k.to_owned(), v)));
     for (i, name) in NAMES.iter().enumerate() {
         out.push((format!("exec_phase.{name}.count"), COUNT[i].load(Relaxed)));
         out.push((format!("exec_phase.{name}.sum_us"), SUM_US[i].load(Relaxed)));

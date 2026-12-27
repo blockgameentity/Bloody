@@ -263,6 +263,31 @@ impl Ring {
         self.record_zipped_at(0, tasks, f)
     }
 
+    /// [`record_zipped_at`](Self::record_zipped_at) from slot 0 with the longest list on this thread
+    /// (`super::inplace`): `lengths[i]` is how much `tasks[i]` records.
+    pub fn record_in_place<T, F>(&mut self, tasks: &mut [T], lengths: &[usize], f: &F) -> Result<(), String>
+    where
+        T: Send,
+        F: Fn(usize, &mut T, &mut CommandBuffer<'_>) -> Result<(), String> + Sync,
+    {
+        self.record_in_place_at(0, tasks, lengths, f)
+    }
+
+    /// [`record_in_place`](Self::record_in_place) into slots `base..base + tasks.len()`.
+    pub fn record_in_place_at<T, F>(&mut self, base: usize, tasks: &mut [T], lengths: &[usize], f: &F) -> Result<(), String>
+    where
+        T: Send,
+        F: Fn(usize, &mut T, &mut CommandBuffer<'_>) -> Result<(), String> + Sync,
+    {
+        let Some(slots) = self.slots.get_mut(base..base + tasks.len()) else {
+            return Err(format!("no command buffers for {} lists from slot {base}", tasks.len()));
+        };
+        if lengths.len() != tasks.len() {
+            return Err(format!("{} lengths for {} lists", lengths.len(), tasks.len()));
+        }
+        super::inplace::record(&self.device, slots, tasks, lengths, f)
+    }
+
     /// [`record_zipped`](Self::record_zipped) into slots `base..base + tasks.len()`
     /// (a bank of a ring with several, `victory-gpu`'s `VICTORY_RING_DEPTH`).
     /// The index `f` gets is the task's, counted from 0.

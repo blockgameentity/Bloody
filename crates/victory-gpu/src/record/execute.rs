@@ -250,7 +250,7 @@ impl Recorder {
                     })
                     .collect(),
             };
-            self.ring.record_zipped_at(base, &mut tasks, |slot, task, commands| {
+            let record_one = |slot: usize, task: &mut RecordTask<'_>, commands: &mut victory_vulkan::command::CommandBuffer<'_>| {
                 // `slot` counts from `base` here: the first list of the submission, in any bank.
                 if slot == 0 {
                     victory_vulkan::ptr_pagedir::prologue(commands, is_compute);
@@ -262,7 +262,14 @@ impl Recorder {
                 );
                 task.final_layouts = final_layouts;
                 res
-            })?;
+            };
+            if victory_vulkan::command::inplace::enabled() {
+                // `VICTORY_RECORD_INPLACE`: the longest list on this thread.
+                let lengths: smallvec::SmallVec<[usize; 8]> = active_streams.iter().map(|s| s.len()).collect();
+                self.ring.record_in_place_at(base, &mut tasks, &lengths, &record_one)?;
+            } else {
+                self.ring.record_zipped_at(base, &mut tasks, record_one)?;
+            }
             let finals: smallvec::SmallVec<[_; 8]> = tasks.into_iter().map(|t| t.final_layouts).collect();
             victory_vulkan::target_layout::commit_layouts(&finals);
         } else {
