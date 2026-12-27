@@ -87,7 +87,7 @@ fn coop_policy_persists_adapted_slice_and_populates_every_page() {
     assert!(persist.load(Relaxed) >= COOP_MIN_SLICE);
     assert!(persist.load(Relaxed) <= 2 << 20);
     let f = fields();
-    assert_eq!(f.len(), 11);
+    assert_eq!(f.len(), 15);
     assert!(f.iter().any(|(k, _)| *k == "import.prefault_yields"));
     assert!(f.iter().any(|(k, _)| *k == "import.prefault_backoffs"));
     assert!(f.iter().any(|(k, _)| *k == "import.prefault_slice_min_bytes"));

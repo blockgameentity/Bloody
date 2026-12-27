@@ -22,8 +22,10 @@
 //! bench is noisy there), so the slice stays 2 MiB until one takes over 1.5 ms, then halves (down to 128 KiB)
 //! and doubles back once slices are fast again: a slow stretch is cut into pieces a waiter can get between.
 //!
-//! Ranges a live import already covers are left out (`skip`, `VICTORY_PREFAULT_SKIP_LIVE`).
+//! Ranges a live import already covers are left out (`skip`, `VICTORY_PREFAULT_SKIP_LIVE`). A chunk of a title backing is made resident through its
+//! file first, without the lock (`backing`, `VICTORY_PREFAULT_BACKING`).
 
+mod backing;
 mod skip;
 
 use std::sync::OnceLock;
@@ -128,10 +130,15 @@ static LAST_SLICE: AtomicU64 = AtomicU64::new(0);
 
 /// `(name, value)` for the counters dump (`import.prefault_*`): one `madvise` is one hold of the lock (read side,
 /// but a queued writer makes every later reader wait for it too), so its time is what a waiter can wait.
-pub fn fields() -> [(&'static str, u64); 11] {
+pub fn fields() -> [(&'static str, u64); 15] {
     let min = SLICE_MIN_BYTES.load(Relaxed);
     let [skip_calls, skip_whole, skip_bytes] = skip::fields();
+    let [b0, b1, b2, b3] = backing::fields();
     [
+        b0,
+        b1,
+        b2,
+        b3,
         skip_calls,
         skip_whole,
         skip_bytes,
@@ -264,10 +271,20 @@ pub(crate) fn populate_sliced(_ptr: usize, _len: u64, _slice: u64) -> u64 {
 
 /// Called right before `mirror::import` of `[ptr, ptr + len)`.
 pub(crate) fn before_import(ptr: usize, len: u64) {
+    prepare(ptr, len, None);
+}
+
+/// [`before_import`] for a view of the file `fd` that starts at its byte `at`.
+pub(crate) fn before_chunk(fd: i32, at: u64, ptr: usize, len: u64) {
+    prepare(ptr, len, Some((fd, at)).filter(|_| backing::on()));
+}
+
+fn prepare(ptr: usize, len: u64, file: Option<(i32, u64)>) {
     let s = slice();
     if s == 0 {
         return;
     }
+    let first = ptr as u64;
     // Ranges a live import covers are pinned already: only the rest is walked (`skip`).
     let parts = if skip::on() {
         let (base, end) = (ptr as u64, ptr as u64 + len);
@@ -278,6 +295,9 @@ pub(crate) fn before_import(ptr: usize, len: u64) {
     let mut n = 0;
     for (lo, hi) in parts {
         let (ptr, len) = (lo as usize, hi - lo);
+        if let Some((fd, at)) = file {
+            backing::commit(fd, at + (lo - first), len);
+        }
         #[cfg(target_os = "linux")]
         {
             let adapt = adaptive();
