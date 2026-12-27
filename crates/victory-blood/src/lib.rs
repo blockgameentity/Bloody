@@ -26,6 +26,7 @@ pub mod gfx10_decode;
 pub mod rgba_scan;
 pub mod bc7_decode;
 pub mod tile_fast;
+pub mod pixel_conv;
 
 pub use tile_fast::tile_fast;
 

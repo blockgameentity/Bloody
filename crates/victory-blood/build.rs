@@ -36,6 +36,7 @@ fn main() {
         "rgba_scan.blood",
         "bc7_decode.blood",
         "tile_fast.blood",
+        "pixel_conv.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
