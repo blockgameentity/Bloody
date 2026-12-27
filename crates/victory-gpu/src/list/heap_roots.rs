@@ -140,16 +140,30 @@ fn async_publish() -> bool {
 const DIRTY_MOST: usize = 1 << 15;
 
 /// What a descriptor's last look left.
+/// `#[repr(u32)]` with `Open = 0` so `#[repr(C)] struct Seen([u32; 3], State)` is 16 bytes
+/// with zero uninitialized padding and matches `victory_blood::heap_scan::SeenSlot`.
+#[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum State {
     /// Never stamped, or nothing stampable in it (tried again each window).
     #[default]
-    Open,
+    Open = 0,
     /// Stamped with a device address and, for a texture, its slot.
-    Done,
+    Done = 1,
     /// Stamped with the stand-in texture; a worker owes the image.
-    Deferred,
+    Deferred = 2,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) struct Seen(pub [u32; 3], pub State);
+
+const _: () = {
+    assert!(std::mem::size_of::<Seen>() == std::mem::size_of::<victory_blood::heap_scan::SeenSlot>());
+    assert!(std::mem::align_of::<Seen>() == std::mem::align_of::<victory_blood::heap_scan::SeenSlot>());
+    assert!(std::mem::offset_of!(Seen, 0) == 0);
+    assert!(std::mem::offset_of!(Seen, 1) == 12);
+};
 
 #[repr(align(64))]
 struct Aligned<T>(T);
@@ -169,7 +183,7 @@ struct Heap {
     start: u64,
     count: u32,
     step: u64,
-    seen: Vec<([u32; 3], State)>,
+    seen: Vec<Seen>,
     cursor: usize,
     high_written: usize,
     last_sweep: Option<std::time::Instant>,
@@ -684,7 +698,7 @@ impl Heap {
         if readable == 0 { return (Vec::new(), Vec::new(), 0); }
         self.drain_pending();
         if self.seen.len() != count {
-            self.seen = vec![([0; 3], if init_done { State::Done } else { State::Open }); count];
+            self.seen = vec![Seen([0; 3], if init_done { State::Done } else { State::Open }); count];
         }
         let skip_bits = (step == 32 && self.start == heap_start() && super::heap_transient::enabled())
             .then(super::heap_transient::bits);

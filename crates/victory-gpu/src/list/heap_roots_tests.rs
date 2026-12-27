@@ -70,7 +70,7 @@ fn gather_queues_new_and_changed_descriptors_only() {
             5 => State::Deferred,
             _ => State::Open,
         };
-        heap.seen[j.i] = (j.words, state);
+        heap.seen[j.i] = Seen(j.words, state);
     }
     heap.dirty.push((heap.start, 8));
     let (jobs, _) = heap.gather();
@@ -101,7 +101,7 @@ fn a_rewritten_descriptor_is_queued_again() {
     let mut heap = heap_over(&mem);
     let (jobs, _) = heap.gather();
     for j in &jobs {
-        heap.seen[j.i] = (j.words, State::Deferred);
+        heap.seen[j.i] = Seen(j.words, State::Deferred);
     }
     mem[1][1] = 9;
     heap.dirty.push((heap.start, 4));
@@ -117,7 +117,7 @@ fn a_descriptor_whose_texture_was_not_made_is_looked_at_again() {
     let mut heap = heap_over(&mem);
     let (jobs, _) = heap.gather();
     for j in &jobs {
-        heap.seen[j.i] = (j.words, State::Deferred);
+        heap.seen[j.i] = Seen(j.words, State::Deferred);
     }
     heap.dirty.clear();
     let slot2 = heap.start + 2 * heap.step;
@@ -139,13 +139,13 @@ fn bounded_retry_revisits_slot_on_delay_and_stops_after_max_retries() {
     let t0 = std::time::Instant::now();
     let (jobs, _) = heap.gather_at(t0);
     for j in &jobs {
-        heap.seen[j.i] = (j.words, State::Done);
+        heap.seen[j.i] = Seen(j.words, State::Done);
     }
     heap.last_sweep = Some(t0);
     heap.cursor = 0;
 
     // Schedule bounded retry for slot 4000 (simulating unmapped placed texture).
-    heap.seen[4000] = (words, State::Open);
+    heap.seen[4000] = Seen(words, State::Open);
     heap.record_retry(4000, words, t0);
 
     // Before RETRY_DELAY, slot 4000 is NOT revisited (no tight spin).
@@ -160,7 +160,7 @@ fn bounded_retry_revisits_slot_on_delay_and_stops_after_max_retries() {
         let (due, _) = heap.gather_at(t);
         let ids: Vec<usize> = due.iter().map(|j| j.i).collect();
         assert_eq!(ids, [4000], "attempt {attempt} should revisit slot 4000");
-        heap.seen[4000] = (words, State::Open);
+        heap.seen[4000] = Seen(words, State::Open);
         heap.record_retry(4000, words, t);
     }
 
@@ -239,7 +239,7 @@ fn a_retired_import_gets_its_heap_slots_stamped_again_and_no_others() {
                 Stamp::Owed => State::Deferred,
                 Stamp::Nothing | Stamp::Retry => State::Open,
             };
-            heap.seen[j.i] = (j.words, state);
+            heap.seen[j.i] = Seen(j.words, state);
         }
         jobs.iter().map(|j| j.i).filter(|&i| i < 2).collect()
     };
@@ -304,7 +304,7 @@ fn a_slot_stamped_with_a_title_pointer_is_stamped_again_once_its_bytes_are_impor
                 Stamp::Owed => State::Deferred,
                 Stamp::Nothing | Stamp::Retry => State::Open,
             };
-            heap.seen[j.i] = (j.words, state);
+            heap.seen[j.i] = Seen(j.words, state);
         }
         jobs.iter().map(|j| j.i).filter(|&i| i < 3).collect()
     };
@@ -408,7 +408,7 @@ mod async_publish_tests {
         let mut heap = heap_over(&mem);
         let (jobs, _) = heap.gather();
         for j in &jobs {
-            heap.seen[j.i] = (j.words, State::Done);
+            heap.seen[j.i] = Seen(j.words, State::Done);
         }
         mem[3][1] = 0x1234;
         wrote(start + 2 * 32, 2);
@@ -460,7 +460,7 @@ mod light_publish_tests {
         {
             let mut heap = HEAP.lock();
             *heap = Heap::empty(start, 4, 32, false);
-            heap.seen = vec![([0; 3], State::Open); 4];
+            heap.seen = vec![Seen([0; 3], State::Open); 4];
         }
         RANGE.0.store(start, Ordering::Relaxed);
         RANGE.1.store(start + 4 * 32, Ordering::Release);
@@ -602,7 +602,7 @@ mod wave10_heap_publish_tests {
             {
                 let mut heap = HEAP.lock();
                 *heap = Heap::empty(start, 4, 32, false);
-                heap.seen = vec![([0; 3], if init_done { State::Done } else { State::Open }); 4];
+                heap.seen = vec![Seen([0; 3], if init_done { State::Done } else { State::Open }); 4];
                 heap.last_sweep = Some(std::time::Instant::now());
             }
             RANGE.0.store(start, Ordering::Relaxed);

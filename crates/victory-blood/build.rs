@@ -21,6 +21,7 @@ fn main() {
         "table_shared.blood",
         "walk_memo.blood",
         "taint_tail.blood",
+        "heap_scan.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

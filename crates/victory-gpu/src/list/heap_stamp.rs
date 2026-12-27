@@ -68,14 +68,14 @@ pub(super) fn prepare_jobs(
                 transient && heap_transient::is(start + job.i as u64 * step)
             };
             if is_trans {
-                heap.seen[job.i] = (job.words, State::Done);
+                heap.seen[job.i] = Seen(job.words, State::Done);
                 heap.clear_retry(job.i);
                 dropped += 1;
                 settled += 1;
                 return false;
             }
             if skip_empty && job.words[0] != VIEW_TAG {
-                heap.seen[job.i] = (job.words, State::Done);
+                heap.seen[job.i] = Seen(job.words, State::Done);
                 heap.clear_retry(job.i);
                 settled += 1;
                 return false;
@@ -95,16 +95,16 @@ pub(super) fn prepare_jobs(
             transient && heap_transient::is(start + job.i as u64 * step)
         };
         if is_trans {
-            heap.seen[job.i] = (job.words, State::Done);
+            heap.seen[job.i] = Seen(job.words, State::Done);
             heap.clear_retry(job.i);
             dropped += 1;
             settled += 1;
         } else if skip_empty && job.words[0] != VIEW_TAG {
-            heap.seen[job.i] = (job.words, State::Done);
+            heap.seen[job.i] = Seen(job.words, State::Done);
             heap.clear_retry(job.i);
             settled += 1;
         } else if heap_sweep::deferrable(job.words) {
-            heap.seen[job.i] = (job.words, State::Deferred);
+            heap.seen[job.i] = Seen(job.words, State::Deferred);
             deferred.push(job);
         } else {
             jobs.push(job);
@@ -181,7 +181,7 @@ pub(super) fn commit_slice(start: u64, count: u32, step: u64, results: &[Stamped
     let mut has_retries = heap.retries.as_ref().is_some_and(|m| !m.is_empty());
     let step_safe = step.max(1);
     for &(i, words, state, retry) in results {
-        if deferred_only && heap.seen[i] != (words, State::Deferred) {
+        if deferred_only && heap.seen[i] != Seen(words, State::Deferred) {
             continue;
         }
         // Only commit `Done`/`Deferred` if the slot still carries the
@@ -196,7 +196,7 @@ pub(super) fn commit_slice(start: u64, count: u32, step: u64, results: &[Stamped
             });
             i < r && heap.read(i) == words
         };
-        heap.seen[i] = (words, if keep { state } else { State::Open });
+        heap.seen[i] = Seen(words, if keep { state } else { State::Open });
         if retry {
             let t = *now.get_or_insert_with(std::time::Instant::now);
             heap.record_retry(i, words, t);
@@ -431,7 +431,7 @@ mod tests {
             {
                 let mut heap = HEAP.lock();
                 *heap = Heap::empty(start, count, 32, rescan);
-                heap.seen = vec![([0; 3], State::Open); mem.len()];
+                heap.seen = vec![Seen([0; 3], State::Open); mem.len()];
                 RANGE.0.store(start, Ordering::Relaxed);
                 RANGE.1.store(start + u64::from(count) * 32, Ordering::Release);
             }
@@ -471,13 +471,13 @@ mod tests {
         assert!(deferred.is_empty());
         assert_eq!(settled, 2);
         assert_eq!(jobs.iter().map(|j| j.i).collect::<Vec<_>>(), [2, 5]);
-        assert_eq!(heap.seen[1], ([0x1234_5678, 1, 2], State::Done));
-        assert_eq!(heap.seen[4], ([0xDEAD_BEEF, 3, 4], State::Done));
+        assert_eq!(heap.seen[1], Seen([0x1234_5678, 1, 2], State::Done));
+        assert_eq!(heap.seen[4], Seen([0xDEAD_BEEF, 3, 4], State::Done));
         assert!(heap.retries.as_ref().is_none_or(|m| !m.contains_key(&1)));
 
         // Writing a VIEW_TAG descriptor into a previously empty slot wakes it up.
         for j in &jobs {
-            heap.seen[j.i] = (j.words, State::Done);
+            heap.seen[j.i] = Seen(j.words, State::Done);
         }
         mem[0][0..3].copy_from_slice(&[VIEW_TAG, 30, 3]);
         heap.dirty = vec![(start, 1)];
@@ -502,7 +502,7 @@ mod tests {
         test_range(start, start + 8 * 32);
         heap_transient::mark(start + 2 * 32, 2);
         let mut heap = Heap::empty(start, 8, 32, false);
-        heap.seen = vec![([0; 3], State::Open); 8];
+        heap.seen = vec![Seen([0; 3], State::Open); 8];
         let mut jobs: Vec<Job> = (0..6).map(|i| Job { i, words: [VIEW_TAG, i as u32 + 1, 1] }).collect();
         let later = vec![Job { i: 3, words: [VIEW_TAG, 40, 1] }, Job { i: 6, words: [VIEW_TAG, 60, 1] }];
         let (_deferred, settled) = prepare_jobs(&mut heap, &mut jobs, later, true);
@@ -537,10 +537,10 @@ mod tests {
         commit(start, 4, 32, vec![(2, w2, State::Done, false), (3, w3, State::Done, false)], false);
 
         let heap = HEAP.lock();
-        assert_eq!(heap.seen[0], (w0, State::Open));
-        assert_eq!(heap.seen[1], (w1, State::Open));
-        assert_eq!(heap.seen[2], (w2, State::Done));
-        assert_eq!(heap.seen[3], (w3, State::Open));
+        assert_eq!(heap.seen[0], Seen(w0, State::Open));
+        assert_eq!(heap.seen[1], Seen(w1, State::Open));
+        assert_eq!(heap.seen[2], Seen(w2, State::Done));
+        assert_eq!(heap.seen[3], Seen(w3, State::Open));
         let retries = heap.retries.as_ref().expect("slot 1 retry recorded");
         assert!(!retries.contains_key(&0));
         assert_eq!(retries.get(&1).map(|r| (r.0, r.1)), Some((w1, 1)));

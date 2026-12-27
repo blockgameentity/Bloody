@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
-use super::State;
+use super::{Seen, State};
 
 /// Minimum descriptors in a scan batch before dispatching onto [`scan_pool`].
 pub(super) const PARALLEL_SCAN_MIN: usize = 1024;
@@ -154,8 +154,22 @@ pub(super) fn read_descriptor(start: u64, step: u64, i: usize) -> [u32; 3] {
 }
 
 #[inline]
+fn blood_heap_scan_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_BLOOD_HEAP_SCAN").is_none_or(|v| v != "0");
+            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[inline]
 fn scan_unmasked_into<J>(
-    seen: &[([u32; 3], State)],
+    seen: &[Seen],
     start: u64,
     step: u64,
     lo: usize,
@@ -163,9 +177,22 @@ fn scan_unmasked_into<J>(
     jobs: &mut Vec<J>,
     build_job: &impl Fn(usize, [u32; 3]) -> J,
 ) -> usize {
+    let count = hi - lo;
+    if step == 32 && count >= 16 && blood_heap_scan_enabled() {
+        let base = start + lo as u64 * 32;
+        // SAFETY: `lo..hi` lies within the readable 32-byte-strided descriptor heap (`heap_roots`),
+        // and `Seen` has compile-time-verified identical layout to `victory_blood::heap_scan::SeenSlot`.
+        let heap_bytes = unsafe { std::slice::from_raw_parts(base as *const u8, count * 32) };
+        let seen_slots = unsafe {
+            std::slice::from_raw_parts(seen[lo..hi].as_ptr().cast::<victory_blood::heap_scan::SeenSlot>(), count)
+        };
+        if let Some(high) = victory_blood::heap_scan::scan_32_into(heap_bytes, seen_slots, lo, jobs, build_job) {
+            return high;
+        }
+    }
     let mut high = 0usize;
     let mut addr = start + lo as u64 * step;
-    for (i, &(then, state)) in seen[lo..hi].iter().enumerate() {
+    for (i, &Seen(then, state)) in seen[lo..hi].iter().enumerate() {
         // SAFETY: `lo + i` is within the readable descriptor range of the heap starting at `start`.
         let words = unsafe { (addr as *const [u32; 3]).read_unaligned() };
         addr = addr.wrapping_add(step);
@@ -181,7 +208,7 @@ fn scan_unmasked_into<J>(
 }
 
 fn scan_chunk_into<J>(
-    seen: &[([u32; 3], State)],
+    seen: &[Seen],
     start: u64,
     step: u64,
     lo: usize,
@@ -195,6 +222,7 @@ fn scan_chunk_into<J>(
     };
     let mut high = 0usize;
     let mut cur = lo;
+    let mut zero_run: Option<(usize, usize)> = None;
     while cur < hi {
         let word_idx = cur >> 6;
         let bit = cur & 63;
@@ -204,16 +232,21 @@ fn scan_chunk_into<J>(
             .get(word_idx)
             .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
             & mask;
-        if w == mask {
-            cur += take;
-            continue;
-        }
         let end = cur + take;
         if w == 0 {
-            high = high.max(scan_unmasked_into(seen, start, step, cur, end, jobs, build_job));
-        } else {
+            zero_run = Some(match zero_run {
+                Some((r_lo, _)) => (r_lo, end),
+                None => (cur, end),
+            });
+            cur = end;
+            continue;
+        }
+        if let Some((r_lo, r_hi)) = zero_run.take() {
+            high = high.max(scan_unmasked_into(seen, start, step, r_lo, r_hi, jobs, build_job));
+        }
+        if w != mask {
             let mut addr = start + cur as u64 * step;
-            for (i, &(then, state)) in seen[cur..end].iter().enumerate() {
+            for (i, &Seen(then, state)) in seen[cur..end].iter().enumerate() {
                 let idx = cur + i;
                 if (w >> (idx & 63)) & 1 == 0 {
                     // SAFETY: `idx` is within the readable descriptor range starting at `start`.
@@ -229,6 +262,9 @@ fn scan_chunk_into<J>(
             }
         }
         cur = end;
+    }
+    if let Some((r_lo, r_hi)) = zero_run {
+        high = high.max(scan_unmasked_into(seen, start, step, r_lo, r_hi, jobs, build_job));
     }
     high
 }
@@ -249,7 +285,7 @@ fn merge_scan_acc<J>(mut left: (Vec<J>, usize), right: (Vec<J>, usize)) -> (Vec<
 /// [`scan_pool`] when the total descriptor count reaches [`PARALLEL_SCAN_MIN`]
 /// and spans more than one [`SCAN_CHUNK`]-sized work batch.
 pub(super) fn scan_ranges_skip<J: Send>(
-    seen: &[([u32; 3], State)],
+    seen: &[Seen],
     start: u64,
     step: u64,
     ranges: &[(usize, usize)],
@@ -359,7 +395,7 @@ pub(super) fn scan_ranges_skip<J: Send>(
 /// [`SCAN_CHUNK`]-sized work batch.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn scan_ranges<J: Send>(
-    seen: &[([u32; 3], State)],
+    seen: &[Seen],
     start: u64,
     step: u64,
     ranges: &[(usize, usize)],
@@ -432,12 +468,12 @@ mod tests {
         mem[0][0] = 1;
         mem[2048][1] = 22;
         mem[4999][2] = 99;
-        let seen: Vec<([u32; 3], State)> = (0..mem.len())
+        let seen: Vec<Seen> = (0..mem.len())
             .map(|i| {
                 if i == 0 {
-                    ([1, 0, 0], State::Done)
+                    Seen([1, 0, 0], State::Done)
                 } else {
-                    ([0; 3], State::Done)
+                    Seen([0; 3], State::Done)
                 }
             })
             .collect();
@@ -465,7 +501,7 @@ mod tests {
             ranges.push((i, i + 1));
             expected.push((i, [i as u32 + 1, 0, 0]));
         }
-        let seen = vec![([0; 3], State::Done); mem.len()];
+        let seen = vec![Seen([0; 3], State::Done); mem.len()];
         let (jobs, high, looked) = scan_ranges(
             &seen,
             mem.as_ptr() as u64,
@@ -530,7 +566,7 @@ mod tests {
         for (i, slot) in mem.iter_mut().enumerate() {
             slot[0] = i as u32 + 1;
         }
-        let seen = vec![([0; 3], State::Done); mem.len()];
+        let seen = vec![Seen([0; 3], State::Done); mem.len()];
         let skip = [
             std::sync::atomic::AtomicU64::new(!0u64), // 0..64: all skipped
             std::sync::atomic::AtomicU64::new(0x0000_0000_FFFF_0000), // 64..128: middle 16 skipped

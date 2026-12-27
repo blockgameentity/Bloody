@@ -1,4 +1,4 @@
-use super::super::{Heap, HEAP, State, heap_stamp::commit};
+use super::super::{Heap, HEAP, Seen, State, heap_stamp::commit};
 use super::*;
 
 fn heap_over(mem: &[[u32; 8]]) -> Heap {
@@ -69,16 +69,16 @@ fn a_worker_result_never_overwrites_a_slot_a_publish_took_over() {
     mem[2][0..3].copy_from_slice(&old);
     let start = mem.as_ptr() as u64;
     let mut heap = heap_over(&mem);
-    heap.seen = vec![([0; 3], State::Open); 4];
+    heap.seen = vec![Seen([0; 3], State::Open); 4];
     // Slot 1: deferred for `old`, then the title wrote `new` and a publish stamped it.
-    heap.seen[1] = (new, State::Done);
+    heap.seen[1] = Seen(new, State::Done);
     // Slot 2: deferred for `old`, still carrying it.
-    heap.seen[2] = (old, State::Deferred);
+    heap.seen[2] = Seen(old, State::Deferred);
     *HEAP.lock() = heap;
     let results = vec![(1, old, State::Done, false), (2, old, State::Done, false)];
     commit(start, 4, 32, results, true);
     let heap = HEAP.lock();
-    assert_eq!(heap.seen[1], (new, State::Done), "the publish's newer stamp stands");
+    assert_eq!(heap.seen[1], Seen(new, State::Done), "the publish's newer stamp stands");
     assert_eq!(heap.seen[2].1, State::Done, "the deferred slot is recorded");
     drop(heap);
     *HEAP.lock() = Heap::empty(0, 0, 0, false);
