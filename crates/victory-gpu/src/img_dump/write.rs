@@ -202,7 +202,18 @@ fn write_image(base: &std::path::Path, label: &str, frame: u64, e: &Entry, bytes
     let content = texels::content_line(bytes);
     let empty = content.contains("EMPTY");
     let index = format!("{label} frame={frame} {} {} -> {}\n  {}\n{content}", e.name, super::layout::size_token(e.width, e.height, e.depth), base.display(), e.desc);
-    let Some(fmt) = e.fmt else { return (index, empty) };
+    let Some(fmt) = e.fmt else {
+        let block = victory_vulkan::footprint::block_size(super::handles::format(e.image.1)).map_or(16, |b| b.2);
+        let first = super::dds::chain(e.width, e.height, 1, block)[0].1 as u32;
+        if let Some(mut file) = super::dds::header(e.image.1, e.width, e.height, e.levels, first) {
+            file.extend_from_slice(bytes);
+            let _ = std::fs::write(base.with_extension("dds"), file);
+        }
+        let levels = super::dds::levels_line(bytes, e.width, e.height, e.levels, block);
+        // Three files an image, as for the others: the next number is counted from them.
+        let _ = std::fs::write(base.with_extension("levels.txt"), &levels);
+        return (index + &levels, empty);
+    };
     // A multi-slice entry: the png and the cells show slice 0, `.slices.txt` lists every slice.
     if e.depth > 1 {
         let _ = std::fs::write(base.with_extension("slices.txt"), super::layout::slice_summary(fmt, bytes, e.width, e.height, e.depth));
@@ -225,6 +236,7 @@ mod tests {
             width: w,
             height: h,
             depth: 1,
+            levels: 1,
             stencil: false,
             fmt: texels::classify(37),
             image: (0, 37),

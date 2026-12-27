@@ -94,6 +94,7 @@ pub(super) fn first_color(this: This) -> Option<Entry> {
         width,
         height,
         depth: 1,
+        levels: 1,
         stencil: false,
         fmt: Some(fmt),
         image: (raw, info.bits),

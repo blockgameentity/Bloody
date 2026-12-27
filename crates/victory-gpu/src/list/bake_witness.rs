@@ -7,6 +7,7 @@
 //! - `what="source"`: a texture the bake may have read is zero on the card;
 //! - `what="copy"`: a level of the compressed texture right behind the copy. Zero with a good target = the compressor or the copy;
 //! - `what="later"`: every level again 1, 5 and 20 s later. Zero with a good copy = overwritten; a level never copied is zero here only;
+//! - `holds a picture`, `hash=`: the content of the middle of level 0, the same in two runs if they baked the same map;
 //! - `another image shows it`, `its image is retired`, `filled from memory that a baked texture covers`: replaced, by whom, when.
 //!
 //! A read is a few KiB at most (the middle 64x64 texels of a level, or 16x16 texels spread over a target) into a ring made once, looked at
@@ -356,12 +357,13 @@ fn look() {
         let (due, rest) = std::mem::take(&mut ring.reads).into_iter().partition::<Vec<_>, _>(|r| r.at.elapsed() >= AFTER);
         ring.reads = rest;
         for r in due {
-            let verdict = judge(&ring.piece(r.piece)[..r.len], r.block);
+            let bytes = &ring.piece(r.piece)[..r.len];
+            let verdict = (judge(bytes, r.block), xxhash_rust::xxh3::xxh3_64(bytes));
             ring.free.push(r.piece);
             out.push((r, verdict));
         }
     }
-    for (r, (held, common)) in out {
+    for (r, ((held, common), hash)) in out {
         tally::reads.fetch_add(1, Relaxed);
         let source = r.what == "source";
         if r.what == "copy" && (held == Held::Flat || held == Held::Zero && r.len >= 16 * r.block) {
@@ -376,7 +378,11 @@ fn look() {
                 // One good line a texture and look, to set the bad ones against.
                 static GOOD: AtomicU64 = AtomicU64::new(0);
                 if r.level == 0 && !source && GOOD.fetch_add(1, Relaxed) < 2 * LINES {
-                    tracing::info!(what = r.what, key = format_args!("{:#x}", r.key), frame = r.frame, program = r.program, "a baked texture holds a picture");
+                    let (format, size) = (r.shown.format, r.shown.size);
+                    tracing::info!(
+                        what = r.what, key = format_args!("{:#x}", r.key), frame = r.frame, program = r.program, format, ?size,
+                        hash = format_args!("{hash:016x}"), "a baked texture holds a picture"
+                    );
                 }
                 continue;
             }

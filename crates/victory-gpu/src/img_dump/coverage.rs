@@ -1,4 +1,4 @@
-//! `VICTORY_DRAW_COVERAGE=1`: which draw put what where, for whole frames.
+//! `VICTORY_DRAW_COVERAGE=1`: whcolor.filter(|_| wide).and_then(|i|depth.filter(|_| wide).and_then(|(i, _)| planech draw put what where, for whole frames.
 //!
 //! At every `VICTORY_DUMP_AT=t:<s>,...` time (20 s after the first present without one), for the next
 //! two frames, a grid of 48x27 texels of the first colour attachment and of the depth attachment is
@@ -13,6 +13,7 @@
 //! With `VICTORY_SKIN_ALLOC=1` a pre-skinned ped draw's line ends with the skinning output it read: the program
 //! that wrote it, its job and input addresses, and the runs of vertices that are far away, zero or killed. The
 //! bytes themselves (32-byte header, then positions) are `at-<s>/skin/f<frame>-<order>-<address>-<program>.bin`.
+//! The section `skinning outputs` at the end lists every such draw, shadow maps of any size included, with a hash of the positions it read.
 //! Beside them, `....out` is the same allocation right after each skinning dispatch, then the 16 bytes of the job
 //! record (`b7` +0x30) as the GPU had them: `<order>` counts both, so it says what came between.
 //!
@@ -32,6 +33,8 @@ use crate::skin_alloc::Writer;
 
 use super::{This, attachment, skin_inputs, texels};
 
+#[path = "coverage_skins.rs"]
+mod skins;
 #[path = "graph_sample.rs"]
 mod graph_sample;
 
@@ -211,17 +214,21 @@ pub(super) fn after_draw(this: This, push: fn(This, Command)) {
     }) else {
         return;
     };
-    if size.0 < MIN_WIDTH {
+    // A shadow map may be small: its ped draws are kept for what they read, without a grid.
+    let wide = size.0 >= MIN_WIDTH;
+    let skin = skin_of(this);
+    if !wide && skin.is_none() {
         return;
     }
+    let draw = format!("{draw} in {}x{}{}", size.0, size.1, if color.is_none() { " depth only" } else { "" });
     let Some(queue) = crate::record::shared() else { return };
     let mut need = 0;
     let mut color = color.and_then(|i| plane(i, size, &mut need));
     let mut depth = depth.and_then(|(i, _)| plane(i, size, &mut need));
-    if color.is_none() && depth.is_none() {
+    if color.is_none() && depth.is_none() && skin.is_none() {
         return;
     }
-    let skin = skin_of(this).map(|(writer, start, source)| {
+    let skin = skin.map(|(writer, start, source)| {
         let offset = need.next_multiple_of(16);
         let bytes = 32 + u64::from(writer.count) * writer.stride;
         need = offset + bytes;
@@ -407,7 +414,7 @@ pub(super) fn completed(compute: bool, done: u64) {
             }
         }
         let draws: Vec<&Seen> = group.iter().map(|g| &g.2).collect();
-        let _ = std::fs::write(&path, report(&draws));
+        let _ = std::fs::write(&path, report(&draws) + &skins::table(&draws));
         tracing::info!("draw coverage: {} draws ({unsent} never submitted) -> {}", draws.len(), path.display());
     }
 }

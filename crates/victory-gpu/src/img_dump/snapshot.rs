@@ -13,7 +13,7 @@ use victory_vulkan::copy_memory::{ImageToBuffer, MemoryCopy};
 
 use super::{
     Command, Config, Entry, Job, KEPT, MAX_IMAGE_BYTES, MAX_TABLE_SLOTS, NOTE, NEXT, IMAGES, ROUND_END, STATE, TABLE, This, attachment,
-    census, constants, handles, image_view, layout, skip_note, stage, texels, write,
+    census, constants, dds, handles, image_view, layout, skip_note, stage, texels, write,
 };
 use crate::dump_mem;
 use crate::target::ImageInfo;
@@ -72,6 +72,7 @@ pub(super) fn image_entries(
         width: info.width,
         height: info.height,
         depth: slices,
+        levels: 1,
         stencil: false,
         fmt: Some(fmt),
         image: (info.raw, info.bits),
@@ -89,6 +90,7 @@ pub(super) fn image_entries(
             width: info.width,
             height: info.height,
             depth: 1,
+            levels: 1,
             stencil: true,
             fmt: Some(sfmt),
             image: (info.raw, info.bits),
@@ -100,21 +102,20 @@ pub(super) fn image_entries(
     out
 }
 
-/// BC6H uses 16 bytes per 4x4 block, including partial edge blocks.
-/// Keep the original format and texel extent for Vulkan and for the CPU sampler.
-fn bc6h_entry(name: String, desc: String, info: &ImageInfo, total: &mut u64, cap: u64) -> Option<Entry> {
+/// A block-compressed texture as stored, partial edge blocks whole. Vulkan and the CPU sampler get its own format and texel extent.
+fn block_entry(name: String, desc: String, info: &ImageInfo, levels: u32, total: &mut u64, cap: u64) -> Option<Entry> {
     if info.depth != 1 || info.width == 0 || info.height == 0 {
         return None;
     }
-    let blocks = u64::from(info.width.div_ceil(4)) * u64::from(info.height.div_ceil(4));
-    let bytes = blocks.checked_mul(16)?;
+    let (4, 4, block) = victory_vulkan::footprint::block_size(handles::format(info.bits))? else { return None };
+    let bytes = dds::chain(info.width, info.height, levels, block).last()?.1;
     if bytes > cap {
         return None;
     }
     let offset = total.checked_next_multiple_of(16)?;
     *total = offset.checked_add(bytes)?;
     Some(Entry {
-        name, desc, width: info.width, height: info.height, depth: 1, stencil: false,
+        name, desc, width: info.width, height: info.height, depth: 1, levels, stencil: false,
         fmt: None, image: (info.raw, info.bits), offset, bytes,
     })
 }
@@ -125,6 +126,17 @@ pub(super) fn copy_of(e: &Entry, buffer: ash::vk::Buffer) -> ImageToBuffer {
         .row_length(if e.fmt.is_none() { 0 } else { e.width })
         .slices(e.depth);
     if e.stencil { copy.stencil_aspect() } else { copy }
+}
+
+/// The copies that fill `e` into `buffer`, one a level.
+fn copies_of(e: &Entry, buffer: ash::vk::Buffer) -> Vec<ImageToBuffer> {
+    let first = copy_of(e, buffer);
+    let block = victory_vulkan::footprint::block_size(first.format).map_or(16, |b| b.2);
+    if e.levels <= 1 {
+        return vec![first];
+    }
+    let levels = dds::chain(e.width, e.height, e.levels, block).into_iter().zip(0..);
+    levels.map(|((start, _, extent), l)| ImageToBuffer { extent, buffer_offset: e.offset + start, ..first }.sub(l, 0)).collect()
 }
 
 /// See `super::after_work`: the work was recorded on `this`; `cfg` is the dump's configuration.
@@ -230,7 +242,9 @@ fn snapshot(cfg: &Config, this: This, compute: bool, push: fn(This, Command), la
             let name = want.name(&format!("r{root}s{slot}-{}", if v.uav { "uav" } else { "srv" }));
             let desc = format!("table+{:#x} {}", slot * 32, v.describe());
             if info.bits == 143 && v.view_fmt == 95 && !v.uav {
-                entries.extend(bc6h_entry(name, desc, &info, &mut total, MAX_IMAGE_BYTES));
+                entries.extend(block_entry(name, desc, &info, 1, &mut total, MAX_IMAGE_BYTES));
+            } else if dds::dxgi(info.bits).is_some() && blocks_wanted() {
+                entries.extend(block_entry(name, desc, &info, info.mips, &mut total, MAX_IMAGE_BYTES));
             } else if let Some(fmt) = texels::classify(info.bits) {
                 entries.extend(image_entries(&name, &desc, &info, fmt, &mut total, switches, MAX_IMAGE_BYTES));
             } else {
@@ -269,12 +283,12 @@ fn snapshot(cfg: &Config, this: This, compute: bool, push: fn(This, Command), la
     // Record the before-copy first while the draw is still the last command.
     let before = entries.get(1).filter(|e| e.name == "rt0-before");
     for e in before.into_iter().chain(entries.iter().filter(|e| e.name != "rt0-before")) {
-        let copy = Command::CopyImageToBuffer(copy_of(e, staging.buffer()));
         if e.name == "rt0-before" {
+            let copy = Command::CopyImageToBuffer(copy_of(e, staging.buffer()));
             let mut list = crate::list::vulkan(this).expect("recording list");
             attachment::before_draw(list.stream_mut(), copy);
         } else {
-            push(this, copy);
+            copies_of(e, staging.buffer()).into_iter().for_each(|c| push(this, Command::CopyImageToBuffer(c)));
         }
     }
     if let Some(cb) = &constants {
@@ -305,6 +319,12 @@ fn snapshot(cfg: &Config, this: This, compute: bool, push: fn(This, Command), la
     }
 }
 
+/// `VICTORY_DUMP_BLOCKS` (default on; `0` = block-compressed textures are skipped, as before).
+fn blocks_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DUMP_BLOCKS").is_none_or(|v| v != "0"))
+}
+
 fn scan_slots(readable: u64, count: Option<u64>) -> u64 {
     let bound = count.filter(|&n| n > 0).unwrap_or(MAX_TABLE_SLOTS);
     (readable / 32).min(MAX_TABLE_SLOTS).min(bound)
@@ -323,12 +343,26 @@ mod tests {
     fn bc6h_stages_whole_blocks_with_a_tight_texel_extent() {
         let mut total = 3;
         let image = info(143, 5, 9, 1);
-        assert!(bc6h_entry("a".into(), "d".into(), &image, &mut total, 95).is_none());
+        assert!(block_entry("a".into(), "d".into(), &image, 1, &mut total, 95).is_none());
         assert_eq!(total, 3);
-        let e = bc6h_entry("a".into(), "d".into(), &image, &mut total, 96).unwrap();
+        let e = block_entry("a".into(), "d".into(), &image, 1, &mut total, 96).unwrap();
         assert_eq!((e.offset, e.bytes, total), (16, 96, 112));
         let copy = copy_of(&e, vk::Buffer::from_raw(1));
         assert_eq!((copy.extent, copy.row_length), ((5, 9), 0));
+    }
+
+    #[test]
+    fn a_block_compressed_texture_is_copied_with_every_level() {
+        let mut total = 5;
+        let image = ImageInfo { mips: 9, ..info(133, 256, 256, 1) };
+        let e = block_entry("a".into(), "d".into(), &image, image.mips, &mut total, 1 << 20).unwrap();
+        let copies = copies_of(&e, vk::Buffer::from_raw(1));
+        assert_eq!((copies.len(), e.offset, e.bytes), (9, 16, 43_704));
+        assert_eq!((copies[1].sub, copies[1].extent, copies[1].buffer_offset), ((1, 0), (128, 128), 16 + 32_768));
+        assert_eq!((copies[8].sub, copies[8].extent, copies[8].buffer_offset + 8), ((8, 0), (1, 1), total));
+        // An uncompressed one keeps its one copy.
+        let plain = image_entries("n", "d", &info(97, 64, 32, 1), texels::classify(97).unwrap(), &mut 0, (true, true), MAX_IMAGE_BYTES);
+        assert_eq!(copies_of(&plain[0], vk::Buffer::from_raw(1)), [copy_of(&plain[0], vk::Buffer::from_raw(1))]);
     }
 
     #[test]

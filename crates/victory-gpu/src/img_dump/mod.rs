@@ -26,6 +26,8 @@
 //! written, and `index.txt` lists every image with its decoded view (`views::ImageView`).
 //! Depth images give the depth aspect (24-bit depth in the low 24 bits of a 32-bit word) and, for a
 //! depth-stencil image, a second `<name>-stencil` entry (R8_UINT, `VICTORY_DUMP_STENCIL=0` = off).
+//! A **block-compressed** 2D texture (since 2026-12-27; skipped before) is copied with all its levels: `.dds` beside the `.raw`, and in the index
+//! a hash and the share of zero blocks of each level (`dds.rs`): the maps of a material, compared between two runs. `VICTORY_DUMP_BLOCKS=0` = skipped.
 //! A **3D image** is copied whole: every z slice, tightly, in one `.raw`; the index head line says
 //! `WxHxD` (`layout.rs`; `VICTORY_DUMP_SLICES=0` = slice 0 only, the old dump).
 //!
@@ -55,6 +57,7 @@
 mod attachment;
 mod constants;
 mod coverage;
+mod dds;
 mod layout;
 mod skin_inputs;
 mod snapshot;
@@ -182,9 +185,11 @@ struct Entry {
     height: u32,
     /// Z slices copied (`1` for anything but a 3D image): slice `k` is `k * width * height * bpp` bytes in.
     depth: u32,
+    /// Mip levels copied, one behind the other (more than one: a block-compressed texture, `dds`).
+    levels: u32,
     /// The stencil aspect of the image (R8_UINT), not its depth or colour.
     stencil: bool,
-    /// None for raw block-compressed dumps without a per-texel preview.
+    /// None for a block-compressed texture: no per-texel preview, a `.dds` instead.
     fmt: Option<texels::Fmt>,
     /// `(raw image, vk format number)`.
     image: (u64, i32),
