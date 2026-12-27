@@ -3,7 +3,7 @@
 //! memory, image stores) and the module a run gets (`STORES`: what it stores differs; `registers only`: it does not). `CONSOLE_SEEDS` (default 3, from 7 or
 //! `ARCHDIFF_SEED`), `CENSUS_CODE=<from>..<to>` (bytes of native code), `ARCHDIFF_SHARD=i/n`, `ARCHDIFF_HASH`,
 //! `CONSOLE_FIRST=1` (cuts a program that differs for its first differing instruction, `ARCHDIFF_STRIDE` apart),
-//! `CONSOLE_PAUSE=<file>` (starts no program while it exists). One line a program that differs or is not compared,
+//! `CONSOLE_PAUSE=<file>` (starts no program while it exists), `CONSOLE_NAMES=1` (lists the programs by size, runs none). One line a program that differs or is not compared,
 //! written as it is found; the limits of `wg::compare` (`ARCHDIFF_MAX_BYTES`, `ARCHDIFF_WG_MAX`, `ARCHDIFF_STEPS`) hold.
 
 use std::collections::{BTreeMap, HashSet};
@@ -62,6 +62,12 @@ fn console_census() {
     programs.retain(|e| wanted.contains(e.hash.as_str()) && sizes.contains(&e.program.code.len()));
     let mut seen = HashSet::new();
     programs.retain(|e| seen.insert(e.hash.clone()));
+    // `CONSOLE_NAMES=1`: the programs by size, nothing run (a list for one process a program).
+    if std::env::var_os("CONSOLE_NAMES").is_some() {
+        programs.sort_by_key(|e| std::cmp::Reverse(e.program.code.len()));
+        programs.iter().for_each(|e| println!("program {} {} {}", e.hash, e.program.code.len(), e.name));
+        return;
+    }
     let first = number("ARCHDIFF_SEED", 7);
     let seeds = first..first + number("CONSOLE_SEEDS", 3);
     let pause = std::env::var("CONSOLE_PAUSE").ok();

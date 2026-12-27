@@ -310,6 +310,10 @@ fn collective(p: &Prep, invs: &mut [Inv], tangle: &[usize], subgroup: u32, solo_
                     values.get(&from).cloned().unwrap_or_else(|| {
                         if from != own {
                             note(format!("shuffle {op} of lane {from}, not active (lane {own})"));
+                            // Undefined in SPIR-V: random bits under `with_poison`.
+                            if let Some(v) = super::poisoned(&arg(invs, k, 3), (own + 64 * from) as usize) {
+                                return v;
+                            }
                         }
                         arg(invs, k, 3)
                     })

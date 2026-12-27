@@ -294,7 +294,8 @@ pub(super) fn compare_translated(
     native_mem: &Mem,
 ) -> Result<WgVerdict, String> {
     let once = |live| compare_once(program, p, s, seed, host, live, t, total, width, runs, native_mem);
-    let unset = |c: &str| c.starts_with("ub:undefined: %");
+    // So is a shuffle or a broadcast from a lane that is not active.
+    let unset = |c: &str| c.starts_with("ub:undefined: %") || c.starts_with("ub:shuffle");
     match once(live)? {
         WgVerdict::Mismatch(classes) if classes.iter().all(|c| unset(&c.0)) => {
             let none = BTreeSet::new();

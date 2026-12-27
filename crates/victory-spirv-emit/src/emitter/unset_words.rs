@@ -7,10 +7,17 @@
 //! barrier inside it (Xid 109). 0 is a word the console could have held, and both halves have it.
 //!
 //! No switch: the old code is undefined, not another answer. EXEC is seeded by `Emitter::seed_exec`.
+//!
+//! `VICTORY_UNSET_VGPR` (default on since 2026-12-27, `=0` off; keyed): in compute programs a VGPR that another lane
+//! reads starts as 0 too. DPP with `fi`, `v_readlane`, `v_permlane` and `ds_swizzle` take a lane's register whatever
+//! EXEC holds; a lane that never wrote it (a pixel past the picture's edge in `CS_AlphaTransmissionDepthTileGeneration
+//! Mip25`, whose tile maximum went over all 64) gave the console what was left in the register file, and gives us an
+//! undefined value, which reached the stored tile. 0 is a word the console could have held.
 
 use std::collections::HashSet;
 
-use victory_shader::ir::{EXEC, Program, Reg};
+use victory_shader::gfx10::{Dpp, Fields};
+use victory_shader::ir::{EXEC, Inst, Program, Reg};
 use victory_shader::native::{HwStage, NativeProgram, StageIo};
 
 use super::{Emitter, lane_free, wave};
@@ -20,6 +27,10 @@ use super::{Emitter, lane_free, wave};
 pub(super) fn starts_zero(program: &NativeProgram, ir: &Program, host_lanes: u32) -> HashSet<Reg> {
     let mut regs = lane_free::dsts(ir);
     let StageIo::Cs(cs) = &program.io else { return regs };
+    if program.stage == HwStage::Cs && super::switch::default_on("VICTORY_UNSET_VGPR") {
+        let read = ir.blocks.iter().flat_map(|b| &b.insts).filter(|i| reads_any_lane(i)).flat_map(|i| &i.reads);
+        regs.extend(read.map(|r| r.0).filter(|r| matches!(r, Reg::V(_))));
+    }
     if program.stage == HwStage::Cs && ir.wave64 && host_lanes < wave::CONSOLE_WAVE {
         let unset = |r: &Reg| match *r {
             Reg::S(n) => n >= cs.initialized_sgprs() && n != EXEC && n != EXEC + 1,
@@ -29,6 +40,18 @@ pub(super) fn starts_zero(program: &NativeProgram, ir: &Program, host_lanes: u32
         regs.extend(ir.inputs.iter().map(|i| i.0).filter(unset));
     }
     regs
+}
+
+/// Whether `inst` reads a VGPR of another lane, in EXEC or not.
+fn reads_any_lane(inst: &Inst) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Valu(v) => match v.dpp {
+            Some(Dpp::Row { fi, .. } | Dpp::Lanes { fi, .. }) => fi,
+            None => name == "v_readlane_b32" || name.starts_with("v_permlane"),
+        },
+        _ => name == "ds_swizzle_b32",
+    }
 }
 
 impl Emitter<'_> {

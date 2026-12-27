@@ -108,11 +108,12 @@ impl Native<'_> {
         if self.tainted(&m0) {
             return Err(format!("ref: {name} with a tainted M0"));
         }
-        let m = self.read(&m0)? as usize;
+        let m = self.read(&m0)?;
         let shift = |op: Operand, rel: bool| -> Result<Operand, String> {
             match op {
                 Operand::Vector { reg, .. } if rel => {
-                    let r = usize::from(reg) + m;
+                    // A 32-bit sum: the BC compressors index `v18 + (i - 1)` with M0 = -1 for v17.
+                    let r = u32::from(reg).wrapping_add(m);
                     u8::try_from(r).map(|reg| Operand::Vector { reg, dwords: 1 }).map_err(|_| format!("ref: {name} index v{r}"))
                 }
                 _ if rel => Err(format!("ref: operands of {name}")),

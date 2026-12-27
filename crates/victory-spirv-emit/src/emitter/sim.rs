@@ -205,6 +205,17 @@ pub(crate) fn poison_seed(var: u32, sg: usize) -> Option<u64> {
     POISON.get().map(|s| s ^ (u64::from(var) << 20) ^ ((sg as u64 + 1) << 44))
 }
 
+/// Random bits in the shape of the scalar `like`, `None` when poisoning is off.
+pub(crate) fn poisoned(like: &Val, at: usize) -> Option<Val> {
+    let bits = (poison_seed(0x5bff, at)?.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
+    match like {
+        Val::Int(_) => Some(Val::Int(bits)),
+        Val::Float(_) => Some(Val::Float(f32::from_bits(bits))),
+        Val::Bool(_) => Some(Val::Bool(bits & 1 != 0)),
+        _ => None,
+    }
+}
+
 /// A value of type `ty` made of the random bits `seed` drives (splitmix64).
 pub(crate) fn poison_of(types: &HashMap<u32, Ty>, ty: u32, seed: &mut u64) -> Val {
     let mut next = || {
