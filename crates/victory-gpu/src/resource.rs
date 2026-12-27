@@ -342,6 +342,8 @@ mod stamp_fill;
 mod stamp_fill_window;
 #[path = "resource/reimport.rs"]
 mod reimport;
+#[path = "resource/view_first.rs"]
+pub(crate) mod view_first;
 #[path = "resource/pin.rs"]
 pub(crate) mod pin;
 #[path = "resource/window_check.rs"]
@@ -3302,15 +3304,8 @@ struct Resource {
 
 
 
-/// The first level a placed texture's view shows: of views of one 2D
-/// texture (the others show whole textures). After victory-amd 4436f8f1.
-pub(crate) fn first_mip(view: &[u32]) -> u32 {
-    const TEXTURE_2D_VIEW: u32 = 4;
-    match *view {
-        [_, TEXTURE_2D_VIEW, _, _, first, ..] => first.min(15),
-        _ => 0,
-    }
-}
+/// The first level (`MostDetailedMip`) an SRV description starts its view at; see `view_first`.
+pub(crate) use view_first::first_mip;
 
 /// The level from which on a texture of layout `layout` is read for a view
 /// that starts at `first`: the smallest levels share a block and are read

@@ -400,6 +400,7 @@ pub fn fields() -> Vec<(String, u64)> {
     for (name, n) in victory_vulkan::view_shape::counts() {
         out.push((format!("imgview.{name}"), n));
     }
+    out.push(("imgview.layered_late".to_string(), crate::resource::view_first::layered_late()));
     for (name, n) in victory_vulkan::component_mapping::counts() {
         out.push((format!("srv_swizzle.{name}"), n));
     }

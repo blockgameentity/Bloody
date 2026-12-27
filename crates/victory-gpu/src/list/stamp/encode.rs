@@ -112,7 +112,9 @@ pub(in crate::list) fn resolved_shape(
 ) -> ViewShape {
     let shape = array_shape(unordered, view, desc);
     let mips = match (view, desc) {
-        (Some(view), Some(desc)) if view_mip_count_on() => view_shape::requested_mips(unordered, view, desc.mip_count()),
+        (Some(view), Some(desc)) if view_mip_count_on() => {
+            view_shape::requested_mips(unordered, view, desc.mip_count(), crate::resource::view_first::arrays_on())
+        }
         _ => 0,
     };
     with_mapping(shape, unordered, view, victory_vulkan::component_mapping::enabled()).with_mips(mips)
@@ -171,5 +173,16 @@ mod tests {
             assert!(!resolved_shape(false, Some(&whole), Some(&target)).own_view());
         }
         assert_eq!(resolved_shape(true, Some(&[28, 4, 3, 0, 0, 1, 0, 0]), Some(&target)), ViewShape::PLAIN, "a UAV");
+    }
+
+    /// A layered view keeps its layers, its first and its last level, and never shares a slot key with the whole one.
+    #[test]
+    fn an_array_view_ends_at_its_last_level() {
+        let array = crate::resource::ResourceDesc::sampled(98, 1024, 1024).with_mips_and_flags(9, 0).with_depth_or_array(3);
+        let shape = |first, count| resolved_shape(false, Some(&[98, 5, 0x1688, 0, first, count, 0, 3, 0, 0]), Some(&array));
+        assert_eq!((shape(2, 3).layers, shape(2, 3).levels(7)), (3, 3));
+        assert_eq!(shape(2, 7).levels(7), 7);
+        assert_ne!(shape(2, 3).key(98), shape(2, 7).key(98));
+        assert_eq!(shape(2, 3).key(98) >> 28 & 0xf, 0, "bits 28..=31 are the first level's");
     }
 }
