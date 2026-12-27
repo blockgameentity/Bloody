@@ -28,10 +28,14 @@ pub fn read_string(words: &[u32]) -> Option<String> {
 ///
 /// It derefs to `&[u32]`, so a caller sees the operands as an ordinary slice
 /// and `.to_vec()` still gives an owned copy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Operands<'a> {
-    /// The module's bytes, starting at the instruction's first operand.
-    words: &'a [u8],
+    /// Address of the instruction's first operand (with provenance exposed).
+    ptr: usize,
+    /// Operand byte length (always a multiple of 4).
+    len: usize,
+    _marker: std::marker::PhantomData<&'a [u8]>,
 }
 
 // A slice of `u32` over the module's own bytes.
@@ -45,19 +49,52 @@ pub struct Operands<'a> {
 const LITTLE_ENDIAN: () = assert!(cfg!(target_endian = "little"));
 
 impl<'a> Operands<'a> {
+    #[inline]
+    fn from_bytes(bytes: &'a [u8]) -> Self {
+        Self {
+            ptr: bytes.as_ptr().expose_provenance(),
+            len: bytes.len(),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
     /// The operands as words, borrowed from the module.
     fn words_slice(&self) -> &'a [u32] {
         const { LITTLE_ENDIAN };
-        // SAFETY: `words` is four times a word count because it was cut from
+        // SAFETY: `len` is four times a word count because it was cut from
         // the operand range of one instruction, whose word count said so.
         // `align_of::<u32>()` is 4 and the module's start is at least
-        // 4-aligned (a `Vec<u8>`'s allocation), but the operand range's
-        // offset is a whole number of words, so it is 4-aligned too.
+        // 4-aligned (a `Vec<u8>`'s allocation), so the operand range's
+        // offset is a whole number of words and 4-aligned too. Provenance
+        // was exposed when `ptr` was stored.
         unsafe {
-            std::slice::from_raw_parts(self.words.as_ptr().cast::<u32>(), self.words.len() / 4)
+            std::slice::from_raw_parts(
+                std::ptr::with_exposed_provenance::<u32>(self.ptr),
+                self.len / 4,
+            )
         }
     }
 }
+
+impl std::fmt::Debug for Operands<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                std::ptr::with_exposed_provenance::<u8>(self.ptr),
+                self.len,
+            )
+        };
+        f.debug_struct("Operands").field("words", &bytes).finish()
+    }
+}
+
+impl PartialEq for Operands<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.words_slice() == other.words_slice()
+    }
+}
+
+impl Eq for Operands<'_> {}
 
 impl std::ops::Deref for Operands<'_> {
     type Target = [u32];
@@ -71,15 +108,27 @@ impl std::ops::Deref for Operands<'_> {
 /// It borrows the module it was read from, so reading a module allocates one
 /// buffer for the instruction list and nothing per instruction: the operands
 /// are a slice of the module's own words, copied nowhere.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Instruction<'a> {
-    pub op: u32,
     /// Operand words, without the opcode's word.
     pub operands: Operands<'a>,
-    /// `word_count << 16`, the word count of the instruction's first word
-    /// with its opcode masked off.
+    pub op: u32,
+    /// The instruction's first word (`word_count << 16 | op`).
     count: u32,
 }
+
+#[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    use victory_blood::spirv_scan::Inst as BloodInst;
+    assert!(size_of::<Instruction<'_>>() == size_of::<BloodInst>());
+    assert!(align_of::<Instruction<'_>>() == align_of::<BloodInst>());
+    assert!(offset_of!(Instruction<'_>, operands) == offset_of!(BloodInst, at));
+    assert!(offset_of!(Instruction<'_>, operands) + offset_of!(Operands<'_>, len) == offset_of!(BloodInst, len));
+    assert!(offset_of!(Instruction<'_>, op) == offset_of!(BloodInst, op));
+    assert!(offset_of!(Instruction<'_>, count) == offset_of!(BloodInst, head));
+};
 
 impl<'a> Instruction<'a> {
     /// The opcode alone, the first word's low 16 bits.
@@ -98,9 +147,46 @@ impl<'a> Instruction<'a> {
     }
 }
 
+fn blood_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_BLOOD_SPIRV_SCAN").as_deref() != Some(std::ffi::OsStr::new("0"))
+    });
+    *ON
+}
+
 /// Every instruction of a finished module, so tests can check a build
 /// without an external tool. `None` if the buffer is not a module.
+///
+/// Runs the single-pass Blood kernel (`blood/kernels/spirv_scan.blood`) when
+/// aligned on 64-bit little-endian hosts; `VICTORY_BLOOD_SPIRV_SCAN=0` selects
+/// the Rust walk.
 pub fn parse(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
+    #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+    if blood_enabled()
+        && module.len() >= 20
+        && module.len().is_multiple_of(4)
+        && module.as_ptr().cast::<u32>().is_aligned()
+    {
+        return parse_blood(module);
+    }
+    parse_rust(module)
+}
+
+#[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+fn parse_blood(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
+    // SAFETY: caller verified `module.len().is_multiple_of(4)` and 4-byte alignment.
+    let words = unsafe { std::slice::from_raw_parts(module.as_ptr().cast::<u32>(), module.len() / 4) };
+    let mut out = Vec::<victory_blood::spirv_scan::Inst>::with_capacity(words.len());
+    let n = victory_blood::spirv_scan::insts(words, out.spare_capacity_mut())?.len();
+    // SAFETY: `insts` initialized the first `n` entries.
+    unsafe { out.set_len(n) };
+    let mut out = std::mem::ManuallyDrop::new(out);
+    // SAFETY: layout asserted identical to `victory_blood::spirv_scan::Inst` above;
+    // `Operands::words_slice` restores the exposed provenance from `insts`.
+    Some(unsafe { Vec::from_raw_parts(out.as_mut_ptr().cast::<Instruction<'_>>(), out.len(), out.capacity()) })
+}
+
+fn parse_rust(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
     if module.len() < 20 {
         return None;
     }
@@ -118,9 +204,7 @@ pub fn parse(module: &[u8]) -> Option<Vec<Instruction<'_>>> {
         let words = (head >> 16) as usize;
         out.push(Instruction {
             op: head & 0xFFFF,
-            operands: Operands {
-                words: &module[at + 4..at + words * 4],
-            },
+            operands: Operands::from_bytes(&module[at + 4..at + words * 4]),
             count: head,
         });
         at += words * 4;
@@ -246,5 +330,52 @@ mod tests {
             ),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_pointer_width = "64", target_endian = "little"))]
+    #[test]
+    fn blood_and_rust_agree_on_valid_and_invalid_modules() {
+        let valid = build_trivial_compute();
+        let assert_same = |buf: &[u8]| {
+            let rust = parse_rust(buf);
+            let blood = (buf.len() >= 20 && buf.len().is_multiple_of(4) && buf.as_ptr().cast::<u32>().is_aligned())
+                .then(|| parse_blood(buf))
+                .flatten();
+            assert_eq!(rust.is_some(), blood.is_some(), "len={}", buf.len());
+            if let (Some(r), Some(b)) = (rust, blood) {
+                assert_eq!(r.len(), b.len());
+                for (ri, bi) in r.iter().zip(b.iter()) {
+                    assert_eq!(ri.op, bi.op);
+                    assert_eq!(ri.count, bi.count);
+                    assert_eq!(ri.operands, bi.operands);
+                }
+            }
+        };
+        assert_same(&valid);
+
+        let empty_ok = [0x0723_0203u32, 0x0001_0600, 0, 1, 0];
+        let empty_ok_bytes: Vec<u8> = empty_ok.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_same(&empty_ok_bytes);
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] ^= 1;
+        assert_same(&bad_magic);
+
+        let mut bad_ver = valid.clone();
+        bad_ver[4..8].copy_from_slice(&0x0001_0700u32.to_le_bytes());
+        assert_same(&bad_ver);
+
+        let mut zero_words = valid.clone();
+        zero_words[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert_same(&zero_words);
+
+        assert_same(&valid[..valid.len() - 4]); // truncated
+        assert_same(&valid[..valid.len() - 1]); // trailing bytes
+        assert_same(&valid[..16]); // short
+
+        // Unaligned input falls back cleanly to `parse_rust`.
+        let mut padded = vec![0u8; valid.len() + 1];
+        padded[1..].copy_from_slice(&valid);
+        assert!(parse(&padded[1..]).is_some());
     }
 }

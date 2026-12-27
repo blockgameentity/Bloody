@@ -16,6 +16,8 @@ const NOT_OUTPUT: &[&str] = &[
     "VICTORY_CHECK_SPV_DIR",
     // The same words from Blood and from Rust (`emitter/tests_pure_dce_blood.rs`).
     "VICTORY_BLOOD_SPIRV_DCE",
+    // The same instruction list from Blood and from Rust (`victory_spirv::parse`).
+    "VICTORY_BLOOD_SPIRV_SCAN",
     "VICTORY_LICM_TRACE",
     "VICTORY_EMIT_CENSUS",
     "VICTORY_PROLOGUE_STATS",

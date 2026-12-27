@@ -43,6 +43,7 @@ fn main() {
         "bcpack.blood",
         "spirv_dce.blood",
         "core_fast.blood",
+        "spirv_scan.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
