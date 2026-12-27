@@ -219,6 +219,7 @@ fn demote_entry(
         DemotePolicy::TextureCooldown(n) => reg.demote_page_cooldown(key, crate::frame::current(), super::texhyg::COOLDOWN_BASE, n, false),
     };
     if let Some((_, aliases)) = &out {
+        super::seam::on_demoted(key);
         super::hot::note_demote(policy, aliases);
         super::cooling_stats::note_demoted(policy.slot(), key);
     }

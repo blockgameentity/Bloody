@@ -483,15 +483,10 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     fault::note_fault(f, ours, prot_none);
     // A seam page (`vram_tiles_seam.rs`): the tile stays, the CPU's write goes to VRAM at the next flush. So does a page a recorded
     // one-time write names: sent home now, that write would land in the slot nobody reads any more (`vram_tiles_rare.rs`).
-    if f.write && (keep || REG.lock_for(super::remap_fast::Inflight::None).is_seam(key)) {
-        let trapped = if prot_none { snapshot_tile_to_read(key, &tile).is_ok() } else { true };
-        if trapped && super::seam::enter_dirty(key, &tile) {
-            if keep {
-                super::rare::kept();
-            }
-            fault::outcome(Outcome::SeamDirty);
-            return Some(true);
-        }
+    if f.write && (keep || REG.lock_for(super::remap_fast::Inflight::None).is_seam(key))
+        && super::seam::handle_fault_write(key, &tile, prot_none, keep)
+    {
+        return Some(true);
     }
     if !prot_none && !f.write {
         fault::outcome(Outcome::Passed);

@@ -221,6 +221,7 @@ fn a_clean_page_has_no_shadow_and_costs_nothing() {
     let mut page = SeamPage::default();
     assert!(!page.is_dirty());
     assert!(page.deltas(&[0; 64]).is_empty());
+    assert!(page.capture_deltas(&[0; 64]).is_empty());
     assert!(page.merge_readback(&[1; 64], &[0; 64]).is_none());
     assert!(page.begin_write(&[0; 64]));
     assert!(!page.begin_write(&[9; 64]), "a second fault keeps the first shadow");
@@ -228,4 +229,291 @@ fn a_clean_page_has_no_shadow_and_costs_nothing() {
     let mut mem = [0u8; 64];
     mem[8..16].fill(5);
     assert!(page.deltas(&mem).is_empty(), "a DMA write uploaded whole is not a delta");
+    assert!(page.capture_deltas(&mem).is_empty());
+}
+
+#[test]
+fn capture_deltas_matches_delta_ranges_in_one_flat_buffer() {
+    let mut page = SeamPage::default();
+    let shadow = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18];
+    let mut mem = shadow;
+    mem[0] = 99;
+    mem[5] = 88;
+    mem[6] = 77;
+    mem[17] = 66;
+    page.begin_write(&shadow);
+    let flat = page.capture_deltas(&mem);
+    let items = flat.as_items();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0], (0, &[99][..]));
+    assert_eq!(items[1], (5, &[88, 77][..]));
+    assert_eq!(items[2], (17, &[66][..]));
+    assert_eq!(flat.total_bytes(), 4);
+}
+
+#[test]
+fn apply_synced_keeps_concurrent_writes_that_raced_the_upload() {
+    let mut page = SeamPage::default();
+    let mut mem = vec![0u8; 64];
+    let mut vram = vec![0u8; 64];
+    page.begin_write(&mem);
+    page.set_open(true);
+    // CPU writes byte 4 = 10 before capture.
+    mem[4] = 10;
+    let captured = page.capture_deltas(&mem);
+    // While upload is in flight, CPU overwrites byte 4 = 20 and writes byte 12 = 30.
+    mem[4] = 20;
+    mem[12] = 30;
+    // Upload finishes with the captured bytes (10, not 20!).
+    for (off, bytes) in captured.as_items() {
+        let o = off as usize;
+        vram[o..o + bytes.len()].copy_from_slice(bytes);
+    }
+    page.apply_synced(&captured);
+    assert!(page.is_open() && page.is_dirty());
+    // Next flush MUST still see both concurrent writes (4: 10->20, 12: 0->30)!
+    let next = page.capture_deltas(&mem);
+    assert_eq!(next.as_items(), vec![(4, &[20][..]), (12, &[30][..])]);
+    for (off, bytes) in next.as_items() {
+        let o = off as usize;
+        vram[o..o + bytes.len()].copy_from_slice(bytes);
+    }
+    page.apply_synced(&next);
+    assert_eq!((vram[4], vram[12]), (20, 30));
+    assert!(page.capture_deltas(&mem).is_empty());
+    // Even if the CPU writes the original value 0 back to byte 4, it is detected as a delta!
+    mem[4] = 0;
+    let revert = page.capture_deltas(&mem);
+    assert_eq!(revert.as_items(), vec![(4, &[0][..])]);
+}
+
+#[test]
+fn failed_upload_leaves_shadow_untouched_for_retry() {
+    let mut page = SeamPage::default();
+    let mut mem = vec![0u8; 64];
+    page.begin_write(&mem);
+    page.set_open(true);
+    mem[7] = 42;
+    let first = page.capture_deltas(&mem);
+    assert_eq!(first.as_items(), vec![(7, &[42][..])]);
+    // Upload fails: do NOT call `apply_synced`.
+    let retry = page.capture_deltas(&mem);
+    assert_eq!(retry, first);
+    page.apply_synced(&retry);
+    assert!(page.capture_deltas(&mem).is_empty());
+}
+
+/// Reference-model proof of `VICTORY_VRAM_TILES_SEAM_FAST`: stay-open `!gpu_writable` pages cut
+/// write faults sharply while surviving random concurrent mid-flush CPU writes, DMA resyncs,
+/// idle closes (with racing writes), `gpu_writable` flips `false -> true`, and demotion readbacks.
+fn run_fast(seed: u64, size: usize, start_writable: bool, idle_max: u32, steps: usize) -> (usize, usize) {
+    let mut rng = Rng(seed | 1);
+    let v1 = size / 4 + rng.below(size / 8);
+    let v2 = v1 + (size - v1) / 2;
+    let mut p = Page::new(size, v1, v2, start_writable, &mut rng);
+
+    let fast_flush = |p: &mut Page, rng: &mut Rng, allow_race: bool| {
+        if !p.seam.is_dirty() {
+            return;
+        }
+        let must_close = p.gpu_writable;
+        if !must_close {
+            let captured = p.seam.capture_deltas(&p.mem);
+            if captured.is_empty() {
+                if p.seam.note_idle() >= idle_max {
+                    // Close page to PROT_READ, simulate a racing CPU write just before close finished.
+                    if allow_race && rng.below(4) == 0 {
+                        let (a, b) = rng.range(0, p.v1);
+                        for i in a..b {
+                            let v = p.fresh();
+                            p.mem[i] = v;
+                            p.logical[i] = v;
+                        }
+                    }
+                    p.prot = Prot::Read;
+                    let final_cut = p.seam.capture_deltas(&p.mem);
+                    if !final_cut.is_empty() {
+                        p.flushes += 1;
+                        for (off, bytes) in final_cut.as_items() {
+                            let o = off as usize;
+                            p.vram[o..o + bytes.len()].copy_from_slice(bytes);
+                        }
+                    }
+                    p.seam.synced();
+                }
+                return;
+            }
+            // Simulate a concurrent CPU write while `upload_deltas` is in flight!
+            if allow_race && rng.below(3) == 0 {
+                let (a, b) = rng.range(0, p.v1);
+                for i in a..b {
+                    let v = p.fresh();
+                    p.mem[i] = v;
+                    p.logical[i] = v;
+                }
+            }
+            // Upload succeeds (or fails 1 in 8 times, leaving shadow untouched for retry).
+            if !allow_race || rng.below(8) != 0 {
+                p.flushes += 1;
+                for (off, bytes) in captured.as_items() {
+                    let o = off as usize;
+                    p.vram[o..o + bytes.len()].copy_from_slice(bytes);
+                }
+                p.seam.apply_synced(&captured);
+            }
+            return;
+        }
+        // `gpu_writable`: close to PROT_NONE, then cut final deltas and upload.
+        p.prot = Prot::None;
+        let final_cut = p.seam.capture_deltas(&p.mem);
+        if !final_cut.is_empty() {
+            p.flushes += 1;
+            for (off, bytes) in final_cut.as_items() {
+                let o = off as usize;
+                p.vram[o..o + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        p.seam.synced();
+    };
+
+    for _ in 0..steps {
+        match rng.below(10) {
+            0 | 1 | 2 => {
+                // Submission: flush, check GPU views, optionally write if gpu_writable.
+                fast_flush(&mut p, &mut rng, true);
+                // After a flush where `gpu_writable` is false, a CPU write that raced `upload_deltas`
+                // stays pending for the next flush — so check `vram == logical` only when closed or no delta left.
+                if p.gpu_writable || p.seam.capture_deltas(&p.mem).is_empty() {
+                    assert_eq!(&p.vram[v1..size], &p.logical[v1..size], "gpu read of its views");
+                }
+                if p.gpu_writable {
+                    for _ in 0..rng.below(4) {
+                        let (lo, hi) = if rng.below(2) == 0 { (v1, v2) } else { (v2, size) };
+                        let (a, b) = rng.range(lo, hi);
+                        for i in a..b {
+                            let v = p.fresh();
+                            p.vram[i] = v;
+                            p.logical[i] = v;
+                        }
+                    }
+                    if p.prot == Prot::Read {
+                        p.prot = Prot::None;
+                    }
+                }
+            }
+            3 | 4 | 5 => {
+                let (a, b) = rng.range(0, v1);
+                p.cpu_write(a, b);
+            }
+            6 => {
+                let (a, b) = rng.range(0, size);
+                p.cpu_read(a, b);
+            }
+            7 => {
+                // Simulate `on_backing_written` DMA upload of a slice (updates mem, vram, shadow).
+                let (a, b) = rng.range(0, size);
+                for i in a..b {
+                    let v = p.fresh();
+                    p.mem[i] = v;
+                    p.vram[i] = v;
+                    p.logical[i] = v;
+                }
+                p.seam.resync(a, &p.mem[a..b]);
+            }
+            8 => {
+                // Flip `gpu_writable` from false -> true (a pool alias arrived: `arm_and_bind` traps it
+                // and `flush_dirty` closes any dirty stay-open page to `Prot::None` and uploads its deltas).
+                if !p.gpu_writable && rng.below(12) == 0 {
+                    p.gpu_writable = true;
+                    if p.seam.is_dirty() {
+                        fast_flush(&mut p, &mut rng, true);
+                    } else {
+                        p.prot = Prot::None;
+                    }
+                    assert_eq!(p.prot, Prot::None);
+                    assert_eq!(&p.vram[v1..size], &p.logical[v1..size], "gpu read after flip");
+                }
+            }
+            _ => {
+                // Demotion readback: merges pending deltas on top of VRAM, closes cleanly.
+                p.snapshot();
+                fast_flush(&mut p, &mut rng, true);
+                if p.seam.is_dirty() {
+                    fast_flush(&mut p, &mut rng, false);
+                }
+                assert_eq!(p.mem, p.logical, "host file after demotion readback");
+            }
+        }
+    }
+    // Final drain (no new racing writes, uploads succeed): every byte in VRAM and host matches logical.
+    fast_flush(&mut p, &mut rng, false);
+    p.cpu_read(0, size);
+    assert_eq!(p.vram, p.logical, "vram matches logical after final drain");
+    (p.flushes, p.faults)
+}
+
+#[test]
+fn fast_stay_open_preserves_every_byte_under_races_and_flips() {
+    let mut flushes = 0;
+    let mut faults = 0;
+    for seed in 1..300u64 {
+        for start_writable in [false, true] {
+            let (f, t) = run_fast(seed * 0x517C_C1B7, 512, start_writable, 4, 400);
+            flushes += f;
+            faults += t;
+        }
+    }
+    assert!(flushes > 5_000 && faults > 500, "exercised: {flushes} flushes, {faults} faults");
+    run_fast(0xFACE_B00C, 64 << 10, false, 8, 2_000);
+    run_fast(0xDEAD_C0DE, 64 << 10, true, 8, 2_000);
+}
+
+#[test]
+fn fast_stay_open_cuts_write_faults_dramatically_on_ro_seam_pages() {
+    let run_workload = |fast: bool| {
+        let mut rng = Rng(0x1234_5678);
+        let mut p = Page::new(4096, 1024, 2560, false, &mut rng);
+        for _ in 0..200 {
+            let (a, b) = rng.range(0, 1024);
+            p.cpu_write(a, b);
+            if fast {
+                let cut = p.seam.capture_deltas(&p.mem);
+                for (off, bytes) in cut.as_items() {
+                    let o = off as usize;
+                    p.vram[o..o + bytes.len()].copy_from_slice(bytes);
+                }
+                p.seam.apply_synced(&cut);
+            } else {
+                p.flush();
+            }
+        }
+        assert_eq!(p.vram, p.logical);
+        p.faults
+    };
+    let legacy_faults = run_workload(false);
+    let fast_faults = run_workload(true);
+    assert_eq!(legacy_faults, 200);
+    assert_eq!(fast_faults, 1, "stay-open handles 200 write-flush cycles with a single write fault");
+}
+
+#[test]
+fn seam_budget_triggers_only_inside_window_and_resets_after_quiet() {
+    let mut b = SeamBudget::new();
+    let k = (1, 9);
+    // Budget of 3: faults 1..=3 pass, 4 exceeds.
+    assert!(!b.record_trapped_write(k, 100, 3));
+    assert!(!b.record_trapped_write(k, 105, 3));
+    assert!(!b.record_trapped_write(k, 110, 3));
+    assert!(b.record_trapped_write(k, 115, 3));
+    // After exceeding, counter resets; a quiet gap resets window too.
+    assert!(!b.record_trapped_write(k, 116, 3));
+    assert!(!b.record_trapped_write(k, 116 + BUDGET_WINDOW_FRAMES, 3));
+    assert!(!b.record_trapped_write(k, 117 + BUDGET_WINDOW_FRAMES, 3));
+    assert!(!b.record_trapped_write(k, 118 + BUDGET_WINDOW_FRAMES, 3));
+    assert!(b.record_trapped_write(k, 119 + BUDGET_WINDOW_FRAMES, 3));
+    // Limit 0 never triggers; forget clears state.
+    assert!(!b.record_trapped_write(k, 200, 0));
+    b.record_trapped_write(k, 200, 1);
+    b.forget(k);
+    assert!(!b.record_trapped_write(k, 201, 1));
 }

@@ -44,15 +44,100 @@ pub(super) fn delta_ranges(shadow: &[u8], mem: &[u8]) -> Vec<(usize, usize)> {
     out
 }
 
+/// Exact delta bytes packed into one contiguous buffer per tile (one allocation instead of one per range).
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+pub(super) struct FlatDeltas {
+    pub(super) bytes: Vec<u8>,
+    /// `(in_tile_off, buf_start, buf_end)` per contiguous changed range.
+    pub(super) ranges: Vec<(u64, usize, usize)>,
+}
+
+impl FlatDeltas {
+    pub(super) fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    pub(super) fn total_bytes(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    pub(super) fn as_items(&self) -> Vec<(u64, &[u8])> {
+        self.ranges.iter().map(|&(off, a, b)| (off, &self.bytes[a..b])).collect()
+    }
+}
+
+/// Rolling per-page trapped-write fault counter (`VICTORY_VRAM_TILES_SEAM_WT_BUDGET`).
+pub(super) const BUDGET_WINDOW_FRAMES: u64 = 30;
+
+#[derive(Default)]
+pub(super) struct SeamBudget {
+    /// `key -> (window_start_frame, count)`
+    pages: std::collections::BTreeMap<(u64, u64), (u64, u32)>,
+}
+
+impl SeamBudget {
+    pub(super) const fn new() -> Self {
+        Self { pages: std::collections::BTreeMap::new() }
+    }
+
+    /// Records one trapped CPU write fault for `key` at `frame`. Returns `true` when the page exceeds `limit`
+    /// inside [`BUDGET_WINDOW_FRAMES`] (`limit == 0` disables the budget).
+    pub(super) fn record_trapped_write(&mut self, key: (u64, u64), frame: u64, limit: u32) -> bool {
+        if limit == 0 {
+            return false;
+        }
+        if self.pages.len() > 8192 {
+            self.pages.retain(|_, (start, _)| frame.saturating_sub(*start) < BUDGET_WINDOW_FRAMES);
+        }
+        let e = self.pages.entry(key).or_insert((frame, 0));
+        if frame.saturating_sub(e.0) >= BUDGET_WINDOW_FRAMES {
+            *e = (frame, 1);
+        } else {
+            e.1 = e.1.saturating_add(1);
+        }
+        if e.1 > limit {
+            self.pages.remove(&key);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn forget(&mut self, key: (u64, u64)) {
+        self.pages.remove(&key);
+    }
+}
+
 /// What the host file holds for a seam page while it is CPU-writable.
 #[derive(Default)]
 pub(super) struct SeamPage {
     shadow: Option<Box<[u8]>>,
+    /// Kept `PROT_READ|PROT_WRITE` across submissions while `!gpu_writable` (`VICTORY_VRAM_TILES_SEAM_FAST`).
+    open: bool,
+    /// Consecutive flushes with zero deltas while `open`.
+    idle_flushes: u32,
 }
 
 impl SeamPage {
     pub(super) fn is_dirty(&self) -> bool {
         self.shadow.is_some()
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(super) fn set_open(&mut self, open: bool) {
+        self.open = open;
+    }
+
+    pub(super) fn reset_idle(&mut self) {
+        self.idle_flushes = 0;
+    }
+
+    /// Increments the consecutive zero-delta flush count and returns the new value.
+    pub(super) fn note_idle(&mut self) -> u32 {
+        self.idle_flushes = self.idle_flushes.saturating_add(1);
+        self.idle_flushes
     }
 
     /// The CPU is about to write a page whose host bytes `mem` agree with VRAM (a snapshot or an upload
@@ -66,13 +151,50 @@ impl SeamPage {
     }
 
     /// The CPU deltas of `mem`: what a flush uploads.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn deltas(&self, mem: &[u8]) -> Vec<(usize, usize)> {
         self.shadow.as_deref().map_or_else(Vec::new, |s| delta_ranges(s, mem))
     }
 
-    /// The deltas reached VRAM: the page is clean until the CPU writes again.
+    /// Exact CPU deltas of `mem` packed into a single contiguous byte buffer.
+    pub(super) fn capture_deltas(&self, mem: &[u8]) -> FlatDeltas {
+        let Some(shadow) = self.shadow.as_deref() else {
+            return FlatDeltas::default();
+        };
+        let raw = delta_ranges(shadow, mem);
+        if raw.is_empty() {
+            return FlatDeltas::default();
+        }
+        let total: usize = raw.iter().map(|&(a, b)| b - a).sum();
+        let mut bytes = Vec::with_capacity(total);
+        let mut ranges = Vec::with_capacity(raw.len());
+        for (a, b) in raw {
+            let start = bytes.len();
+            bytes.extend_from_slice(&mem[a..b]);
+            ranges.push((a as u64, start, bytes.len()));
+        }
+        FlatDeltas { bytes, ranges }
+    }
+
+    /// The deltas reached VRAM and the page was closed: clean until the CPU writes again.
     pub(super) fn synced(&mut self) {
         self.shadow = None;
+        self.open = false;
+        self.idle_flushes = 0;
+    }
+
+    /// The deltas reached VRAM while the page stays `PROT_READ|PROT_WRITE`: update `shadow` with the
+    /// **exact bytes uploaded** (never re-read `mem`, so any concurrent CPU write stays a delta for the next flush).
+    pub(super) fn apply_synced(&mut self, deltas: &FlatDeltas) {
+        if let Some(s) = self.shadow.as_deref_mut() {
+            for &(off, a, b) in &deltas.ranges {
+                let dst = off as usize;
+                let src = &deltas.bytes[a..b];
+                s[dst..dst + src.len()].copy_from_slice(src);
+            }
+        }
+        self.idle_flushes = 0;
+        self.open = true;
     }
 
     /// VRAM bytes `vram` are about to be written into the host file whose bytes are `mem`: `None` when
@@ -83,6 +205,8 @@ impl SeamPage {
         let deltas = delta_ranges(shadow, mem);
         if deltas.is_empty() {
             self.shadow = None;
+            self.open = false;
+            self.idle_flushes = 0;
             return None;
         }
         let mut out = vram.to_vec();

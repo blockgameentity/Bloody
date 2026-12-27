@@ -26,6 +26,17 @@
 //! each time with a GPU wait and a readback (w249, `docs/status/vram-tiles-cooling-2026-12-24.md`). With the switch a demotion with a
 //! hold takes the mark away and the page is not marked again until the hold ends (`TileRegistry::set_seam_yields`).
 //!
+//! **Fast path (`VICTORY_VRAM_TILES_SEAM_FAST=1`, default off).** Eliminates the `seam_dirty` fault storm:
+//! - Single-gate `enter_write`: holds `tile.gate` once across snapshot + `shadow` capture + direct
+//!   `PROT_NONE -> PROT_READ|PROT_WRITE`, closing the lock gap (no double fault, accurate `StaleRetry` outcome).
+//! - Stay-open write-through for `!tile.gpu_writable` pages: `flush_dirty` updates `shadow` with the exact
+//!   captured delta bytes uploaded (`apply_synced`) and leaves the page `PROT_READ|PROT_WRITE`, closing it
+//!   only after `VICTORY_VRAM_TILES_SEAM_IDLE_FLUSHES` (64) zero-delta flushes or if `gpu_writable` flips on.
+//! - Flat delta packing (one `Vec<u8>` per tile instead of one per byte range) and immediate gate release
+//!   for clean stay-open pages.
+//! - Optional `VICTORY_VRAM_TILES_SEAM_WT_BUDGET` (default `0` = unlimited to keep the full PCIe win):
+//!   a `gpu_writable` seam page exceeding N trapped write faults in 30 frames yields its mark to `FaultCooldown`.
+//!
 //! Lock order: tile gate -> `REG` -> `SEAMS`. `VICTORY_VRAM_TILES_SEAM_WT_MAX` caps the seam pages (4096).
 
 use std::collections::BTreeMap;
@@ -38,12 +49,18 @@ use victory_devmem::GRANULE;
 use victory_devmem::vram_tiles::PageKey;
 
 use super::super::vram_host::{rearm as protect_none, reprotect_read};
-use super::seam_model::SeamPage;
+use super::fault::{self, Outcome};
+use super::seam_model::{SeamBudget, SeamPage};
 use super::{POOL, REG, TileState, fast, hostbind, publish_prot};
 
 pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_TILES_SEAM_WT").is_some_and(|v| v == "1"))
+}
+
+pub(super) fn fast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_TILES_SEAM_FAST").is_some_and(|v| v == "1"))
 }
 
 fn hold_binds() -> bool {
@@ -56,7 +73,21 @@ fn cap() -> usize {
     *CAP.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_SEAM_WT_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(4096))
 }
 
+fn idle_limit() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_SEAM_IDLE_FLUSHES").ok().and_then(|v| v.parse().ok()).unwrap_or(64))
+}
+
+fn fault_budget() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_VRAM_TILES_SEAM_WT_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+#[path = "vram_tiles_seam_fast.rs"]
+mod fast_path;
+
 static SEAMS: Mutex<BTreeMap<PageKey, SeamPage>> = Mutex::new(BTreeMap::new());
+static BUDGET: Mutex<SeamBudget> = Mutex::new(SeamBudget::new());
 static DIRTY: AtomicUsize = AtomicUsize::new(0);
 static VIEWS: AtomicU64 = AtomicU64::new(0);
 static MARKED: AtomicU64 = AtomicU64::new(0);
@@ -70,12 +101,23 @@ static DELTA_RANGES: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 static UPLOAD_FAILED: AtomicU64 = AtomicU64::new(0);
 static MERGES: AtomicU64 = AtomicU64::new(0);
+static FAST_SINGLE_GATE: AtomicU64 = AtomicU64::new(0);
+static FAST_STALE_RETRIES: AtomicU64 = AtomicU64::new(0);
+static FAST_STAY_OPEN_HITS: AtomicU64 = AtomicU64::new(0);
+static FAST_STAY_OPEN_IDLE: AtomicU64 = AtomicU64::new(0);
+static FAST_IDLE_CLOSES: AtomicU64 = AtomicU64::new(0);
+static FAST_FLIP_CLOSES: AtomicU64 = AtomicU64::new(0);
+static FAST_BUDGET_YIELDS: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn counts(out: &mut Vec<(String, u64)>) {
     for (n, v) in [
         ("views_whole", &VIEWS), ("pages_marked", &MARKED), ("no_plan", &NO_PLAN), ("held_off", &HELD_OFF), ("write_faults", &WRITE_FAULTS),
         ("flushes", &FLUSHES), ("flush_tiles", &FLUSH_TILES), ("delta_bytes", &DELTA_BYTES), ("delta_ranges", &DELTA_RANGES),
         ("flush_skipped", &SKIPPED), ("upload_failed", &UPLOAD_FAILED), ("readback_merges", &MERGES),
+        ("fast_single_gate", &FAST_SINGLE_GATE), ("fast_stale_retries", &FAST_STALE_RETRIES),
+        ("fast_stay_open_hits", &FAST_STAY_OPEN_HITS), ("fast_stay_open_idle", &FAST_STAY_OPEN_IDLE),
+        ("fast_idle_closes", &FAST_IDLE_CLOSES), ("fast_flip_closes", &FAST_FLIP_CLOSES),
+        ("fast_budget_yields", &FAST_BUDGET_YIELDS),
     ] {
         out.push((format!("vram_tiles.seam_{n}"), v.load(Relaxed)));
     }
@@ -149,9 +191,43 @@ pub(super) fn enter_dirty(key: PageKey, tile: &Arc<TileState>) -> bool {
     true
 }
 
+/// Entry point from `sync::on_fault` for a CPU write to a seam (or `rare_writes`-kept) tile.
+pub(super) fn handle_fault_write(key: PageKey, tile: &Arc<TileState>, prot_none: bool, keep: bool) -> bool {
+    if fast_enabled() {
+        return fast_path::enter_write(key, tile, keep).unwrap_or(false);
+    }
+    let trapped = if prot_none { super::sync::snapshot_tile_to_read(key, tile).is_ok() } else { true };
+    if trapped && enter_dirty(key, tile) {
+        if keep {
+            super::rare::kept();
+        }
+        fault::outcome(Outcome::SeamDirty);
+        return true;
+    }
+    false
+}
+
+/// Drops any shadow or fault-budget state when `key` is demoted out of `REG`.
+/// Lock order: caller holds `tile.gate -> REG`.
+pub(super) fn on_demoted(key: PageKey) {
+    if DIRTY.load(Relaxed) != 0 {
+        let mut m = SEAMS.lock();
+        if m.remove(&key).is_some() {
+            recount(&m);
+        }
+    }
+    if fault_budget() != 0 {
+        BUDGET.lock().forget(key);
+    }
+}
+
 /// Closes every dirty seam page and uploads its CPU deltas to its tile, in one batched copy.
 pub(super) fn flush_dirty() {
     if DIRTY.load(Relaxed) == 0 {
+        return;
+    }
+    if fast_enabled() {
+        fast_path::flush_dirty_fast();
         return;
     }
     let (Some(q), Some(pool)) = (crate::record::shared(), POOL.get()) else { return };
@@ -320,7 +396,7 @@ pub(super) fn cover_view(start: u64, len: u64) -> bool {
         }
         reg.set_seam_yields(hold_binds());
         let now = crate::frame::current();
-        if mark.iter().any(|&(_, key)| reg.seam_vetoed(key, now)) {
+        if mark.iter().any(|&(_, key)| reg.seam_vetoed(key, now) || (fast_enabled() && fault_budget() > 0 && reg.is_host_or_cooling(key, now))) {
             HELD_OFF.fetch_add(1, Relaxed);
             return false;
         }
