@@ -109,7 +109,7 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
         return;
     }
     let ak = if address != 0 { memo_key(address, bytes) } else { (0, bytes) };
-    let gen_before = crate::phys::vram_tiles::generation();
+    let gen_before = crate::phys::vram_tiles::owns_generation();
     if counter.is_none() {
         if gen_before & 1 == 0 && address != 0 {
             let s_addr = fast_slot(ak.0, ak.1);
@@ -128,7 +128,7 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
             gen_before,
             both,
             crate::phys::vram_tiles::owns,
-            crate::phys::vram_tiles::generation,
+            crate::phys::vram_tiles::owns_generation,
         );
         return;
     }
@@ -162,7 +162,7 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
             gen_before,
             both,
             crate::phys::vram_tiles::owns,
-            crate::phys::vram_tiles::generation,
+            crate::phys::vram_tiles::owns_generation,
         );
     }
     if !ctr_hit && let (Some(c), Some(k)) = (counter, ck) {
@@ -174,7 +174,7 @@ pub(crate) fn note(address: u64, bytes: u64, counter: Option<u64>) {
             gen_before,
             both,
             crate::phys::vram_tiles::owns,
-            crate::phys::vram_tiles::generation,
+            crate::phys::vram_tiles::owns_generation,
         );
     }
 }

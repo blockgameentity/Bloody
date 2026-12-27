@@ -2819,6 +2819,35 @@ pub(crate) fn device_span_for(address: u64, size: u64) -> Option<(u64, u64, u64)
     found
 }
 
+/// Resolves indirect `(address, size)` and optional `(counter, count_size)` in one memo/generation pass
+/// (`VICTORY_EI_SPAN_PAIR=1`, off until compiled). Skips looking up `counter` when `validate_args(args)` is false.
+pub(crate) fn device_span_for_pair(
+    address: u64,
+    size: u64,
+    counter: Option<(u64, u64)>,
+    validate_args: impl Fn((u64, u64, u64)) -> bool,
+) -> (Option<(u64, u64, u64)>, Option<(u64, u64, u64)>) {
+    let (a, c) = if span_memo::pair_enabled() && span_memo::enabled() {
+        span_memo::get_or_pair(address, size, counter, validate_args, device_span_for_lookup)
+    } else {
+        let a = device_span_for_inner(address, size);
+        let c = match (a, counter) {
+            (Some(av), Some((ca, cs))) if validate_args(av) => device_span_for_inner(ca, cs),
+            _ => None,
+        };
+        (a, c)
+    };
+    if crate::phys::vram_tiles::coherent::observing() {
+        if let Some((buffer, _, _)) = a {
+            crate::phys::vram_tiles::coherent::observe_span(address, size, buffer);
+        }
+        if let (Some((ca, cs)), Some((buffer, _, _))) = (counter, c) {
+            crate::phys::vram_tiles::coherent::observe_span(ca, cs, buffer);
+        }
+    }
+    (a, c)
+}
+
 /// Waits on the mirror table an indirect call's spans read (`lock.mirrors.*`; a span on the critical path when one blocked).
 static MIRRORS_STAT: crate::counters::lockstat::LockStat = crate::counters::lockstat::LockStat::new("mirrors");
 

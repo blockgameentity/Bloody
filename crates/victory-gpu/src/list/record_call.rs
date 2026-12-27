@@ -192,24 +192,26 @@ pub(super) fn execute_indirect(
         crate::phys::vram_shadow::audit::on_indirect(this as usize, kind, address, needed, counter);
     }
     super::ei_phase::mark(super::ei_phase::Phase::KeepWhole);
-    let Some(args) = crate::resource::device_span_for(address, needed) else {
+    let (args_opt, count_span) = crate::resource::device_span_for_pair(
+        address,
+        needed,
+        counter.map(|addr| (addr, 4)),
+        |s| s.1 % 4 == 0 && s.2 >= needed,
+    );
+    let Some(args) = args_opt else {
         return false;
     };
     if args.1 % 4 != 0 || args.2 < needed {
         return false;
     }
-    let count_span = match counter {
-        Some(addr) => {
-            let Some(span) = crate::resource::device_span_for(addr, 4) else {
-                return false;
-            };
-            if span.1 % 4 != 0 || span.2 < 4 {
-                return false;
-            }
-            Some(span)
+    if counter.is_some() {
+        let Some(span) = count_span else {
+            return false;
+        };
+        if span.1 % 4 != 0 || span.2 < 4 {
+            return false;
         }
-        None => None,
-    };
+    }
     // A command of a run of dispatches is one record; every other kind names its first record only.
     let records = if matches!(kind, 2 | 105) { max } else { 1 };
     let bytes = if records == 1 { needed } else { min_bytes };

@@ -9,6 +9,10 @@ use victory_devmem::GRANULE;
 use super::{FAST_HITS, MAX_ENSURE_SPAN, PUBLISHED, batch, enabled, fast, promote, promotion_off, written};
 
 static TILES_GEN: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(0));
+static OWNS_GEN: crate::padded::Padded<AtomicU64> = crate::padded::Padded(AtomicU64::new(0));
+static OWNS_GEN_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(test)]
+pub(crate) static OWNS_GEN_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 const TILE_SLOTS: usize = 8;
 const MISS_SLOTS: usize = 64;
@@ -170,6 +174,39 @@ pub(crate) fn generation() -> u64 {
 }
 
 #[inline]
+pub(crate) fn owns_gen_enabled() -> bool {
+    #[cfg(test)]
+    match OWNS_GEN_FORCE.load(Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    match OWNS_GEN_ON.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_owns_gen_on(),
+    }
+}
+
+#[cold]
+fn init_owns_gen_on() -> bool {
+    let on = std::env::var_os("VICTORY_TILES_OWNS_GEN").is_some_and(|v| v == "1");
+    OWNS_GEN_ON.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+/// Even while no `spans`/`pending_spans` change is being published; unchanged across
+/// `PROT_NONE` <-> `PROT_READ`-only light publishes (`VICTORY_TILES_OWNS_GEN=1`, off until compiled).
+#[inline]
+pub(crate) fn owns_generation() -> u64 {
+    if owns_gen_enabled() {
+        OWNS_GEN.load(Acquire)
+    } else {
+        TILES_GEN.load(Acquire)
+    }
+}
+
+#[inline]
 fn record_fast_hit() {
     let n = FAST_HIT_BATCH.get() + 1;
     if n < 256 {
@@ -187,6 +224,15 @@ pub(super) fn begin_publish() {
 
 pub(super) fn end_publish() {
     TILES_GEN.fetch_add(1, Release);
+}
+
+/// Odd while a publish changing `spans`, `pending_spans`, or `LIVE == 0` is running.
+pub(super) fn begin_owns_publish() {
+    OWNS_GEN.fetch_add(1, AcqRel);
+}
+
+pub(super) fn end_owns_publish() {
+    OWNS_GEN.fetch_add(1, Release);
 }
 
 /// Returns `Some(skip_epoch)` when the per-thread negative cache says `[address, address + want)` is not promotable now.

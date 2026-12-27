@@ -600,6 +600,8 @@ mod tests;
 #[cfg(test)]
 mod dead_dispatch_tests;
 #[cfg(test)]
+mod ei_early_dead_tests;
+#[cfg(test)]
 mod hook_benches;
 #[cfg(test)]
 mod hook_opt_tests;
