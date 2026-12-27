@@ -11,9 +11,38 @@ use std::collections::HashSet;
 
 use victory_spirv::ops::Op;
 
+use crate::module::Stage;
+
 use super::{
     Code, OP_BRANCH_CONDITIONAL, OP_COPY_OBJECT, OP_EXTRACT, OP_FUNCTION_END, OP_LOOP_MERGE, OP_SELECT, OP_SWITCH, Shape, needs_other_lanes,
 };
+
+/// Which loops are copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::emitter) enum Mode {
+    /// Loops that hold no other.
+    Inner,
+    /// The outermost that qualifies; only sizes it tests on every trip.
+    Outer,
+}
+
+/// Unset: compute programs only, the ones priced (w363: five fog and sky kernels, 1.43 -> 1.36 ms a frame in sum).
+pub(super) fn mode(stage: Stage) -> Option<Mode> {
+    let Ok(v) = std::env::var("VICTORY_BOUNDS_UNSWITCH") else {
+        return (stage == Stage::Compute).then_some(Mode::Outer);
+    };
+    match v.trim() {
+        "1" => Some(Mode::Inner),
+        "outer" => Some(Mode::Outer),
+        _ => None,
+    }
+}
+
+/// `VICTORY_BOUNDS_UNSWITCH_MIN_PCT=<pct>` (default unset = no density floor; keyed):
+/// refuse to clone a loop unless `sites * 100 >= (merge - head) * pct`.
+pub(super) fn min_pct() -> usize {
+    std::env::var("VICTORY_BOUNDS_UNSWITCH_MIN_PCT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
 
 const OP_CALL: u32 = Op::FunctionCall as u32;
 const OP_VARIABLE: u32 = Op::Variable as u32;

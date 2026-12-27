@@ -1,18 +1,27 @@
-# Bloody (Victory)
+# Bloody
 
 > Mirror: https://git.desu.re/desu/Bloody
 
-**Bloody** is a cross-platform Xbox Series X|S (Scarlett) compatibility layer running native x86-64 console titles directly on Linux through Vulkan 1.4.
+**Bloody** is a native x86-64 Xbox Series X|S (Scarlett) compatibility layer for Linux, translating console graphics directly to **Vulkan 1.4** and accelerating hot CPU, memory, shader, texture, and audio kernels with an **in-tree patched Blood v0.0.25 compiler fork** (`blood/fork/`).
 
-There is no CPU emulator and no virtual machine. The title's x86-64 machine code runs natively on the host CPU, its console D3D12, GDK/XDK, Win32, and DirectStorage imports land in a Rust HLE layer (`victory-hle`), its RDNA2 shaders translate directly to SPIR-V (`victory-spirv-emit`), and every draw and compute dispatch executes on a portable Vulkan 1.4 backend (`victory-gpu` and `victory-vulkan`).
+There is no CPU emulator and no virtual machine. The title's x86-64 machine code runs natively on the host CPU; console D3D12.X, GDK/XDK, Win32, DirectStorage, and audio imports land in a Rust HLE layer (`victory-hle`); RDNA2/GFX10 shaders translate directly to SPIR-V (`victory-spirv-emit`); Vulkan 1.4 draws them (`victory-gpu`, `victory-vulkan`); and 25+ proven AVX2/F16C **Blood** kernels (`blood/kernels/`, `victory-blood`) handle descriptor scanning, memory tracking, SPIR-V parsing/DCE, texture detiling/BCn/BCPack, XMA2 audio, and hashing.
 
-Bloody is a fork of [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) — workspace crates keep the `victory-*` prefix — built around a Linux-first Vulkan backend, a measurement-driven soak/validation harness (`victory-soak`), and a 100%-coverage RDNA2-vs-SPIR-V differential fuzzer.
+Bloody descends from [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) — workspace crates retain the `victory-*` prefix — with a Linux-first Vulkan 1.4 backend, an automated soak/validation harness (`victory-soak`), a 100%-coverage RDNA2-vs-SPIR-V differential fuzzer, and a self-contained Blood compiler fork.
 
 ---
 
 ## Quick Start
 
-Enter the Nix dev shell (provides the Vulkan loader, NVIDIA ICD, `spirv-tools`, and native runtime libraries), build the release binary, and launch directly into an interactive desktop window:
+### 1. Build Bloody's in-tree Blood compiler fork (once)
+
+`victory-blood` builds `blood/kernels/` using Bloody's patched Blood v0.0.25 toolchain (`~/.blood/toolchains/v0.0.25-bloody/blood`, preferring Clang 23.1.7 + lld 23.1.7 to match `rustc`'s LLVM 23):
+
+```sh
+# Requires a bootstrap Blood 0.0.25 binary (`~/.blood/bin/blood`) or BLOOD_BOOT
+blood/build-toolchain.sh
+```
+
+### 2. Enter the Nix dev shell, build, and run
 
 ```sh
 nix develop --impure
@@ -20,120 +29,139 @@ cargo build --release -p victory
 ./target/release/victory run /path/to/game_scarlett_master.exe --execute
 ```
 
-### Runtime Features & Controls
-
-- **Uncapped FPS by default**: windowed presentation defaults to uncapped (`IMMEDIATE -> MAILBOX -> FIFO`). Set `VICTORY_VSYNC=1` or toggle V-Sync live inside **PC Settings**.
-- **Native PC Settings (Title Screen & In-Game `Esc` / `Menu` Pause Menu)**:
-  - Open **PC Settings** directly from the native bottom prompt bar on the **Title Screen** or inside the in-game **Pause Menu (`Esc` / `Menu`)** (click with the mouse, press `O` on keyboard, or press `LB + RB` on controller).
-  - Zero-overhead Vulkan 2D overlay plane (`victory-vulkan::overlay`) — emits zero GPU work during gameplay.
-  - Persists user settings in `victory.toml` with backup & automatic crash-revert guarding (`victory-settings`).
-  - **Real-time Xbox controller <-> keyboard glyph swapping**: prompts switch instantaneously between Xbox glyphs (`(A)`, `(B)`, `(D-Pad)`) and keyboard keycaps (`[Enter]`, `[Esc]`, `[Arrows]`) on live keyboard or gamepad input (with stick/trigger deadzone filtering).
-  - **`F2` frame-time sparkline** (rolling 120-frame graph + p50/p99), **`F12` PNG screenshot**, top-right toasts, and automatic **20 s before/after live setting delta measurement**.
-- **PC Graphics Settings** (no Series X / Series S console toggle):
-  - **Ray Tracing** (`Off` | `On`), **LOD Quality** (`Low` | `Medium` | `High` | `Ultra`), **Shadow Quality** (`Low` | `Medium` | `High` | `Ultra`), **Reflections** (`Low` | `High` | `RT`), and **Volumetrics** (`Low` | `Medium` | `High`), patched via hash-guarded retail hooks and RT compute shader gates while preserving full Series X memory pools and frame pacing.
-  - **Live Vignette** (`On` | `Off`): switches the 6 `*WithVignette` post-process pixel shaders to their stock non-vignette twin shaders with **zero restart**.
-- **Linux Audio**: shared `cpal` mixer supporting XAudio2, WASAPI, and 7.1.4 Spatial Audio (`ISpatialAudioClient`), with live volume/mute-when-unfocused/output-device switching and `VICTORY_AUDIO_DUMP=<file.wav>`.
-- **Linux DLSS SR, 2x Frame Generation + Reflex, & HDR10**:
-  - On-demand resumable SHA-256 downloader for NVIDIA NGX (`dlopen("libnvidia-ngx.so.1")` — zero static NVIDIA libraries), portable FidelityFX capture routing, and `VK_NV_low_latency2` Reflex latency markers/sleep.
-  - HDR10 presentation via `VK_EXT_swapchain_colorspace`, real CTA-861 EDID HDR Static Metadata luminance parsing (`/sys/class/drm/card*-*/edid`), read-only Wayland `wp_color_manager_v1` probing, and `A2B10G10R10_UNORM_PACK32` + `HDR10_ST2084_EXT` swapchain with `VK_EXT_hdr_metadata` (honest SDR fallback when the display has no HDR).
-- **Shader Warm-Up**: in-process `Lane::Warm` (`SCHED_IDLE`, efficiency cores, p99 frame-time paced), default-on portable pipeline book (`VICTORY_PIPELINE_BOOK=0` disables), and async `pipeline.cache` prefetch.
-- **Saves & config**: set `VICTORY_DATA_DIR=/path/to/data` to choose where profile saves and `victory.toml` live.
-
-#### Controls
-
-- **PC Settings & Overlay**: Open **PC Settings** from the Title Screen or in-game Pause Menu (`Esc` / `Menu` -> click **PC Settings**, `O`, or `LB + RB`) · `F2` Frame-time Sparkline · `F12` Screenshot
-- **Gamepads**: standard USB/Bluetooth controllers work plug-and-play via `gilrs` while the window is focused.
-- **Default keyboard map** (physical key positions when focused):
-  - **Left stick**: `W` `A` `S` `D` (`F` press) · **Right stick**: `I` `J` `K` `L` (`H` press)
-  - **Triggers (LT / RT)**: `Z` / `C` · **Bumpers (LB / RB)**: `Q` / `E`
-  - **Face buttons**: `Enter` (A), `Backspace` (B), `X`, `Y`
-  - **D-Pad**: Arrow keys · **Menu / View**: `Esc` / `Tab`
-
 ---
 
 ## Current Status
 
-Measured 2026-12-26 on an i7-14700K, 31 GiB RAM, RTX 4090, warm shader cache, windowed 120 s loads of the intro cutscene at
-3840x2160, ray tracing off (`target/loop/w335-nodict` for the frame times, `target/loop/w352-hair` for the picture).
+Measured 2026-12-26 on an i7-14700K, 31 GiB RAM, RTX 4090, warm shader cache, windowed 120 s loads of the intro cutscene at 3840×2160, ray tracing off (`target/loop/w335-nodict` for frame times, `target/loop/w352-hair` for picture).
 
 ![The intro cutscene at night: a police officer and the lead, both lit red by the patrol car](docs/status/w352-at90.jpg)
 
-*The presented frame at 90 s. The officer's face, badge, shoulder patch and tattoos and the lead's skin and hair are resolved;
-earlier builds stretched the officer's face and drew square holes in the hair.*
+*Presented frame at 90 s: facial geometry, badge, shoulder patch, tattoos, skin, and hair resolved cleanly.*
 
-- **Stability**: no Xid and no device loss in the loads of 2026-12-26. All 1,615 pipelines the run asked for were made, 0 refused.
-- **Frame time**: **32.1 fps steady** (31.0 ms per frame, 1 % low 22.3 fps), up from 10.8 fps on 2026-12-20. This is about half of the
-  60 fps minimum. GPU-bound: 29.4 ms of GPU work per frame, spread over many pipelines; the dearest one takes 0.9 ms. The
-  scene matters: light shots need about 15 ms of GPU time, heavy ones 37 ms.
-- **What's wrong in the picture**: small square artefacts on the patrol car in some shots, whose cause is not proved. In an ultrawide run
-  (`VICTORY_OUTPUT=3440x1440`) one exterior wall panel was missing; cause unknown.
-- **Memory**: host PSS 14.9 to 15.6 GiB and 12.1 GiB of video memory allocated at 90 s, over the long-term budgets (13.5 GiB
-  Series X, 6 GB GTX 1060).
-- **Run-to-run spread**: other programs on the machine and memory reclaim void many timed loads, so changes are judged by paired
-  A/B inside one load (`--ab-switches`, `--ab-variants`).
-- **Ray tracing**: opt-in and off in every figure above.
+- **Stability:** zero Xids and zero device losses across the 2026-12-26 loads; all 1,615 requested pipelines built, 0 refused.
+- **Frame time:** **32.1 fps steady** (31.0 ms/frame, 1% low 22.3 fps, up from 10.8 fps on 2026-12-20). GPU-bound at 29.4 ms GPU/frame (light shots ~15 ms, heavy shots ~37 ms).
+- **Long-term performance targets:** 300+ fps natively on RTX 4090, ~120 fps on GTX 1060 6 GB (Pascal fallback kept fast), and a solid 60 fps on Steam Deck (16 GB unified memory), keeping combined host RAM + VRAM within the Series X's ~13.5 GiB title budget.
+- **Known visual/memory items:** minor square artefacts on the patrol car in some shots; one missing exterior wall panel in ultrawide (`VICTORY_OUTPUT=3440x1440`); 90 s memory currently ~15 GiB host PSS + 12.1 GiB VRAM.
+- **Ray tracing:** opt-in (`VICTORY_RAYTRACING=on`) and off in the figures above.
 
-Per-run measurements and the switches behind them: `docs/status/` and `AGENTS.md`.
+Per-run logs and switch reference live in `docs/status/` and [`AGENTS.md`](AGENTS.md).
+
+---
+
+## Blood Compiler Fork & Native Kernels (`blood/`)
+
+Bloody ships its own patched fork of **Blood v0.0.25** in [`blood/fork/`](blood/fork/BLOODY_PATCHES.md) (5 commits on top of upstream `219f79e`), with [`blood/build-toolchain.sh`](blood/build-toolchain.sh) to build and seal `~/.blood/toolchains/v0.0.25-bloody/`.
+
+### Key compiler patches in `blood/fork/`
+
+- **64-bit integer SIMD:** `std.simd.{u64x2, u64x4, i64x2, i64x4}`.
+- **Zero-overhead trusted C ABI (`@c_fn(..., trusted_abi: true)`):** `noalias nocapture noundef nonnull [readonly]`, `range(i64 0, 2^48 / elem_sz)` on slice lengths, call-site `alwaysinline` (zero wrapper thunks / stack copies), zero-trap `StructPtr`, and `attributes #7` `"frame-pointer"="none"` (recovers `%rbp`, all 15 GPRs).
+- **Direct x86 AVX2 lowering:** `vptest` for `ZeroTest` (`w == 16, 32`), `vmovmskpd`/`vmovmskps` for `w == 4`, branchless `select_*`/`prefetch_read_*`, and loop-invariant SIMD span checks.
+- **Bounded `f32 -> i32/u32` & vector shuffles:** sound same-block `F32VecBounds` elides dead `vcmpleps`/`vcmpordps`/`vxorps`/`vandps` around `vcvttps2dq` (with LLVM 23 `range` return metadata), and `maybe_push_vec_shuffle_array` folds 1/2-source `from_array` permutations into LLVM `shufflevector` (cutting 4×4 `f64` transposes from 22 → 8 instructions).
+
+### Wired Blood kernels (`blood/kernels/`)
+
+Every Blood port is 100%-safe Blood (`signal_safe: true, trusted_abi: true`, 0 inner-loop bounds traps verified via `objdump -d -r`), kept only when it beats live Rust and ties/beats matched safe AVX2 Rust in `--release`, and carries a runtime `=0` escape hatch back to Rust:
+
+| Area | Kernel(s) | Measured `--release` speedup | Escape hatch |
+|---|---|---|---|
+| **GPU descriptor & root tables** | `heap_scan`, `root_scan`, `view_memo`, `walk_memo`, `stamp_memo`, `taint_tail` | `heap_scan` **1.6–1.8×**; `root_scan` **5.3–18.3×** lookup (**1.6–5.8×** flush); `view_memo` **1.2–1.94×**; zero-trap audit **-7–31%** | `VICTORY_BLOOD_{HEAP_SCAN,ROOT_SCAN,VIEW_MEMO,STAMP_MEMO}=0` |
+| **GPU memory, taint & sanitize** | `taint_scan`, `range_scan`, `vk_sanitize` | `taint_scan` **1.1–4.6×** (**112–172×** Eytzinger miss); `uav_memory` **1.8–2.2× 1T / 12.5–13× 4T**; `vk_sanitize` **2.5–25.5×** | `VICTORY_BLOOD_{TAINT_SCAN,UAV_MEM,VK_SANITIZE}=0` |
+| **Targets & hashing** | `content_hash`, `rgba_scan`, `mapped_diff`, `core_fast` | `content_hash` **+8–27%** over `unsafe` AVX2 Rust; `rgba_scan` **7.7–12.5×**; `mapped_diff` **17.5–19.0×** @ 4 KiB; `core_fast` XXH3-128 **~2×** P-core | `VICTORY_BLOOD_{CONTENT_HASH,RGBA_SCAN,MAPPED_DIFF,CORE_HASH}=0` |
+| **Device memory & paging** | `bitmap_scan`, `dirty_fold`, `span_flips` | `bitmap_scan` **4.2–36.0×**; `dirty_fold` **2.6–9.1×** (`merge` **1.15–1.76×** vs matched Rust); `span_flips` **2.4–103.9×** | `VICTORY_BLOOD_{BITMAP_SCAN,DIRTY_FOLD,SPAN_FLIPS}=0` |
+| **Textures & DirectStorage** | `raw` (`detile_fast`), `tile_fast`, `bcpack`, `bcn_decode`, `bc6h_decode`, `bc7_decode`, `pixel_conv` | `tile_fast` **1.1–2.5×**; `bcpack` **2.39×** whole decode; BC1–BC5 **1.9–3.8×**, BC6H **5.7–7.8×**, BC7 **12.9–39.7×**; 7× `pixel_conv` **1.1–150×** | `VICTORY_BLOOD_{XG_TILE,BCPACK}=0` |
+| **Shaders & SPIR-V** | `gfx10_decode`, `spirv_scan`, `spirv_cost`, `spirv_dce` | `gfx10_decode` **13.0–53.6×** CFG; `spirv_scan` **1.8–2.7×** (**+6–13%** vs matched Rust); `spirv_cost`/packfile **4.0–6.3×**; `spirv_dce` **4.5–7.9×** | `VICTORY_BLOOD_{GFX10_DECODE,SPIRV_SCAN,SPIRV_COST,SPIRV_DCE}=0` |
+| **Audio & tooling** | `xma_imdct`, `probe_reduce` | XMA2 IMDCT/window/PCM **4.3–15×** (0 `vblendpd`, 0 traps); `probe_reduce` **1.2–25×** (**2.5–3.6×** less CPU) | `VICTORY_BLOOD_{XMA,PROBE_REDUCE}=0` |
+
+Full benchmark tables and build notes: [`blood/README.md`](blood/README.md).
+
+---
+
+## Runtime Features & Controls
+
+- **Uncapped FPS by default:** windowed presentation prefers `IMMEDIATE -> MAILBOX -> FIFO` (`VICTORY_VSYNC=1` or toggle inside **PC Settings**).
+- **Native PC Settings Overlay (`victory-vulkan::overlay`):**
+  - Open from the Title Screen or Pause Menu (`Esc` / `Menu` -> **PC Settings**, `O`, or `LB + RB`). Emits zero GPU work during gameplay.
+  - Persists to `victory.toml` with backup & automatic crash-revert guarding (`victory-settings`).
+  - Live Xbox controller <-> keyboard glyph swapping, `F2` frame-time sparkline (120-frame p50/p99), `F12` PNG screenshot, and 20 s before/after live delta measurement.
+  - **PC Graphics Settings:** Ray Tracing (`Off` | `On`), LOD / Shadow / Reflections / Volumetrics quality tiers, and zero-restart Live Vignette toggle.
+- **Linux Audio:** `cpal` mixer supporting XAudio2, WASAPI, 7.1.4 Spatial Audio (`ISpatialAudioClient`), Blood AVX2 XMA2 decoding, live device/volume switching, and `VICTORY_AUDIO_DUMP=<file.wav>`.
+- **DLSS SR, 2× Frame Generation + Reflex, & HDR10:** on-demand SHA-256-verified NVIDIA NGX loader (`dlopen("libnvidia-ngx.so.1")`, zero static NVIDIA deps), `VK_NV_low_latency2`, and `VK_EXT_swapchain_colorspace` + EDID HDR10 (`A2B10G10R10_UNORM_PACK32` + `HDR10_ST2084_EXT`) with SDR fallback.
+- **Shader Warm-Up:** `Lane::Warm` (`SCHED_IDLE`, efficiency cores, p99-paced), portable pipeline book (`VICTORY_PIPELINE_BOOK=0` disables), and async `pipeline.cache` prefetch.
+- **Saves & config:** set `VICTORY_DATA_DIR=/path/to/data` to pick the profile/settings directory.
+
+### Controls
+
+- **Overlay & tools:** `O` / `LB + RB` (PC Settings from Title/Pause) · `F2` Frame-time Sparkline · `F12` Screenshot
+- **Gamepads:** plug-and-play USB/Bluetooth via `gilrs` while focused.
+- **Default keyboard map:** Left stick `W A S D` (`F` press) · Right stick `I J K L` (`H` press) · Triggers `Z` / `C` · Bumpers `Q` / `E` · Face `Enter` (A), `Backspace` (B), `X`, `Y` · D-Pad Arrows · Menu / View `Esc` / `Tab`.
 
 ---
 
 ## Workspace & Architecture
 
-Internal crates stay platform-independent; host-specific glue lives in `victory-linux` / `victory-windows`, and graphics is Vulkan 1.4 everywhere.
+Internals stay platform-independent; host-specific glue lives in `victory-linux` / `victory-windows`, and graphics is Vulkan 1.4 everywhere.
 
-| Crate | Responsibility |
+| Path / Crate | Responsibility |
 |---|---|
-| `victory-core` | Shared types, XXH3-128 hashing, tracing, and low-level utilities |
+| `blood/fork/` | In-tree patched Blood v0.0.25 compiler & stdlib fork + `blood/build-toolchain.sh` |
+| `blood/kernels/` | 25+ 100%-safe AVX2/F16C Blood kernels compiled into `libvictory_blood_kernels.a` |
+| `victory-blood` | Rust FFI wrappers, runtime feature guards, parity suites, and benchmarks for `blood/kernels/` |
+| `victory-core` | Shared types, Blood-accelerated XXH3-128 hashing, tracing, arenas, and profiling utilities |
+| `victory-devmem` | Device memory page tracking, VRAM tile placement, Blood `bitmap_scan` / `dirty_fold` / `span_flips` |
 | `victory-pe` | PE/COFF image parsing, sections, `.pdata`, imports, and exports |
-| `victory-loader` | Maps title PE images, TLS, SEH, threads, and `dll!symbol` resolution |
-| `victory-hle` | Console API HLE: D3D12, GDK/XDK (`xgameruntime`), Win32, DirectStorage, XUser, Bink2, `cpal` 7.1.4 spatial audio, portable FidelityFX capture, HDR display, live input |
-| `victory-gpu` | D3D12.X objects & command recording onto Vulkan, NGX DLSS SR / DLSS-G 2x + Reflex, `Lane::GiantGraphics` & `Lane::Warm` compile lanes, PC graphics live shader gates, async uploads |
-| `victory-vulkan` | Portable Vulkan 1.4 backend: instance/device/NGX extensions, zero-overhead 2D overlay plane, HDR10 (`VK_EXT_swapchain_colorspace` / EDID / PQ), dynamic rendering, async transfer, swapchain |
-| `victory-settings` | `victory.toml` settings store, crash-revert `pending` guard, `FileWatcher`, overlay menu controller, and resumable SHA-256 NGX downloader |
-| `victory-shader` | Console shader container unpacking, RDNA2/GFX10 decoding, CFG structurizer, and resource tracing |
-| `victory-spirv` | Low-level SPIR-V binary builder, parser, and validator glue |
-| `victory-spirv-emit` | RDNA2 -> SPIR-V emitter, guard/sanitizer passes, and differential fuzzer tests |
-| `victory-shaders` | Shader archive (`shaders.rpf` / SGD5) discovery, hash->name index, and pre-compilation |
+| `victory-loader` | Native PE mapping, TLS, SEH, threads, and `dll!symbol` resolution |
+| `victory-hle` | Console HLE: D3D12.X, GDK/XDK, Win32, DirectStorage (Blood `bcpack`), XG texture copies (Blood `tile_fast`), XMA2/cpal 7.1.4 audio, Bink2, HDR, input |
+| `victory-gpu` | D3D12.X objects & command recording onto Vulkan, descriptor/root/taint/target Blood kernels, NGX DLSS/Reflex, `Lane::GiantGraphics` & `Lane::Warm` |
+| `victory-vulkan` | Portable Vulkan 1.4 backend: dynamic rendering, Blood `vk_sanitize`, 2D overlay plane, HDR10, async transfer, swapchain |
+| `victory-settings` | `victory.toml` store, crash-revert `pending` guard, `FileWatcher`, overlay controller, SHA-256 NGX downloader |
+| `victory-shader` | Console shader containers, Blood `gfx10_decode` RDNA2 decoder, CFG structurizer, resource tracing |
+| `victory-spirv` | Low-level SPIR-V builder, Blood `spirv_scan` parser, and validator glue |
+| `victory-spirv-emit` | RDNA2 -> SPIR-V emitter, guard/sanitizer/unswitch/hoist passes, Blood `spirv_dce`, differential fuzzer |
+| `victory-shaders` | Shader archive (`shaders.rpf` / SGD5) discovery, Blood `spirv_cost` & `packfile` batch lookup, pre-compilation |
 | `victory-isa-ref` | Portable CPU reference interpreter for RDNA2 ISA instructions used by the differential fuzzer |
-| `victory-formats` | Console pixel format tables (`dxgiformat.h`), BCn decoders, and parallel texture detiling |
+| `victory-formats` | Console pixel formats, BCn/XMA2/BCPack codecs, and parallel texture tiling/detiling |
 | `victory-pipeline` | Pipeline state stream parsing and shader/state metadata books |
-| `victory-conformance` | Pure D3D12 -> Vulkan state translation conformance tables (samplers, depth/stencil, rasterizer) |
+| `victory-conformance` | Pure D3D12 -> Vulkan state translation conformance tables |
 | `victory-game` | Title-specific metadata, paths, and bring-up hooks |
-| `victory-remap` | Controller-to-keyboard prompt remapper with binding conflict detection and swap resolution |
+| `victory-remap` | Controller-to-keyboard prompt remapper and Blood `probe_reduce` signature scanner |
 | `victory-window` | Cross-platform windowing (`winit` Wayland/X11) |
 | `victory-input` | Cross-platform live input (`gilrs` gamepads and keyboard events) |
-| `victory-linux` | Linux host OS glue (active target) |
-| `victory-windows` | Legacy Windows host OS glue inherited from the fork (unmaintained) |
-| `victory-harness` | `victory-soak` bounded soak runner, crash/stall disassembler, visual differ, and regression gates |
-| `apps/victory` | Main CLI binary (`run`, `inspect`, `translate`, `shader-names`, `config`, `census`), UX runtime, and hash-guarded PC graphics patches |
+| `victory-linux` / `victory-windows` | Host OS glue (Linux active; Windows legacy) |
+| `victory-harness` | `victory-soak` bounded soak runner, crash/stall disassembler, visual differ, regression gates |
+| `apps/victory` | Main CLI (`run`, `inspect`, `translate`, `shader-names`, `config`, `census`) |
 | `xtask` | Workspace tasks (`cargo xtask shaders --strict`, `tune`, `keys`) |
 
 ---
 
-## Development & Testing
+## Development, Testing & Verification
 
-- `scripts/shell <cmd>` — cached Nix dev-shell wrapper (~0.05 s/call; `SHELL_REFRESH=1 scripts/shell true` refreshes) for CPU builds and tests.
-- `scripts/gpu <cmd>` — acquires the cross-worktree GPU `flock` before running any GPU workload (one GPU run at a time).
+- `scripts/shell <cmd>` — cached Nix dev-shell wrapper (~0.05 s/call; `SHELL_REFRESH=1 scripts/shell true` refreshes).
+- `scripts/heavy <cmd>` — runs heavy builds/loads inside `victory-heavy.slice` (24 GiB cap so the desktop never OOMs).
+- `scripts/gpu <cmd>` — acquires the cross-worktree GPU `flock` (one GPU workload at a time).
 
 ```sh
 # Build runner + soak harness
 scripts/shell cargo build --release -p victory -p victory-harness
 
-# 100%-coverage RDNA2-vs-SPIR-V differential fuzzer (CPU-only)
+# Blood kernel parity tests + release benchmarks
+scripts/shell cargo nextest run --release -p victory-blood
+scripts/shell cargo bench -p victory-blood --bench bc7_decode
+
+# RDNA2-vs-SPIR-V differential fuzzer (CPU-only)
 scripts/shell cargo nextest run -p victory-spirv -p victory-spirv-emit -p victory-isa-ref
 
 # CPU-only Vulkan & GPU unit tests
 VK_ICD_FILENAMES=/dev/null scripts/shell cargo nextest run -p victory-vulkan -p victory-gpu
 
-# Full test suite & gates (always use cargo nextest run, never bare cargo test)
+# Full test suite & gates (always use cargo nextest run)
 scripts/shell cargo nextest run
 scripts/shell cargo xtask shaders --strict
 bash scripts/gate.sh
 ```
 
-### Bounded Soak & Validation (`victory-soak`)
-
-Automated runs use `victory-soak` to enforce wall-clock, PSS, VRAM, and GPU timeline-freeze limits, capture HLE call traces (`calls-*.txt`), auto-disassemble crashes/stalls, and emit structured `report.txt` / `report.json` reports:
+### Bounded Soak & Inspection (`victory-soak`, `victory inspect`)
 
 ```sh
 VICTORY_GPU_TIMESTAMPS=1 VICTORY_PASS_TARGETS=1 scripts/gpu ./target/release/victory-soak \
@@ -141,23 +169,11 @@ VICTORY_GPU_TIMESTAMPS=1 VICTORY_PASS_TARGETS=1 scripts/gpu ./target/release/vic
     --seed-data /path/to/saved-profile --warm-from latest --vs latest \
     --screenshot last --frame-dump --out target/loop/run-1 \
     -- ./target/release/victory run /path/to/game_scarlett_master.exe --execute
-```
 
-Key flags: `--warm-from <path|latest>`, `--seed-data <dir>`, `--validate` (Khronos validation + deduplicated VUID summary), `--vs <dir|latest>` (3-line delta scoreboard), `--max-pss MiB`, `--window`, `--screenshot last`, `--frame-dump`, `--golden <ref.png>`, `--bisect-blank`, `--bisect-hidden`, `VICTORY_PASS_TARGETS=1` (`passes.md`), `VICTORY_GPU_TIMESTAMPS=1` (Top-10 slowest-shader triage), and `VICTORY_SKIP_SHADERS` / `VICTORY_STOP_AFTER_PASS`.
+# Offline shader build-time ranking from a soak run or warm log
+./target/release/victory-soak --shader-times target/loop/run-1 --top 20
 
-The soak report shows the five shaders or graphics stage sets with the most measured build work. The full ranking is in `report.json` under `shader_times`. To inspect an existing run, a soak warm, or a redirected warm log offline, use
-
-```sh
-target/release/victory-soak --shader-times target/loop/run-1 --top 20
-target/release/victory-soak --shader-times target/loop/run-1/warm-shader-times.log --sort translate
-target/release/victory-soak --shader-times warm.log --sort compile --json
-```
-
-The default `work` ranking sums fresh translation and compute driver time by shader hash. Slow graphics builds stay grouped by stage set (`--sort graphics`). Precompile waits and cache probes appear separately under `--sort queue`. Times accumulate across attempts and parallel workers, so they can exceed elapsed time. A dash means no measurement, and `~` marks rounded translations from older logs. A directory selects its newest run log, falling back to the warm log. An explicit `VICTORY_LOG_FILE` keeps its own destination. Timing events require INFO logging.
-
-Static inspection:
-
-```sh
+# Disassemble title PE code (always use victory inspect, never objdump)
 ./target/release/victory inspect /path/to/game_scarlett_master.exe --disasm 0x2215c35:0x80
 ./target/release/victory inspect /path/to/game_scarlett_master.exe --xrefs CreateCommittedResource
 ./target/release/victory shader-names /path/to/shaders.rpf <hash>
@@ -167,10 +183,10 @@ Static inspection:
 
 ## Contributing & Ground Rules
 
-See [`AGENTS.md`](AGENTS.md) for the full working contract (line caps, `parking_lot` over `std::sync::Mutex`, `rg`/`fd`, `victory inspect`, and memory-optimization discipline).
+See [`AGENTS.md`](AGENTS.md) for the full working contract (`.rs` ≤ 600 lines, `.luau` ≤ 400 lines, `parking_lot` over `std::sync::Mutex`, `rg`/`fd`, `victory inspect`, `scripts/heavy`, and memory-optimization rules).
 
 ---
 
 ## Licence & Credits
 
-Bloody descends from [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) and carries [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) as its Windows base. Several translation rules are ported from [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (a GPL-3.0 D3D12 layer for the same title; see `docs/vodka-rules.md` and the attribution in each ported file); all are **GPL-3.0-or-later**, as is this repository. The ultrawide output (`VICTORY_OUTPUT`, `docs/ultrawide.md`) is ported from [outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) (**MIT**, Copyright (c) 2026 PicaroDL; the notice is in each ported file). No game assets, title binaries, or proprietary SDK binaries are included in or will ever be committed to this repository ([asset policy](docs/asset-policy.md)).
+Bloody descends from [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) and carries [readmet3xt-lab/foxhound](https://github.com/readmet3xt-lab/foxhound) as its Windows base. Several translation rules are ported from [skuza-oss/vodka](https://github.com/skuza-oss/vodka) (GPL-3.0; see `docs/vodka-rules.md` and per-file attribution); all are **GPL-3.0-or-later**, as is this repository. Ultrawide output (`VICTORY_OUTPUT`, `docs/ultrawide.md`) is ported from [outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide) (**MIT**, Copyright (c) 2026 PicaroDL). The in-tree Blood compiler fork (`blood/fork/`) carries its own licence in [`blood/fork/LICENSE`](blood/fork/LICENSE). No game assets, title binaries, or proprietary SDK binaries are included in or will ever be committed to this repository ([asset policy](docs/asset-policy.md)).

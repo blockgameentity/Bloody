@@ -62,39 +62,12 @@ const MAX_LOOPS: usize = 8;
 /// Conjunctions and selects followed below a condition.
 const MAX_DEPTH: usize = 8;
 
-/// Which loops are copied.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode {
-    /// Loops that hold no other.
-    Inner,
-    /// The outermost that qualifies; only sizes it tests on every trip.
-    Outer,
-}
-
-/// Unset: compute programs only, the ones priced (w363: five fog and sky kernels, 1.43 -> 1.36 ms a frame in sum).
-fn mode(stage: Stage) -> Option<Mode> {
-    let Ok(v) = std::env::var("VICTORY_BOUNDS_UNSWITCH") else {
-        return (stage == Stage::Compute).then_some(Mode::Outer);
-    };
-    match v.trim() {
-        "1" => Some(Mode::Inner),
-        "outer" => Some(Mode::Outer),
-        _ => None,
-    }
-}
-
-/// `VICTORY_BOUNDS_UNSWITCH_MIN_PCT=<pct>` (default unset = no density floor; keyed):
-/// refuse to clone a loop unless `sites * 100 >= (merge - head) * pct`.
-/// Prevents cloning giant loops (e.g. `e93df6716fe499af`: two 7.4k-line loops cloned for
-/// 13 dropped `OpSelect`s each) while keeping dense unswitches (e.g. `30c0886e`).
-fn min_pct() -> usize {
-    std::env::var("VICTORY_BOUNDS_UNSWITCH_MIN_PCT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
-}
+pub(super) use uniform::Mode;
 
 /// Copies the loops, then folds what the constant conditions of the fast copies decide.
 pub(crate) fn apply(stage: Stage, spirv: &mut Vec<u8>) {
-    let Some(mode) = mode(stage) else { return };
-    let (out, loops) = run_min_pct(spirv, mode, min_pct());
+    let Some(mode) = uniform::mode(stage) else { return };
+    let (out, loops) = run_min_pct(spirv, mode, uniform::min_pct());
     if loops == 0 {
         return;
     }
