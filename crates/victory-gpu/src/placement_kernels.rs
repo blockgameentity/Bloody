@@ -21,7 +21,7 @@ use std::sync::{LazyLock, OnceLock};
 use parking_lot::Mutex;
 use victory_devmem::GRANULE;
 
-use crate::placement::{Access, Class};
+use crate::placement::{Access, Class, Why};
 
 /// 0 = uninitialized, 1 = empty, 2 = non-empty.
 static HAS_KERNELS: AtomicU8 = AtomicU8::new(0);
@@ -348,7 +348,7 @@ pub(crate) fn on_dispatch(list: usize, writes: &[(u64, u64)], reads: &[(u64, u64
             }
             e.0 = cell.clone();
         }
-        let host = matches!(class, Class::Host(_));
+        let host = matches!(class, Class::Host(w) if w != Why::Pool);
         let (reason, page) = if host {
             crate::phys::vram_tiles::uncovered_reason_at(a, n)
         } else {

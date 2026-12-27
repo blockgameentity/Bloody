@@ -54,9 +54,11 @@ pub(crate) enum Why {
     NoRun,
     /// Nothing prevents promotion: not requested or not done yet.
     NotPromoted,
+    /// In the title's pool with neither shadow nor tile (tiles are on, so no chunk was made for it). Why is not asked: the question has effects.
+    Pool,
 }
 
-pub(crate) const WHYS: [Why; 9] = [
+pub(crate) const WHYS: [Why; 10] = [
     Why::TilesOff,
     Why::Mixed,
     Why::GpuWritten,
@@ -66,6 +68,7 @@ pub(crate) const WHYS: [Why; 9] = [
     Why::Excluded,
     Why::NoRun,
     Why::NotPromoted,
+    Why::Pool,
 ];
 
 impl Why {
@@ -80,6 +83,7 @@ impl Why {
             Why::Excluded => "excluded",
             Why::NoRun => "no_run",
             Why::NotPromoted => "not_promoted",
+            Why::Pool => "pool",
         }
     }
 
@@ -297,14 +301,25 @@ fn flush_local_counts() {
     }
 }
 
+/// A view of the title's pool that no shadow serves. The pool is an address reservation and says nothing about VRAM: chunks are made in it only
+/// while tiles are off. Until 2026-12-27 every such view was counted as VRAM (w411: 14.6 GB a frame of view bytes).
+fn of_pool(tiles_on: bool, tiled: impl FnOnce() -> bool) -> Class {
+    match tiles_on {
+        false => Class::Pool,
+        true if tiled() => Class::Tile,
+        true => Class::Host(Why::Pool),
+    }
+}
+
 /// Where `[address, address + len)` lives now.
 pub(crate) fn classify(address: u64, len: u64) -> Class {
-    if crate::devmem::pool::contains_range(address, len) {
-        return Class::Pool;
-    }
     // A live shadow (`VICTORY_VRAM_SHADOW`) serves the view from VRAM whatever its page seams are.
     if crate::phys::vram_shadow::serves(address, len) {
         return Class::Tile;
+    }
+    if crate::devmem::pool::contains_range(address, len) {
+        let tiled = || crate::phys::vram_tiles::device_room(address).is_some_and(|room| room >= len);
+        return of_pool(crate::phys::vram_tiles::enabled(), tiled);
     }
     if !crate::phys::vram_tiles::enabled() {
         return Class::Host(Why::TilesOff);

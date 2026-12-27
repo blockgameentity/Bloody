@@ -3,7 +3,7 @@
 //!
 //! ```text
 //!     [VIEWS] compute:<hash>(<name>) (block #149)
-//!       table0+0xe0 slot 7: len=5990400 stride=4 dev=0x.. full=5990400 room=.. host=0x.. pool=false tiled=false
+//!       table0+0xe0 slot 7: len=5990400 stride=4 dev=0x.. full=5990400 room=.. host=0x.. pool=false tiled=false shadow=false
 //!       table0+0x100 slot 8: IMAGE srv ...
 //!     [VIEWS] compute:<hash>(<name>): same views as block #149
 //! ```
@@ -17,9 +17,10 @@ use std::collections::HashMap;
 /// Where a view's bytes are, as the dump flags say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
-    /// A host import: the GPU reads and writes it over PCIe (`pool=false tiled=false`).
+    /// A host import: the GPU reads and writes it over PCIe (no flag is true). Dumps from before 2026-12-27 have no
+    /// `shadow=`: a view served by a shadow reads as `Host` there, and `pool=true` said only that the address is in the pool.
     Host,
-    /// A VRAM tile view (`tiled=true`).
+    /// VRAM: a tile (`tiled=true`) or a shadow (`shadow=true`).
     Tile,
     /// A VRAM pool chunk (`pool=true`, not tiled).
     Pool,
@@ -92,7 +93,7 @@ fn parse_view(line: &str) -> Option<View> {
     let bytes = number(rest, "len")?;
     let place = if bytes == 0 {
         Place::Unbound
-    } else if field(rest, "tiled") == Some("true") {
+    } else if field(rest, "tiled") == Some("true") || field(rest, "shadow") == Some("true") {
         Place::Tile
     } else if field(rest, "pool") == Some("true") {
         Place::Pool

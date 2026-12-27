@@ -253,9 +253,11 @@ pub(super) fn describe(label: &str, r012: [u64; 3]) -> String {
             }
             if let Some(h) = host {
                 let bytes = full.unwrap_or(u64::from(w[3]));
-                let pool = crate::devmem::pool::contains_range(h, bytes);
+                // The pool is a reservation: only with tiles off can a chunk of it be VRAM.
+                let pool = crate::devmem::pool::contains_range(h, bytes) && !crate::phys::vram_tiles::enabled();
                 let tiled = crate::phys::vram_tiles::covers_view(h, dev, bytes);
-                let _ = write!(line, " host={h:#x} pool={pool} tiled={tiled}");
+                let shadow = crate::phys::vram_shadow::serves(h, bytes);
+                let _ = write!(line, " host={h:#x} pool={pool} tiled={tiled} shadow={shadow}");
             }
             if full.is_some_and(|f| u64::from(w[3]) < f) {
                 line.push_str(" SHORT");

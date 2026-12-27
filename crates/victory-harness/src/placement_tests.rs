@@ -113,6 +113,17 @@ fn views_in_vram_cost_nothing() {
 }
 
 #[test]
+fn a_view_served_by_a_shadow_is_in_vram() {
+    let dump = |shadow: &str| {
+        let line = "table1+0x20 slot 1: len=5990400 stride=4 dev=0x2 full=5990400 room=5990400 host=0x20000 pool=false tiled=false";
+        parse(&format!("    [VIEWS] compute:fa264909039d99a6(X) (block #1)\n      {line}{shadow}\n"))
+    };
+    assert_eq!(dump(" shadow=true").blocks[0][0].place, Place::Tile);
+    assert_eq!(dump(" shadow=false SHORT").blocks[0][0].place, Place::Host);
+    assert_eq!(dump("").blocks[0][0].place, Place::Host, "older dumps do not say");
+}
+
+#[test]
 fn a_pipeline_without_a_block_is_reported_as_missing_not_zero() {
     let other = Pipe { key: "compute:dddddddddddddddd(D)".into(), label: "compute:dddddddddddddddd(D)".into(), ms_frame: 9.0 };
     let p = compute(&[pipe(50.0), other], &parse(FA26), Some(&used_table()), Model::from_env(), TOP);

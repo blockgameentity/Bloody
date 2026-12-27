@@ -153,3 +153,11 @@ fn a_raw_pointer_of_unknown_size_is_told_from_real_host_bytes() {
     assert_eq!(t.unsized_host[Access::Read as usize], 2 * span, "the VRAM pointer and the sized view are not in it");
     assert_eq!(t.host_bytes(Access::Read), 2 * (span + 4096), "the totals stay what they were");
 }
+
+#[test]
+fn a_pool_view_is_vram_only_where_something_serves_it() {
+    assert_eq!(of_pool(true, || true), Class::Tile);
+    assert_eq!(of_pool(true, || false), Class::Host(Why::Pool), "a reservation, no chunk while tiles are on");
+    assert_eq!(of_pool(false, || unreachable!("tiles are off")), Class::Pool);
+    assert_eq!(cell_name(cell(Class::Host(Why::Pool))), "host.pool");
+}
