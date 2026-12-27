@@ -120,8 +120,9 @@ fn a_dying_key_waits_for_its_maker_and_refuses_new_ones() {
     let images: Images = Mutex::new(HashMap::new());
     std::thread::scope(|s| {
         let worker = s.spawn(|| make(&claims, &images, 9, Duration::from_millis(40)));
-        while claims.n.load(SeqCst) == 0 {
-            std::hint::spin_loop();
+        // On a busy machine the maker can be done before this thread looks: then its image is there.
+        while claims.n.load(SeqCst) == 0 && !images.lock().contains_key(&9) {
+            std::thread::yield_now();
         }
         assert!(claims.dying(9, LONG), "the maker finished within the bound");
         assert!(images.lock()[&9].load(SeqCst), "dying returned after the upload");
