@@ -684,9 +684,11 @@ pub(crate) fn test_begin_publish() { stamp::begin_owns_publish(); stamp::begin_p
 #[cfg(test)]
 pub(crate) fn test_end_publish() { stamp::end_publish(); stamp::end_owns_publish(); }
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn test_force_owns_gen(v: u8) { stamp::OWNS_GEN_FORCE.store(v, Relaxed); }
 /// Tests and benches: simulate a `PROT_NONE` <-> `PROT_READ`-only light publish sharing `spans` and `pending_spans`.
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn test_store_map_prot_flip() {
     let prev = PUBLISHED.load();
     let prev_live = LIVE.load(Relaxed);
