@@ -12,8 +12,13 @@
 //! before; that is what the broad gate (`VICTORY_VRAM_TILES_COHERENT`) cost. A page that gets a new range every frame (a ring) is held for
 //! [`HOLD_MOST`] frames, then no more until it had a gap.
 //!
+//! **The way back** (`VICTORY_VRAM_TILES_RARE_KEEP`, default on, `=0` = the tile goes home). A write recorded against a *tile* is lost as well when a
+//! CPU touch of the same 64 KiB sends the tile home before the write is submitted: w427 lost the head map at `0x7342e64bc0` so, and the head was
+//! broken for the whole run. While a rare write holds the page the tile stays: a CPU read gets a snapshot, a CPU write goes the way of a seam
+//! page (`vram_tiles_seam.rs`: its bytes go up before the next submission, nothing around them).
+//!
 //! Not covered: the few microseconds between a dispatch's address answer and its note here, draws, root UAVs of unknown length, and
-//! the way back (a tile sent home while a write to it is recorded and not submitted).
+//! tiles that go home for another reason than a CPU touch (a remap, a mixed view, the budget).
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
@@ -138,7 +143,7 @@ fn book() -> &'static Book {
     static B: OnceLock<Book> = OnceLock::new();
     B.get_or_init(|| {
         crate::counters::register_provider(|out| {
-            for (name, n) in [("rare", &RARE), ("held", &HELD), ("taken_back", &TAKEN_BACK), ("sent_home", &SENT_HOME)] {
+            for (name, n) in [("rare", &RARE), ("held", &HELD), ("taken_back", &TAKEN_BACK), ("sent_home", &SENT_HOME), ("kept", &KEPT)] {
                 out.push((format!("vram_tiles.rare_writes.{name}"), n.load(Relaxed)));
             }
         });
@@ -150,6 +155,7 @@ static RARE: AtomicU64 = AtomicU64::new(0);
 static HELD: AtomicU64 = AtomicU64::new(0);
 static TAKEN_BACK: AtomicU64 = AtomicU64::new(0);
 static SENT_HOME: AtomicU64 = AtomicU64::new(0);
+static KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// A dispatch or buffer copy being recorded writes these ranges.
 pub(crate) fn note(ranges: &[(u64, u64)]) {
@@ -184,6 +190,21 @@ pub(super) fn take_back(vas: impl IntoIterator<Item = u64>) -> bool {
         TAKEN_BACK.fetch_add(1, Relaxed);
     }
     back
+}
+
+/// Whether a CPU touch must leave the tile at these addresses where it is: a rare write recorded against it may not have run.
+pub(super) fn keeps(vas: impl IntoIterator<Item = u64>) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| enabled() && std::env::var_os("VICTORY_VRAM_TILES_RARE_KEEP").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let now = crate::frame::current();
+    vas.into_iter().any(|va| book().held(va, now))
+}
+
+/// A CPU write to such a tile took the seam way.
+pub(super) fn kept() {
+    KEPT.fetch_add(1, Relaxed);
 }
 
 /// A CPU touch sends the tile at `va` home. A rare write that still holds the page was recorded against the tile (nothing promotes a held page):
@@ -264,6 +285,29 @@ mod tests {
         assert_eq!(rare, 1);
         assert!(Memo(Vec::new()).tell(0x1234_5601, 2000));
         assert!(!b.write(P, 64, 2000), "another thread takes the list over: still a streak");
+    }
+
+    /// w427: the map's write is recorded against the tile, the CPU writes elsewhere in the page, then the write runs.
+    #[test]
+    fn a_cpu_write_beside_a_recorded_one_time_write_loses_neither() {
+        use super::super::seam_model::SeamPage;
+        let (map, cpu) = (0x4bc0..0x4bc0 + 6828, 0x100..0x140);
+        // The tile and the host page after the clear and a snapshot.
+        let mut vram = vec![0u8; P as usize];
+        vram[map.clone()].fill(0xff);
+        let mut host = vram.clone();
+        let mut page = SeamPage::default();
+        assert!(page.begin_write(&host));
+        host[cpu.clone()].fill(7);
+        // Before the submission: only the CPU's bytes go up.
+        for (a, b) in page.deltas(&host) {
+            vram[a..b].copy_from_slice(&host[a..b]);
+        }
+        page.synced();
+        vram[map.clone()].fill(3);
+        assert!(vram[map.clone()].iter().all(|&b| b == 3) && vram[cpu.clone()].iter().all(|&b| b == 7));
+        // Sent home instead, every reader has the host page, and the write went to the slot.
+        assert!(host[map].iter().all(|&b| b == 0xff));
     }
 
     #[test]

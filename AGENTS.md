@@ -583,6 +583,9 @@ Warm cache, street scene, `--window`, `--max-rss 20480` (`target/loop/{oc1..oc4,
   statistics queries around the draws of one frame in n. `<out>/draw-stats.tsv`, and in `report.txt` the `draw stats` table: the 30 dearest draw pipelines of the steady window with ms/frame,
   ns per fragment, ns per mesh workgroup, us per draw and frag/px (fragments per pixel of the whole target: the least the overdraw can be). `--rereport` prints it again from the file (second half of the run).
   Off together with `VICTORY_REPEAT_PROBE`, `VICTORY_GPU_MARKS=kinds` and `VICTORY_GPU_TS_HOT`; not with `--repeat` (one file per out dir). The queries may slow the measured frames: no speed claims from such a load.
+- **The broken head of w427 was a one-time write to a page that left video memory (2026-12-27, `VICTORY_VRAM_TILES_RARE_KEEP`, default on, `=0` = old; runtime, no warm, CPU-proved only, never loaded).** `CS_ComputeBlendshapeMappings` (`10c8e11b`) runs once a head;
+  a CPU touch of the same 64 KiB sent the tile home between its recording and its submission, so the map went to a slot nobody reads (`page=0x7342e60000`, logged in w427 and w354 only). The tile now stays until the write has run and the CPU's bytes go up before the
+  next submission. Read `vram_tiles.rare_writes.{kept,sent_home}` (`sent_home` must be 0) and `vram_tiles.seam_{write_faults,upload_failed}`. Proof in a run: `VICTORY_OUT_WITNESS=10c8e11b` (no map all ones). `phys/vram_tiles_rare.rs`.
 - **A dispatch the title makes once must not be lost (2026-12-25, fixed; the slab heads).** `cold_evict` dropped idle compute pipelines and the reload lost the next head's only
   dispatch. Used ones are now kept, and a compute bind waits up to `VICTORY_COMPUTE_BIND_WAIT_MS` (400); `compute_bind_wait.late` must be 0 on a warm cache. For "written once, wrong for good"
   use `VICTORY_OUT_WITNESS=<hash>` first. `docs/status/lost-dispatch-2026-12-25.md`.

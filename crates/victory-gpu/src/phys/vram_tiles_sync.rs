@@ -465,13 +465,13 @@ pub(super) fn evict_writable_keys(keys: &[PageKey]) -> usize {
 }
 
 pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
-    let (key, tile, prot_none) = {
+    let (key, tile, prot_none, keep) = {
         let reg = REG.lock_for(super::remap_fast::Inflight::None);
         let Some(key) = reg.owner(addr) else {
             return if reg.was_freed(addr) { Some(true) } else { reg.is_lost(addr).then_some(false) };
         };
         let entry = reg.get(key)?;
-        (key, entry.tile.clone(), entry.prot_none)
+        (key, entry.tile.clone(), entry.prot_none, super::rare::keeps(entry.aliases.iter().copied()))
     };
     if tile.ready.is_pending() {
         svc::phase(Phase::TileReady);
@@ -481,10 +481,14 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
     }
     let (ours, at) = if f.rip != 0 { place_of(f.rip) } else { (false, None) };
     fault::note_fault(f, ours, prot_none);
-    // A seam page (`vram_tiles_seam.rs`): the tile stays, the CPU's write goes to VRAM at the next flush.
-    if f.write && REG.lock_for(super::remap_fast::Inflight::None).is_seam(key) {
+    // A seam page (`vram_tiles_seam.rs`): the tile stays, the CPU's write goes to VRAM at the next flush. So does a page a recorded
+    // one-time write names: sent home now, that write would land in the slot nobody reads any more (`vram_tiles_rare.rs`).
+    if f.write && (keep || REG.lock_for(super::remap_fast::Inflight::None).is_seam(key)) {
         let trapped = if prot_none { snapshot_tile_to_read(key, &tile).is_ok() } else { true };
         if trapped && super::seam::enter_dirty(key, &tile) {
+            if keep {
+                super::rare::kept();
+            }
             fault::outcome(Outcome::SeamDirty);
             return Some(true);
         }
@@ -494,7 +498,7 @@ pub(super) fn on_fault(addr: u64, _held: bool, f: Fault) -> Option<bool> {
         return Some(true);
     }
     // Internal reads always snapshot to PROT_READ; guest reads snapshot once, then cooldown-demote.
-    if prot_none && !f.write && (ours || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
+    if prot_none && !f.write && (ours || keep || tile.guest_snapshots.fetch_add(1, Relaxed) == 0) {
         match snapshot_tile_to_read(key, &tile) {
             Ok(_) => {
                 fault::read_ahead(addr, f);
