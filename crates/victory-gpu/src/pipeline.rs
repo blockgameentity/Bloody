@@ -468,7 +468,7 @@ mod lane_borrow;
 mod par_parts;
 mod store_prefetch;
 pub(crate) mod shader_borrow;
-mod thread_name;
+pub(crate) mod thread_name;
 pub(crate) mod cold_evict;
 pub(crate) mod async_queue;
 pub(crate) mod async_workers;

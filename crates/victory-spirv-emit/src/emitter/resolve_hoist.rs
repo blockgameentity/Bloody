@@ -26,6 +26,7 @@ use super::guard_spv::{
 };
 
 pub(super) const OP_TYPE_POINTER: u32 = Op::TypePointer as u32;
+const OP_VARIABLE: u32 = Op::Variable as u32;
 pub(super) const OP_LOAD: u32 = Op::Load as u32;
 const OP_STORE: u32 = Op::Store as u32;
 const OP_PHI: u32 = Op::Phi as u32;

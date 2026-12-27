@@ -359,7 +359,7 @@ fn process_block(
                 None
             };
             if let Some((sh, prev_val)) = pair {
-                let (root, root_ty, prev_counts, mut interiors, mut internal_uses) =
+                let (root, root_ty, prev_counts, interiors, internal_uses) =
                     if let Some(prev) = chains.get(&prev_val)
                         && prev.op == rop
                         && prev.epoch == epoch
