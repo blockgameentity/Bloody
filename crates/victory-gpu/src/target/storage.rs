@@ -22,6 +22,10 @@ fn uav_format(target: &Target, requested: u32) -> u32 {
     }
 }
 
+fn same_or_stand_in(dxgi: u32, format: ash::vk::Format) -> bool {
+    victory_vulkan::format::from_console(dxgi) == Some(format) || super::stand_in::stands_in(dxgi, format)
+}
+
 /// Read-only probe for a cached view on `target` matching [`cast_or_default_view`].
 ///
 /// Returns:
@@ -39,7 +43,7 @@ pub(super) fn cached_cast_or_default_view(
     let default_view = target.view.raw();
     let default_sampled_view = target.view_for_plane(Plane::Default);
     cached_cast_probe(
-        |dxgi| victory_vulkan::format::from_console(dxgi) == Some(d.format),
+        |dxgi| same_or_stand_in(dxgi, d.format),
         d.mips,
         target.image.supports_storage(),
         d.linear_uav_dxgi(),
@@ -143,18 +147,20 @@ pub(super) fn cast_or_default_view(
         {
             return Some(view.raw());
         }
-        if let Some(view) =
-            ImageView::cast_for_dxgi(device, &target.image, rel_mip, view_dxgi, storage)
-        {
-            let raw = view.raw();
-            target.format_views.push((rel_mip, storage, view_dxgi, view));
-            return Some(raw);
+        if !super::stand_in::stands_in(view_dxgi, target.image.description().format) {
+            if let Some(view) =
+                ImageView::cast_for_dxgi(device, &target.image, rel_mip, view_dxgi, storage)
+            {
+                let raw = view.raw();
+                target.format_views.push((rel_mip, storage, view_dxgi, view));
+                return Some(raw);
+            }
+            // The default sRGB view excludes STORAGE and cannot serve as a fallback.
+            if storage && target.image.description().linear_uav_dxgi().is_some() {
+                return None;
+            }
+            refused_cast(&target.image, view_dxgi, storage);
         }
-        // The default sRGB view excludes STORAGE and cannot serve as a fallback.
-        if storage && target.image.description().linear_uav_dxgi().is_some() {
-            return None;
-        }
-        refused_cast(&target.image, view_dxgi, storage);
     }
     if rel_mip == 0 {
         return Some(if storage {
@@ -283,12 +289,7 @@ pub(crate) fn storage_view(
     };
     if !img.supports_storage() {
         if !img.is_depth() {
-            static NO_STORAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = NO_STORAGE.fetch_add(1, Ordering::Relaxed) + 1;
-            if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(n, resource = format_args!("{key:#x}"), format = ?img.description().format,
-                    "storage view requested on non-depth image without STORAGE usage");
-            }
+            warn_no_storage(key, &img, view_dxgi, first, crate::resource::description_of(resource), false);
             return None;
         }
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi, first, shape);
@@ -306,6 +307,19 @@ pub(crate) fn storage_view(
         return None;
     }
     resolve_storage_view(device, key, frame, first, view_dxgi, shape)
+}
+
+fn warn_no_storage(key: usize, img: &victory_vulkan::image::Image, view_dxgi: u32, first: u32, desc: Option<ResourceDesc>, placed: bool) {
+    static NO_STORAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NO_STORAGE.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        let d = img.description();
+        let (cfmt, flags) = desc.map_or((0, 0), |x| (x.console_format(), x.console_flags()));
+        let thread = std::thread::current().name().unwrap_or("?").to_owned();
+        tracing::warn!(n, resource = format_args!("{key:#x}"), format = ?d.format, w = d.width, h = d.height,
+            console_format = cfmt, flags = format_args!("{flags:#x}"), view_dxgi, first, placed, thread,
+            "storage view requested on non-depth image without STORAGE usage (program hash/name not passed to stamp)");
+    }
 }
 
 pub(super) fn parse_placed_uav_phys_cache(raw: Option<&str>) -> bool {
@@ -329,31 +343,26 @@ fn placed_uav_phys_cache_enabled() -> bool {
 }
 
 fn placed_uav_phys_info(
+    device: &Device,
     addr: u64,
     desc: &ResourceDesc,
-) -> (
-    Option<(u64, u64, super::phys_cache::PhysKey)>,
-    Option<(victory_vulkan::image::Description, u64)>,
-) {
+) -> (Option<(u64, u64, super::phys_cache::PhysKey)>, Option<(victory_vulkan::image::Description, u64)>) {
     if !desc.gpu_writable() || !placed_uav_phys_cache_enabled() {
         return (None, None);
     }
-    let precomputed = desc.vulkan_image().ok().map(|d| {
-        let mip0_bytes =
-            victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth).unwrap_or(0);
-        (d, mip0_bytes)
-    });
-    let mip0_bytes = precomputed.as_ref().map(|(_, b)| *b).unwrap_or(0);
-    let span_bytes = super::span(desc, mip0_bytes);
+    let (precomputed, console_mip0) = match desc.vulkan_image().ok() {
+        Some(mut d) => {
+            let console_mip0 = victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth).unwrap_or(0);
+            super::stand_in::apply(device, desc, &mut d);
+            let mip0 = victory_vulkan::upload::byte_size_3d(d.format, d.width, d.height, d.depth).unwrap_or(0);
+            (Some((d, mip0)), console_mip0)
+        }
+        None => (None, 0),
+    };
+    let span_bytes = super::span(desc, console_mip0);
     let phys_info = crate::phys::backing_of(addr, span_bytes).map(|backing| {
-        (
-            addr,
-            span_bytes,
-            super::phys_cache::PhysKey {
-                backing,
-                desc: super::phys_cache::PhysDescKey::from_desc(desc),
-            },
-        )
+        let pk = super::phys_cache::PhysKey { backing, desc: super::phys_cache::PhysDescKey::from_desc(desc) };
+        (addr, span_bytes, pk)
     });
     (phys_info, precomputed)
 }
@@ -385,26 +394,20 @@ pub(crate) fn storage_placed_view(
     let img = if let Some(img) = existing {
         img
     } else {
-        let (phys_info, precomputed) = placed_uav_phys_info(addr, desc);
+        let (phys_info, precomputed) = placed_uav_phys_info(device, addr, desc);
         // `want_read_only = Some(false)` keeps writable UAVs strictly separated
         // from read-only SRV entries in `phys_cache` and skips O14 mip shifts.
-        let created = super::image_placed(
-            device,
-            addr,
-            desc,
-            phys_info,
-            precomputed,
-            Some(false),
-            0,
-            0,
-            true,
-        )?;
+        let created = super::image_placed(device, addr, desc, phys_info, precomputed, Some(false), 0, 0, true)?;
         match created {
             Some(c) => std::sync::Arc::clone(&c.tracked.image),
             None => TARGETS.with_ref(key, |t| std::sync::Arc::clone(&t.image))?,
         }
     };
     if !img.supports_storage() {
+        if !img.is_depth() {
+            warn_no_storage(key, &img, view_dxgi, first, Some(*desc), true);
+            return None;
+        }
         return super::depth_twin::storage_view_for_depth(device, key, &img, view_dxgi, first, shape);
     }
     crate::hazard::note_bind(crate::hazard::Side::Storage, key, addr, desc, "uav_placed");
@@ -575,5 +578,14 @@ mod tests {
 
         super::super::made::retire(other_committed);
         super::super::made::retire(committed_key);
+    }
+
+    #[test]
+    fn stand_in_hits_cached_default_view_probe() {
+        let same = |dxgi| same_or_stand_in(dxgi, ash::vk::Format::R8G8B8A8_UNORM);
+        let probe = |dxgi, storage| {
+            cached_cast_probe(same, 1, true, None, 11, 22, [].into_iter(), [].into_iter(), [].into_iter(), 0, dxgi, storage, ViewShape::PLAIN)
+        };
+        assert_eq!((probe(86, true), probe(86, false), probe(115, true), probe(42, true)), (Some(Some(11)), Some(Some(22)), Some(Some(11)), None));
     }
 }
