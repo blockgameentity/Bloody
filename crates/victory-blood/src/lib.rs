@@ -33,6 +33,7 @@ pub mod bcpack;
 pub mod spirv_dce;
 pub mod core_fast;
 pub mod spirv_scan;
+pub mod mapped_diff;
 
 pub use tile_fast::tile_fast;
 

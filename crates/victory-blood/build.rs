@@ -6,6 +6,7 @@ use std::process::Command;
 fn main() {
     println!("cargo::rerun-if-env-changed=BLOOD");
     println!("cargo::rerun-if-env-changed=BLOOD_CC");
+    println!("cargo::rerun-if-env-changed=BLOOD_LD");
     println!("cargo::rerun-if-env-changed=BLOOD_CPU");
     println!("cargo::rerun-if-env-changed=BLOOD_TOOLCHAIN");
     println!("cargo::rerun-if-env-changed=BLOOD_STATICLIB_BITCODE");
@@ -44,6 +45,7 @@ fn main() {
         "spirv_dce.blood",
         "core_fast.blood",
         "spirv_scan.blood",
+        "mapped_diff.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }

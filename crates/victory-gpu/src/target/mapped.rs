@@ -275,38 +275,44 @@ pub(super) fn reused(key: usize, start: u64, len: u64, desc: &ResourceDesc) {
     }
 }
 
-/// The first and last byte at which `now` and `then` differ, or `None` if
-/// they are equal. Compared a block at a time with `memcmp`: the per-frame
-/// check of a 2048x2048 glyph cache is nearly always "unchanged", and a byte
-/// by byte `zip` over its 4 MiB took over half of a run's CPU.
+/// The first and last byte at which `now` and `then` differ, or `None` if equal.
 fn changed_span(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
+    if blood_mapped_diff_on() {
+        return victory_blood::mapped_diff::changed_span(now, then);
+    }
+    changed_span_rust(now, then)
+}
+
+fn blood_mapped_diff_on() -> bool {
+    static ON: AtomicU8 = AtomicU8::new(0);
+    #[cold]
+    fn init() -> bool {
+        let on = victory_blood::mapped_diff::supported()
+            && std::env::var_os("VICTORY_BLOOD_MAPPED_DIFF").is_none_or(|v| v != "0");
+        ON.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+        on
+    }
+    match ON.load(Ordering::Relaxed) {
+        0 => init(),
+        1 => true,
+        _ => false,
+    }
+}
+
+fn changed_span_rust(now: &[u8], then: &[u8]) -> Option<(usize, usize)> {
     const BLOCK: usize = 4096;
     let len = now.len().min(then.len());
     let (now, then) = (&now[..len], &then[..len]);
     if now == then {
         return None;
     }
-    let first_block = now
-        .chunks(BLOCK)
-        .zip(then.chunks(BLOCK))
-        .position(|(a, b)| a != b)?;
-    let last_block = now
-        .chunks(BLOCK)
-        .zip(then.chunks(BLOCK))
-        .rposition(|(a, b)| a != b)?;
+    let first_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).position(|(a, b)| a != b)?;
+    let last_block = now.chunks(BLOCK).zip(then.chunks(BLOCK)).rposition(|(a, b)| a != b)?;
     let within = |block: usize| (block * BLOCK, ((block + 1) * BLOCK).min(len));
     let (lo, hi) = within(first_block);
-    let first = lo
-        + now[lo..hi]
-            .iter()
-            .zip(&then[lo..hi])
-            .position(|(a, b)| a != b)?;
+    let first = lo + now[lo..hi].iter().zip(&then[lo..hi]).position(|(a, b)| a != b)?;
     let (lo, hi) = within(last_block);
-    let last = lo
-        + now[lo..hi]
-            .iter()
-            .zip(&then[lo..hi])
-            .rposition(|(a, b)| a != b)?;
+    let last = lo + now[lo..hi].iter().zip(&then[lo..hi]).rposition(|(a, b)| a != b)?;
     Some((first, last))
 }
 
