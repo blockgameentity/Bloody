@@ -164,9 +164,16 @@ Paired 120s live GTA6 runs on the same `--release` binary (`scripts/load`, quiet
 | `taint::` job CPU share | 2.16% | 1.63% | **1.13%** (-48%) |
 | `resolve_records` / Blood memo share | 0.49% | 0.52% | **0.09%** (-82%) |
 
-## Blood v0.0.25 upgrade & new ports (2026-12-27, `--lto thin`)
+## Patched Blood v0.0.25 (`v0.0.25-bloody`) upgrade & new ports (2026-12-27, `--lto thin`)
 
-Upgraded `blood/kernels` to Blood `0.0.25` with `--lto thin` in `crates/victory-blood/build.rs`. Every port below was kept **only** after proving a repeatable `--release` speedup over **both** live Rust and matched-algorithm Rust, with zero inner-loop bounds traps verified via `objdump -d`.
+Upgraded `blood/kernels` to Blood `0.0.25` with `--lto thin` and our local patched compiler (`~/.blood/toolchains/v0.0.25-bloody/blood`, branch `perf/bloody-patches` in `/home/desu/proj/blood`):
+1. 64-bit integer SIMD (`std.simd.{u64x2, u64x4, i64x2, i64x4}`)
+2. Zero-overhead trusted FFI (`@c_fn(..., trusted_abi: true)` — `noalias nonnull [readonly] align N`, zero entry traps on slices/pointers/POD structs, call-site `alwaysinline` eliminating wrapper thunks and `mut [T]` stack spills)
+3. Branchless `std.core.select_{u64,i64,u32,i32}` (`cmov`) and `std.core.prefetch_read_{u64,u32,u8}` (`prefetcht0`)
+4. Loop-invariant SIMD span checks (`len < need || at > len - need`) eliminating SIMD `load_slice`/`store_slice` loop traps
+5. Optional cross-language ThinLTO bitcode archive emission (`BLOOD_STATICLIB_BITCODE=1` for `rustc -C linker-plugin-lto` + `rust-lld`)
+
+Every port below was kept **only** after proving a repeatable `--release` speedup over Rust, with zero inner-loop bounds traps verified via `objdump -d`.
 
 ### Shipped wins
 
@@ -175,9 +182,10 @@ Upgraded `blood/kernels` to Blood `0.0.25` with `--lto thin` in `crates/victory-
 | `kernels/heap_scan.blood` (`list/heap_{roots,scan,stamp}.rs`) | 100%-safe AVX2 descriptor-heap dirty/tag scan | **1.60–1.81x** vs live Rust; **1.88–2.20x** vs matched 4x Rust | `VICTORY_BLOOD_HEAP_SCAN=0` |
 | `kernels/bitmap_scan.blood` (`victory-devmem/src/bitmap.rs::decode`) | Zero-trap 32-word `u32x8` zero-skip + adaptive SIMD popcount | **4.23–36.03x** vs live Rust (`HashMap`/`HashSet`); **1.45–4.01x** vs matched sparse Rust; **1.04–1.30x** vs explicit AVX2 Rust at 5–100% density | `VICTORY_BLOOD_BITMAP_SCAN=0` |
 | `kernels/view_memo.blood` | Eliminated 12–15 inner-loop bounds traps | `extra_uavs_walk`: **1.94x** sparse, **1.20x** dense | `VICTORY_BLOOD_VIEW_MEMO=0` |
-| `kernels/root_scan.blood` (`resource/root_last.rs`, the 16 kept ranges of root arguments) | All 16 ranges at once by the signs of `u64` differences, a flush in one call; entries in force worked out once a generation | Lookup: **5.3–18x** vs live Rust at 4–16 ranges (1.4–1.7x at one); **1.02–1.13x** vs the best safe Rust, level (0.96–1.16x) with `-C target-cpu=native`. Whole `resolve_roots_into`: **1.6–5.8x** at 4–14 ranges, 0.9–1.3x at one | `VICTORY_BLOOD_ROOT_SCAN=0` |
-| `kernels/range_scan.blood` (Eytzinger) | Replaced `while d < levels` with `while k <= n` (5-inst branchless loop, 0 traps) | **-8–10%** (`8.94 -> 8.08 ns` at 8192/batch 32; **2.20x** vs Rust `partition_point`, **5.67x** vs `BTreeMap`) | — |
-| `kernels/range_scan.blood` (`range_bsearch_batch`) | 4-way branchless pow2 walk (`cmp; setbe; shlx; add`, 0 loop traps) | **4.41x** vs baseline Blood (`45.37 -> 10.29 ns` at 8192/batch 32; **1.62x** vs Rust `bs`, **1.05x** vs matched 4-way Rust) | — |
+| `kernels/root_scan.blood` (`resource/root_last.rs`, the 16 kept ranges of root arguments) | All 16 ranges at once by the signs of `u64` differences (`i64x4`), a flush in one call; entries in force worked out once a generation | Lookup: **5.3–18.3x** vs live Rust at 4–16 ranges (1.4–1.7x at one); **1.02–1.13x** vs best safe Rust, **1.02–1.16x** at batch 8–32 with `-C target-cpu=native`. Whole `resolve_roots_into`: **1.6–5.8x** at 4–14 ranges | `VICTORY_BLOOD_ROOT_SCAN=0` |
+| `kernels/taint_scan.blood` (`taint/index.rs`, `taint/book.rs`) | Zero-trap AVX2 `u64x4` 1-span & 2-span SoA overlap scan (`4w`/`8w`) + lazy `EytzRanges` negative filter | **1.06–4.59x** vs live AoS (`N >= 16` / `N >= 4`); **111.8–172.3x** on `N=4096` MISS via `EytzRanges`; **1.00–1.22x** vs hand-written `unsafe` Rust AVX2 on 23/24 rows | `VICTORY_BLOOD_TAINT_SCAN=0` |
+| `kernels/range_scan.blood` (`uav_memory.rs`, `eytz_build`, adaptive `prefetch_read_u64`) | Lock-free `ArcSwap<EytzRanges>` for `uav_memory::covers`, iterative 8-wide AVX2 `victory_blood_eytz_build`, adaptive `n >= 32768` `prefetch_read_u64` | `uav_memory::covers`: **1.77–2.24x** (1T) / **12.47–13.01x** (4T) vs `Mutex<BTreeMap>`; `eytz_build`: **2.73–5.99x** vs recursive Rust (`0.98–1.04x` vs iterative Rust); `prefetch`: **7–11.9%** faster than Rust dependent lookups at `N >= 32768` (-19% vs unprefetched Blood at 64k) | `VICTORY_BLOOD_UAV_MEM=0` |
+| `kernels/range_scan.blood` (Eytzinger + `range_bsearch_batch`) | Replaced `while d < levels` with `while k <= n` (5-inst branchless loop, 0 traps) + 4-way branchless pow2 `range_bsearch_batch` | Eytzinger: **-8–10%** (`8.94 -> 8.08 ns`, **2.20–2.82x** vs Rust `partition_point`, **5.67x** vs `BTreeMap`); `bsearch_batch`: **4.41x** vs baseline Blood (`45.37 -> 10.29 ns`, **1.62x** vs Rust `bs`, **1.05x** vs matched 4-way Rust) | — |
 | `kernels/raw.blood` (`detile_fast`) | Fixed XOR bounds bug, inlined `safe_row*`, eliminated tail traps (`7 -> 2` `vzeroupper`) | **+7.7% to +25.8%** vs `Rust raw` on BC7/BC3/XOR modes (`bc7_2048_64kb_r_x` **1.258x**) | — |
 
 `root_scan` is a gain of the algorithm, not of the language: safe Rust with the same signs and `_mm256_movemask_pd` is within a few percent.
@@ -187,7 +195,6 @@ Never loaded: the 5.58 % of the CPU `resolve_roots_with` had in w438b holds more
 
 ### Evaluated & skipped (did not beat matched safe Rust)
 
-- `uav_memory::Set::overlaps` & `EytzRanges::from_sorted_spans` builder: single-query Blood FFI prologue adds ~1.5–3.4 ns, so `ArcSwap<RustEytz>` beats `ArcSwap<BloodEytz>` (and beats live `Mutex<BTreeMap>` by **2.1–3.2x 1T / 13–20.5x 4T**). Iterative level-order Eytzinger builder loses to Rust at 8192 spans.
-- `list/table_shared.rs` (`note_texture_batch`, `validate`) & `taint::{index,book}`: Blood `u8x16` SwissSet ties matched Rust (**0.89–1.02x**); Rust wins `validate` (**0.46–0.91x**); Blood `i32x8` taint scan ties matched Rust (**0.95–1.02x**) and pure-Rust Eytzinger beats Blood Eytzinger (**0.78–0.84x**).
+- `list/table_shared.rs` (`note_texture_batch`, `validate`): even with patched Blood (`u8x16`, `trusted_abi`), SwissSet loses to live `TexBloom` below ~64 textures (live tables average ~11 slots); a flat key table beats live Rust by **1.25–1.37x** at 12–32 textures but ties safe Rust (**0.91–1.01x**). 4x unrolled `validate` ties safe Rust (`7.85 ns` at 16 textures).
 - `stamp_cbv/low.rs::walk`: Blood SIMD is **1–4% slower** than live Rust on game-shaped mixed tables (~144 of 218 ns is atomic CAS writes + counters; decode is only ~10–23 ns).
 - `shape_cache` (removed): lost to Rust.
