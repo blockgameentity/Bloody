@@ -1,0 +1,555 @@
+/// Zero-trap, 100%-safe AVX2 `u32x8` batch BC7 block decoder (`victory_blood_bc7_decode_blocks`).
+///
+/// Packs `(R, B)` and `(G, A)` as non-overflowing 14-bit lanes inside `u32x8` (8 pixels/vec):
+/// `((64 - w) * n_pair + w * f_pair + 0x0020_0020)` stays in `[32, 16352]` per 16-bit half,
+/// so a single `vpmulld` interpolates 16 channels simultaneously with zero carry/borrow.
+///
+/// Matches `victory_formats::bcn::bc7` bit-for-bit across all 8 modes (0..7),
+/// including mode 6's `legacy_six` 4-bit full-width plane and `(i << 2) | (i >> 2)` weights.
+/// Stops at the first reserved mode (`block[0] == 0x00`, mode 8) and returns the count
+/// of valid blocks decoded.
+namespace kernels
+
+// Packed 2-subset partition table: bits[15:0] = subset mask (1 bit/texel), bits[19:16] = anchor1.
+const BC7_PART2: [u32; 64] = [
+    0xfcccc, 0xf8888, 0xfeeee, 0xfecc8, 0xfc880, 0xffeec, 0xffec8, 0xfec80,
+    0xfc800, 0xfffec, 0xffe80, 0xfe800, 0xfffe8, 0xfff00, 0xffff0, 0xff000,
+    0xff710, 0x2008e, 0x87100, 0x208ce, 0x2008c, 0x87310, 0x83100, 0xf8cce,
+    0x2088c, 0x83110, 0x26666, 0x2366c, 0x817e8, 0x80ff0, 0x2718e, 0x2399c,
+    0xfaaaa, 0xff0f0, 0x65a5a, 0x833cc, 0x23c3c, 0x855aa, 0xf9696, 0xfa55a,
+    0x273ce, 0x813c8, 0x2324c, 0x23bdc, 0x26996, 0xfc33c, 0xf9966, 0x60660,
+    0x60272, 0x204e4, 0x64e40, 0x82720, 0xfc936, 0xf936c, 0x239c6, 0x2639c,
+    0xf9336, 0xf9cc6, 0xf817e, 0xfe718, 0xfccf0, 0x20fcc, 0x27744, 0xfee22,
+]
+
+// Packed 3-subset partition table: bits[31:0] = subset ids (2 bits/texel),
+// bits[35:32] = min(anchor1, anchor2), bits[43:40] = max(anchor1, anchor2).
+const BC7_PART3: [u64; 64] = [
+    0x0f03aa685050, 0x08036a5a5040, 0x0f085a5a4200, 0x0f035450a0a8,
+    0x0f08a5a50000, 0x0f03a0a05050, 0x0f035555a0a0, 0x0f085a5a5050,
+    0x0f08aa550000, 0x0f08aa555500, 0x0f06aaaa5500, 0x0f0690909090,
+    0x0f0694949494, 0x0f05a4a4a4a4, 0x0f03a9a59450, 0x08032a0a4250,
+    0x0f03a5945040, 0x08030a425054, 0x0f08a5a5a500, 0x0f0355a0a0a0,
+    0x0f03a8a85454, 0x08036a6a4040, 0x0f06a4a45000, 0x0a081a1a0500,
+    0x05030050a4a4, 0x0f08aaa59090, 0x080614696914, 0x0a0669691400,
+    0x0f08a08585a0, 0x0f05aa821414, 0x0f0a50a4a450, 0x0f086a5a0200,
+    0x0f08a9a58000, 0x0f035090a0a8, 0x0f03a8a09050, 0x0a0524242424,
+    0x0a0600aa5500, 0x0a0824924924, 0x090824499224, 0x0f0a50a50a50,
+    0x0f06500aa550, 0x0f03aaaa4444, 0x0f0866660000, 0x0f05a5a0a5a0,
+    0x0f0350a050a0, 0x0f0669286928, 0x0f0644aaaa44, 0x0f0866666600,
+    0x0f03aa444444, 0x0f0354a854a8, 0x0f0595809580, 0x0f0596969600,
+    0x0f05a85454a8, 0x0f0880959580, 0x0f05aa141414, 0x0f0a96960000,
+    0x0f05aaaa1414, 0x0f0aa05050a0, 0x0f08a0a5a5a0, 0x0f0d96000000,
+    0x0f0340804080, 0x0f0ca9a8a9a8, 0x0f03aaaaaa44, 0x08032a4a5254,
+]
+
+@derive(Copy)
+struct Bc7Out {
+    lo: simd<u32, 8>
+    hi: simd<u32, 8>
+}
+
+@inline(always) @overflow(wrap)
+fn exp5(v: u32) -> u32 {
+    let x = v & 31u32
+    (x << 3) | (x >> 2)
+}
+
+@inline(always) @overflow(wrap)
+fn exp6(v: u32) -> u32 {
+    let x = v & 63u32
+    (x << 2) | (x >> 4)
+}
+
+@inline(always) @overflow(wrap)
+fn exp7(v: u32) -> u32 {
+    let x = v & 127u32
+    (x << 1) | (x >> 6)
+}
+
+@inline(always) @overflow(wrap)
+fn insert_zero_at(v: u64, split: u64) -> u64 {
+    let lo_mask = (1u64 << split) - 1u64
+    (v & lo_mask) | ((v & (lo_mask ^ 0xffff_ffff_ffff_ffffu64)) << 1)
+}
+
+@inline(always) @overflow(wrap)
+fn align_p2_w2(plane: u64, a1: u64) -> u64 {
+    let s0 = (plane & 1u64) | ((plane >> 1) << 2)
+    insert_zero_at(s0, (a1 << 1) + 1u64)
+}
+
+@inline(always) @overflow(wrap)
+fn align_p2_w3(plane: u64, a1: u64) -> u64 {
+    let s0 = (plane & 3u64) | ((plane >> 2) << 3)
+    insert_zero_at(s0, a1 * 3u64 + 2u64)
+}
+
+@inline(always) @overflow(wrap)
+fn align_p3_w2(plane: u64, a1: u64, a2: u64) -> u64 {
+    let s0 = (plane & 1u64) | ((plane >> 1) << 2)
+    let s1 = insert_zero_at(s0, (a1 << 1) + 1u64)
+    insert_zero_at(s1, (a2 << 1) + 1u64)
+}
+
+@inline(always) @overflow(wrap)
+fn align_p3_w3(plane: u64, a1: u64, a2: u64) -> u64 {
+    let s0 = (plane & 3u64) | ((plane >> 2) << 3)
+    let s1 = insert_zero_at(s0, a1 * 3u64 + 2u64)
+    insert_zero_at(s1, a2 * 3u64 + 2u64)
+}
+
+/// 8 x 2-bit BC7 weights (`[0, 21, 43, 64]`) computed purely in AVX2 `u32x8`.
+@inline(always) @overflow(wrap)
+fn w2_vec(idx: u32) -> simd<u32, 8> {
+    let sh = std.simd.u32x8.from_array([0u32, 2u32, 4u32, 6u32, 8u32, 10u32, 12u32, 14u32])
+    let k = (std.simd.u32x8.splat(idx) >> sh) & std.simd.u32x8.splat(3u32)
+    k * std.simd.u32x8.splat(21u32) + (k >> std.simd.u32x8.splat(1u32))
+}
+
+/// 8 x 3-bit BC7 weights (`[0, 9, 18, 27, 37, 46, 55, 64]`) computed purely in AVX2 `u32x8`.
+@inline(always) @overflow(wrap)
+fn w3_vec(idx: u32) -> simd<u32, 8> {
+    let sh = std.simd.u32x8.from_array([0u32, 3u32, 6u32, 9u32, 12u32, 15u32, 18u32, 21u32])
+    let k = (std.simd.u32x8.splat(idx) >> sh) & std.simd.u32x8.splat(7u32)
+    k * std.simd.u32x8.splat(9u32) + (k >> std.simd.u32x8.splat(2u32))
+}
+
+/// 8 x 4-bit legacy mode-6 weights (`(k << 2) | (k >> 2)`) computed purely in AVX2 `u32x8`.
+@inline(always) @overflow(wrap)
+fn w6_vec(idx: u32) -> simd<u32, 8> {
+    let sh = std.simd.u32x8.from_array([0u32, 4u32, 8u32, 12u32, 16u32, 20u32, 24u32, 28u32])
+    let k = (std.simd.u32x8.splat(idx) >> sh) & std.simd.u32x8.splat(15u32)
+    (k << std.simd.u32x8.splat(2u32)) | (k >> std.simd.u32x8.splat(2u32))
+}
+
+/// Interpolates 8 RGBA8 pixels packed as `(R|B<<16)` and `(G|A<<16)` pairs in `u32x8`
+/// using one `vpmulld` per pair via non-negative bias `d = (f + 256) - n`:
+/// `n_64 = (n << 6) + 32` keeps `(n_64 + w * d)` in `[32, 32736]` per 16-bit half (zero carry),
+/// and subtracting `w256 = (w << 8) | (w << 24)` afterwards stays in `[32, 16352]` (zero borrow).
+@inline(always) @overflow(wrap)
+fn lerp8_rgba(
+    n_rb: simd<u32, 8>,
+    d_rb: simd<u32, 8>,
+    n_ga: simd<u32, 8>,
+    d_ga: simd<u32, 8>,
+    w: simd<u32, 8>,
+) -> simd<u32, 8> {
+    let w256 = (w << std.simd.u32x8.splat(8u32)) | (w << std.simd.u32x8.splat(24u32))
+    let rb = ((n_rb + w * d_rb) - w256) >> std.simd.u32x8.splat(6u32)
+    let ga = ((n_ga + w * d_ga) - w256) >> std.simd.u32x8.splat(6u32)
+    (rb & std.simd.u32x8.splat(0x00ff_00ffu32)) | ((ga & std.simd.u32x8.splat(0x00ff_00ffu32)) << std.simd.u32x8.splat(8u32))
+}
+
+@inline(always) @overflow(wrap)
+fn pair_n(c0: u32, c1: u32) -> simd<u32, 8> {
+    std.simd.u32x8.splat(((c0 << 6) + 32u32) | (((c1 << 6) + 32u32) << 16))
+}
+
+@inline(always) @overflow(wrap)
+fn pair_d(n0: u32, f0: u32, n1: u32, f1: u32) -> simd<u32, 8> {
+    std.simd.u32x8.splat((f0 + 256u32 - n0) | ((f1 + 256u32 - n1) << 16))
+}
+
+/// Interpolates 8 dual-plane RGBA8 pixels (`r,g,b` use `wc`, `a` uses `wa`), then swaps `a` into `rot-1`.
+@inline(always) @overflow(wrap)
+fn lerp8_dual(
+    r0: u32, g0: u32, b0: u32, a0: u32,
+    r1: u32, g1: u32, b1: u32, a1: u32,
+    wc: simd<u32, 8>,
+    wa: simd<u32, 8>,
+    rot: u32,
+) -> simd<u32, 8> {
+    let wci = std.simd.u32x8.splat(64u32) - wc
+    let wai = std.simd.u32x8.splat(64u32) - wa
+    let s6 = std.simd.u32x8.splat(6u32)
+    let m_pair = std.simd.u32x8.splat(0x00ff_00ffu32)
+    let m_byte = std.simd.u32x8.splat(0xffu32)
+    let wc256 = (wc << std.simd.u32x8.splat(8u32)) | (wc << std.simd.u32x8.splat(24u32))
+    let rb = (((pair_n(r0, b0) + wc * pair_d(r0, r1, b0, b1)) - wc256) >> s6) & m_pair
+    let rnd1 = std.simd.u32x8.splat(32u32)
+    let g = ((wci * std.simd.u32x8.splat(g0) + wc * std.simd.u32x8.splat(g1) + rnd1) >> s6) & m_byte
+    let a = ((wai * std.simd.u32x8.splat(a0) + wa * std.simd.u32x8.splat(a1) + rnd1) >> s6) & m_byte
+    let r = rb & m_byte
+    let b = rb >> std.simd.u32x8.splat(16u32)
+    if rot == 0u32 {
+        (r | (g << std.simd.u32x8.splat(8u32))) | ((b << std.simd.u32x8.splat(16u32)) | (a << std.simd.u32x8.splat(24u32)))
+    } else if rot == 1u32 {
+        (a | (g << std.simd.u32x8.splat(8u32))) | ((b << std.simd.u32x8.splat(16u32)) | (r << std.simd.u32x8.splat(24u32)))
+    } else if rot == 2u32 {
+        (r | (a << std.simd.u32x8.splat(8u32))) | ((b << std.simd.u32x8.splat(16u32)) | (g << std.simd.u32x8.splat(24u32)))
+    } else {
+        (r | (g << std.simd.u32x8.splat(8u32))) | ((a << std.simd.u32x8.splat(16u32)) | (b << std.simd.u32x8.splat(24u32)))
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn p2_mask(sub: u32, shift: u32) -> simd<bool, 8> {
+    let sh = std.simd.u32x8.from_array([0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32])
+    ((std.simd.u32x8.splat(sub >> shift) >> sh) & std.simd.u32x8.splat(1u32)) != std.simd.u32x8.splat(0u32)
+}
+
+@inline(always) @overflow(wrap)
+fn p3_mask(sub: u32, shift: u32, target: u32) -> simd<bool, 8> {
+    let sh = std.simd.u32x8.from_array([0u32, 2u32, 4u32, 6u32, 8u32, 10u32, 12u32, 14u32])
+    ((std.simd.u32x8.splat(sub >> shift) >> sh) & std.simd.u32x8.splat(3u32)) == std.simd.u32x8.splat(target)
+}
+
+@inline(always) @overflow(wrap)
+fn emit_2sub(
+    r0: u32, g0: u32, b0: u32, a0: u32,
+    r1: u32, g1: u32, b1: u32, a1: u32,
+    r2: u32, g2: u32, b2: u32, a2: u32,
+    r3: u32, g3: u32, b3: u32, a3: u32,
+    sub16: u32,
+    w_lo: simd<u32, 8>,
+    w_hi: simd<u32, 8>,
+) -> Bc7Out {
+    let n_rb0 = pair_n(r0, b0)
+    let d_rb0 = pair_d(r0, r1, b0, b1)
+    let n_ga0 = pair_n(g0, a0)
+    let d_ga0 = pair_d(g0, g1, a0, a1)
+    let n_rb1 = pair_n(r2, b2)
+    let d_rb1 = pair_d(r2, r3, b2, b3)
+    let n_ga1 = pair_n(g2, a2)
+    let d_ga1 = pair_d(g2, g3, a2, a3)
+    let m0 = p2_mask(sub16, 0u32)
+    let m1 = p2_mask(sub16, 8u32)
+    Bc7Out {
+        lo: lerp8_rgba(
+            std.simd.u32x8.select(m0, n_rb1, n_rb0),
+            std.simd.u32x8.select(m0, d_rb1, d_rb0),
+            std.simd.u32x8.select(m0, n_ga1, n_ga0),
+            std.simd.u32x8.select(m0, d_ga1, d_ga0),
+            w_lo,
+        ),
+        hi: lerp8_rgba(
+            std.simd.u32x8.select(m1, n_rb1, n_rb0),
+            std.simd.u32x8.select(m1, d_rb1, d_rb0),
+            std.simd.u32x8.select(m1, n_ga1, n_ga0),
+            std.simd.u32x8.select(m1, d_ga1, d_ga0),
+            w_hi,
+        ),
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn emit_3sub(
+    r0: u32, g0: u32, b0: u32, r1: u32, g1: u32, b1: u32,
+    r2: u32, g2: u32, b2: u32, r3: u32, g3: u32, b3: u32,
+    r4: u32, g4: u32, b4: u32, r5: u32, g5: u32, b5: u32,
+    sub32: u32,
+    w_lo: simd<u32, 8>,
+    w_hi: simd<u32, 8>,
+) -> Bc7Out {
+    let n_rb0 = pair_n(r0, b0)
+    let d_rb0 = pair_d(r0, r1, b0, b1)
+    let n_ga0 = pair_n(g0, 255u32)
+    let d_ga0 = pair_d(g0, g1, 255u32, 255u32)
+    let n_rb1 = pair_n(r2, b2)
+    let d_rb1 = pair_d(r2, r3, b2, b3)
+    let n_ga1 = pair_n(g2, 255u32)
+    let d_ga1 = pair_d(g2, g3, 255u32, 255u32)
+    let n_rb2 = pair_n(r4, b4)
+    let d_rb2 = pair_d(r4, r5, b4, b5)
+    let n_ga2 = pair_n(g4, 255u32)
+    let d_ga2 = pair_d(g4, g5, 255u32, 255u32)
+    let m0_1 = p3_mask(sub32, 0u32, 1u32)
+    let m0_2 = p3_mask(sub32, 0u32, 2u32)
+    let m1_1 = p3_mask(sub32, 16u32, 1u32)
+    let m1_2 = p3_mask(sub32, 16u32, 2u32)
+    Bc7Out {
+        lo: lerp8_rgba(
+            std.simd.u32x8.select(m0_2, n_rb2, std.simd.u32x8.select(m0_1, n_rb1, n_rb0)),
+            std.simd.u32x8.select(m0_2, d_rb2, std.simd.u32x8.select(m0_1, d_rb1, d_rb0)),
+            std.simd.u32x8.select(m0_2, n_ga2, std.simd.u32x8.select(m0_1, n_ga1, n_ga0)),
+            std.simd.u32x8.select(m0_2, d_ga2, std.simd.u32x8.select(m0_1, d_ga1, d_ga0)),
+            w_lo,
+        ),
+        hi: lerp8_rgba(
+            std.simd.u32x8.select(m1_2, n_rb2, std.simd.u32x8.select(m1_1, n_rb1, n_rb0)),
+            std.simd.u32x8.select(m1_2, d_rb2, std.simd.u32x8.select(m1_1, d_rb1, d_rb0)),
+            std.simd.u32x8.select(m1_2, n_ga2, std.simd.u32x8.select(m1_1, n_ga1, n_ga0)),
+            std.simd.u32x8.select(m1_2, d_ga2, std.simd.u32x8.select(m1_1, d_ga1, d_ga0)),
+            w_hi,
+        ),
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn bc7_mode0(lo: u64, hi: u64) -> Bc7Out {
+    let pk = BC7_PART3[(lo >> 1) & 15u64]
+    let sub32 = (pk & 0xffff_ffffu64).to_u32()
+    let a1 = (pk >> 32) & 15u64
+    let a2 = (pk >> 40) & 15u64
+    let pb = ((hi >> 13) & 63u64).to_u32()
+    let r0 = exp5((((lo >> 5) & 15u64).to_u32() << 1) | (pb & 1u32))
+    let r1 = exp5((((lo >> 9) & 15u64).to_u32() << 1) | ((pb >> 1) & 1u32))
+    let r2 = exp5((((lo >> 13) & 15u64).to_u32() << 1) | ((pb >> 2) & 1u32))
+    let r3 = exp5((((lo >> 17) & 15u64).to_u32() << 1) | ((pb >> 3) & 1u32))
+    let r4 = exp5((((lo >> 21) & 15u64).to_u32() << 1) | ((pb >> 4) & 1u32))
+    let r5 = exp5((((lo >> 25) & 15u64).to_u32() << 1) | ((pb >> 5) & 1u32))
+    let g0 = exp5((((lo >> 29) & 15u64).to_u32() << 1) | (pb & 1u32))
+    let g1 = exp5((((lo >> 33) & 15u64).to_u32() << 1) | ((pb >> 1) & 1u32))
+    let g2 = exp5((((lo >> 37) & 15u64).to_u32() << 1) | ((pb >> 2) & 1u32))
+    let g3 = exp5((((lo >> 41) & 15u64).to_u32() << 1) | ((pb >> 3) & 1u32))
+    let g4 = exp5((((lo >> 45) & 15u64).to_u32() << 1) | ((pb >> 4) & 1u32))
+    let g5 = exp5((((lo >> 49) & 15u64).to_u32() << 1) | ((pb >> 5) & 1u32))
+    let b0 = exp5((((lo >> 53) & 15u64).to_u32() << 1) | (pb & 1u32))
+    let b1 = exp5((((lo >> 57) & 15u64).to_u32() << 1) | ((pb >> 1) & 1u32))
+    let b2 = exp5(((((lo >> 61) | (hi << 3)) & 15u64).to_u32() << 1) | ((pb >> 2) & 1u32))
+    let b3 = exp5((((hi >> 1) & 15u64).to_u32() << 1) | ((pb >> 3) & 1u32))
+    let b4 = exp5((((hi >> 5) & 15u64).to_u32() << 1) | ((pb >> 4) & 1u32))
+    let b5 = exp5((((hi >> 9) & 15u64).to_u32() << 1) | ((pb >> 5) & 1u32))
+    let idx = align_p3_w3(hi >> 19, a1, a2)
+    emit_3sub(r0, g0, b0, r1, g1, b1, r2, g2, b2, r3, g3, b3, r4, g4, b4, r5, g5, b5, sub32, w3_vec(idx.to_u32()), w3_vec((idx >> 24).to_u32()))
+}
+
+@inline(always) @overflow(wrap)
+fn bc7_mode1(lo: u64, hi: u64) -> Bc7Out {
+    let pk = BC7_PART2[(lo >> 2) & 63u64]
+    let sub16 = pk & 0xffffu32
+    let a1 = (pk >> 16).to_u64()
+    let p0 = ((hi >> 16) & 1u64).to_u32()
+    let p1 = ((hi >> 17) & 1u64).to_u32()
+    let r0 = exp7((((lo >> 8) & 63u64).to_u32() << 1) | p0)
+    let r1 = exp7((((lo >> 14) & 63u64).to_u32() << 1) | p0)
+    let r2 = exp7((((lo >> 20) & 63u64).to_u32() << 1) | p1)
+    let r3 = exp7((((lo >> 26) & 63u64).to_u32() << 1) | p1)
+    let g0 = exp7((((lo >> 32) & 63u64).to_u32() << 1) | p0)
+    let g1 = exp7((((lo >> 38) & 63u64).to_u32() << 1) | p0)
+    let g2 = exp7((((lo >> 44) & 63u64).to_u32() << 1) | p1)
+    let g3 = exp7((((lo >> 50) & 63u64).to_u32() << 1) | p1)
+    let b0 = exp7((((lo >> 56) & 63u64).to_u32() << 1) | p0)
+    let b1 = exp7(((((lo >> 62) | (hi << 2)) & 63u64).to_u32() << 1) | p0)
+    let b2 = exp7((((hi >> 4) & 63u64).to_u32() << 1) | p1)
+    let b3 = exp7((((hi >> 10) & 63u64).to_u32() << 1) | p1)
+    let idx = align_p2_w3(hi >> 18, a1)
+    emit_2sub(r0, g0, b0, 255u32, r1, g1, b1, 255u32, r2, g2, b2, 255u32, r3, g3, b3, 255u32, sub16, w3_vec(idx.to_u32()), w3_vec((idx >> 24).to_u32()))
+}
+
+@inline(always) @overflow(wrap)
+fn bc7_mode2(lo: u64, hi: u64) -> Bc7Out {
+    let pk = BC7_PART3[(lo >> 3) & 63u64]
+    let sub32 = (pk & 0xffff_ffffu64).to_u32()
+    let a1 = (pk >> 32) & 15u64
+    let a2 = (pk >> 40) & 15u64
+    let r0 = exp5(((lo >> 9) & 31u64).to_u32())
+    let r1 = exp5(((lo >> 14) & 31u64).to_u32())
+    let r2 = exp5(((lo >> 19) & 31u64).to_u32())
+    let r3 = exp5(((lo >> 24) & 31u64).to_u32())
+    let r4 = exp5(((lo >> 29) & 31u64).to_u32())
+    let r5 = exp5(((lo >> 34) & 31u64).to_u32())
+    let g0 = exp5(((lo >> 39) & 31u64).to_u32())
+    let g1 = exp5(((lo >> 44) & 31u64).to_u32())
+    let g2 = exp5(((lo >> 49) & 31u64).to_u32())
+    let g3 = exp5(((lo >> 54) & 31u64).to_u32())
+    let g4 = exp5(((lo >> 59) & 31u64).to_u32())
+    let g5 = exp5((hi & 31u64).to_u32())
+    let b0 = exp5(((hi >> 5) & 31u64).to_u32())
+    let b1 = exp5(((hi >> 10) & 31u64).to_u32())
+    let b2 = exp5(((hi >> 15) & 31u64).to_u32())
+    let b3 = exp5(((hi >> 20) & 31u64).to_u32())
+    let b4 = exp5(((hi >> 25) & 31u64).to_u32())
+    let b5 = exp5(((hi >> 30) & 31u64).to_u32())
+    let idx = align_p3_w2(hi >> 35, a1, a2)
+    emit_3sub(r0, g0, b0, r1, g1, b1, r2, g2, b2, r3, g3, b3, r4, g4, b4, r5, g5, b5, sub32, w2_vec(idx.to_u32()), w2_vec((idx >> 16).to_u32()))
+}
+
+@inline(always) @overflow(wrap)
+fn bc7_mode3(lo: u64, hi: u64) -> Bc7Out {
+    let pk = BC7_PART2[(lo >> 4) & 63u64]
+    let sub16 = pk & 0xffffu32
+    let a1 = (pk >> 16).to_u64()
+    let pb = ((hi >> 30) & 15u64).to_u32()
+    let p0 = pb & 1u32
+    let p1 = (pb >> 1) & 1u32
+    let p2 = (pb >> 2) & 1u32
+    let p3 = (pb >> 3) & 1u32
+    let r0 = (((lo >> 10) & 127u64).to_u32() << 1) | p0
+    let r1 = (((lo >> 17) & 127u64).to_u32() << 1) | p1
+    let r2 = (((lo >> 24) & 127u64).to_u32() << 1) | p2
+    let r3 = (((lo >> 31) & 127u64).to_u32() << 1) | p3
+    let g0 = (((lo >> 38) & 127u64).to_u32() << 1) | p0
+    let g1 = (((lo >> 45) & 127u64).to_u32() << 1) | p1
+    let g2 = (((lo >> 52) & 127u64).to_u32() << 1) | p2
+    let g3 = ((((lo >> 59) | (hi << 5)) & 127u64).to_u32() << 1) | p3
+    let b0 = (((hi >> 2) & 127u64).to_u32() << 1) | p0
+    let b1 = (((hi >> 9) & 127u64).to_u32() << 1) | p1
+    let b2 = (((hi >> 16) & 127u64).to_u32() << 1) | p2
+    let b3 = (((hi >> 23) & 127u64).to_u32() << 1) | p3
+    let idx = align_p2_w2(hi >> 34, a1)
+    emit_2sub(r0, g0, b0, 255u32, r1, g1, b1, 255u32, r2, g2, b2, 255u32, r3, g3, b3, 255u32, sub16, w2_vec(idx.to_u32()), w2_vec((idx >> 16).to_u32()))
+}
+
+@inline(always) @overflow(wrap)
+fn bc7_mode4(lo: u64, hi: u64) -> Bc7Out {
+    let rot = ((lo >> 5) & 3u64).to_u32()
+    let sel = ((lo >> 7) & 1u64).to_u32()
+    let r0 = exp5(((lo >> 8) & 31u64).to_u32())
+    let r1 = exp5(((lo >> 13) & 31u64).to_u32())
+    let g0 = exp5(((lo >> 18) & 31u64).to_u32())
+    let g1 = exp5(((lo >> 23) & 31u64).to_u32())
+    let b0 = exp5(((lo >> 28) & 31u64).to_u32())
+    let b1 = exp5(((lo >> 33) & 31u64).to_u32())
+    let a0 = exp6(((lo >> 38) & 63u64).to_u32())
+    let a1 = exp6(((lo >> 44) & 63u64).to_u32())
+    let sec_raw = (lo >> 50) | (hi << 14)
+    let sec = (sec_raw & 3u64) | ((sec_raw >> 2) << 3)
+    let pri_raw = hi >> 33
+    let pri = (pri_raw & 1u64) | ((pri_raw >> 1) << 2)
+    let wp_lo = w2_vec(pri.to_u32())
+    let wp_hi = w2_vec((pri >> 16).to_u32())
+    let ws_lo = w3_vec(sec.to_u32())
+    let ws_hi = w3_vec((sec >> 24).to_u32())
+    if sel == 0u32 {
+        Bc7Out {
+            lo: lerp8_dual(r0, g0, b0, a0, r1, g1, b1, a1, wp_lo, ws_lo, rot),
+            hi: lerp8_dual(r0, g0, b0, a0, r1, g1, b1, a1, wp_hi, ws_hi, rot),
+        }
+    } else {
+        Bc7Out {
+            lo: lerp8_dual(r0, g0, b0, a0, r1, g1, b1, a1, ws_lo, wp_lo, rot),
+            hi: lerp8_dual(r0, g0, b0, a0, r1, g1, b1, a1, ws_hi, wp_hi, rot),
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn bc7_mode5(lo: u64, hi: u64) -> Bc7Out {
+    let rot = ((lo >> 6) & 3u64).to_u32()
+    let r0 = exp7(((lo >> 8) & 127u64).to_u32())
+    let r1 = exp7(((lo >> 15) & 127u64).to_u32())
+    let g0 = exp7(((lo >> 22) & 127u64).to_u32())
+    let g1 = exp7(((lo >> 29) & 127u64).to_u32())
+    let b0 = exp7(((lo >> 36) & 127u64).to_u32())
+    let b1 = exp7(((lo >> 43) & 127u64).to_u32())
+    let a0 = ((lo >> 50) & 255u64).to_u32()
+    let a1 = (((lo >> 58) | (hi << 6)) & 255u64).to_u32()
+    let pri_raw = hi >> 2
+    let pri = (pri_raw & 1u64) | ((pri_raw >> 1) << 2)
+    let sec_raw = hi >> 33
+    let sec = (sec_raw & 1u64) | ((sec_raw >> 1) << 2)
+    let wc_lo = w2_vec(pri.to_u32())
+    let wc_hi = w2_vec((pri >> 16).to_u32())
+    let wa_lo = w2_vec(sec.to_u32())
+    let wa_hi = w2_vec((sec >> 16).to_u32())
+    Bc7Out {
+        lo: lerp8_dual(r0, g0, b0, a0, r1, g1, b1, a1, wc_lo, wa_lo, rot),
+        hi: lerp8_dual(r0, g0, b0, a0, r1, g1, b1, a1, wc_hi, wa_hi, rot),
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn bc7_mode6(lo: u64, hi: u64) -> Bc7Out {
+    let p0 = ((lo >> 63) & 1u64).to_u32()
+    let p1 = (hi & 1u64).to_u32()
+    let r0 = (((lo >> 7) & 127u64).to_u32() << 1) | p0
+    let r1 = (((lo >> 14) & 127u64).to_u32() << 1) | p1
+    let g0 = (((lo >> 21) & 127u64).to_u32() << 1) | p0
+    let g1 = (((lo >> 28) & 127u64).to_u32() << 1) | p1
+    let b0 = (((lo >> 35) & 127u64).to_u32() << 1) | p0
+    let b1 = (((lo >> 42) & 127u64).to_u32() << 1) | p1
+    let a0 = (((lo >> 49) & 127u64).to_u32() << 1) | p0
+    let a1 = (((lo >> 56) & 127u64).to_u32() << 1) | p1
+    let n_rb = pair_n(r0, b0)
+    let d_rb = pair_d(r0, r1, b0, b1)
+    let n_ga = pair_n(g0, a0)
+    let d_ga = pair_d(g0, g1, a0, a1)
+    let idx = hi >> 1
+    Bc7Out {
+        lo: lerp8_rgba(n_rb, d_rb, n_ga, d_ga, w6_vec(idx.to_u32())),
+        hi: lerp8_rgba(n_rb, d_rb, n_ga, d_ga, w6_vec((idx >> 32).to_u32())),
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn bc7_mode7(lo: u64, hi: u64) -> Bc7Out {
+    let pk = BC7_PART2[(lo >> 8) & 63u64]
+    let sub16 = pk & 0xffffu32
+    let anc1 = (pk >> 16).to_u64()
+    let pb = ((hi >> 30) & 15u64).to_u32()
+    let p0 = pb & 1u32
+    let p1 = (pb >> 1) & 1u32
+    let p2 = (pb >> 2) & 1u32
+    let p3 = (pb >> 3) & 1u32
+    let r0 = exp6((((lo >> 14) & 31u64).to_u32() << 1) | p0)
+    let r1 = exp6((((lo >> 19) & 31u64).to_u32() << 1) | p1)
+    let r2 = exp6((((lo >> 24) & 31u64).to_u32() << 1) | p2)
+    let r3 = exp6((((lo >> 29) & 31u64).to_u32() << 1) | p3)
+    let g0 = exp6((((lo >> 34) & 31u64).to_u32() << 1) | p0)
+    let g1 = exp6((((lo >> 39) & 31u64).to_u32() << 1) | p1)
+    let g2 = exp6((((lo >> 44) & 31u64).to_u32() << 1) | p2)
+    let g3 = exp6((((lo >> 49) & 31u64).to_u32() << 1) | p3)
+    let b0 = exp6((((lo >> 54) & 31u64).to_u32() << 1) | p0)
+    let b1 = exp6((((lo >> 59) & 31u64).to_u32() << 1) | p1)
+    let b2 = exp6(((hi & 31u64).to_u32() << 1) | p2)
+    let b3 = exp6((((hi >> 5) & 31u64).to_u32() << 1) | p3)
+    let a0 = exp6((((hi >> 10) & 31u64).to_u32() << 1) | p0)
+    let a1 = exp6((((hi >> 15) & 31u64).to_u32() << 1) | p1)
+    let a2 = exp6((((hi >> 20) & 31u64).to_u32() << 1) | p2)
+    let a3 = exp6((((hi >> 25) & 31u64).to_u32() << 1) | p3)
+    let idx = align_p2_w2(hi >> 34, anc1)
+    emit_2sub(r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2, r3, g3, b3, a3, sub16, w2_vec(idx.to_u32()), w2_vec((idx >> 16).to_u32()))
+}
+
+/// Decodes `n = src.len() / 16` BC7 blocks into `dst` (64 RGBA8 bytes per block).
+/// Returns the number of valid blocks decoded; stops at the first reserved mode (`block[0] == 0x00`).
+/// Returns `0` immediately if `dst.len() < n * 64`.
+@c_fn("victory_blood_bc7_decode_blocks", signal_safe: true, trusted_abi: true) @overflow(wrap)
+pub fn victory_blood_bc7_decode_blocks(src: [u8], mut dst: [u8]) -> u64 {
+    let n = src.len() >> 4
+    let dst_blocks = dst.len() >> 6
+    if n == 0u64 || dst_blocks < n {
+        return 0u64
+    }
+    let src_end = n << 4
+    let dst_end = n << 6
+    let src_at: u64 = 0u64
+    let dst_at: u64 = 0u64
+    let b: u64 = 0u64
+    while src_at + 16u64 <= src_end && dst_at + 64u64 <= dst_end {
+        let blk = std.simd.u64x2.load(src, src_at)
+        let lo = std.simd.u64x2.lane(blk, 0)
+        let hi = std.simd.u64x2.lane(blk, 1)
+        let first = lo & 0xffu64
+        if first == 0u64 {
+            return b
+        }
+        let mode = first.trailing_zeros()
+        let out = if mode == 6u32 {
+            bc7_mode6(lo, hi)
+        } else if mode == 1u32 {
+            bc7_mode1(lo, hi)
+        } else if mode == 3u32 {
+            bc7_mode3(lo, hi)
+        } else if mode == 7u32 {
+            bc7_mode7(lo, hi)
+        } else if mode == 5u32 {
+            bc7_mode5(lo, hi)
+        } else if mode == 4u32 {
+            bc7_mode4(lo, hi)
+        } else if mode == 2u32 {
+            bc7_mode2(lo, hi)
+        } else {
+            bc7_mode0(lo, hi)
+        }
+        std.simd.u32x8.store(out.lo, mut dst, dst_at)
+        std.simd.u32x8.store(out.hi, mut dst, dst_at + 32u64)
+        src_at += 16u64
+        dst_at += 64u64
+        b += 1u64
+    }
+    n
+}
+
+extern service Bc7Syms {
+    @c_symbol("victory_blood_bc7_decode_blocks")
+    fn decode() -> std.ffi.CFn<fn([u8], mut [u8]) -> u64>
+}
+
+/// Roots the `@c_fn(..., signal_safe: true, trusted_abi: true)` symbol in the staticlib.
+@export("victory_blood_bc7_anchor")
+pub fn victory_blood_bc7_anchor() -> u64 needs { Bc7Syms } {
+    std.ffi.CFn.raw(Bc7Syms.decode())
+}
