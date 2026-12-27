@@ -1,7 +1,7 @@
 //! What a keyed switch changes in the archive: `CENSUS_OFF='VAR=0[;VAR=0]' CENSUS_ON='VAR=1[;...]' cargo nextest run -p
 //! victory-spirv-emit --lib switch_census --no-capture`, with `ARCHDIFF_STAGE`, `ARCHDIFF_HASH`, `ARCHDIFF_SHARD=i/n` (every
 //! n-th record), `CENSUS_OP=<part of a native instruction's name>` (only programs that hold one), `CENSUS_SEEDS` (default 2),
-//! `CENSUS_WAVE64=1` (no wave32 programs), `CENSUS_CODE=<from>..<to>` (bytes of native code: the few giants of a stage take
+//! `CENSUS_HASHES=<h1,h2>` (beginnings of hashes), `CENSUS_WAVE64=1` (no wave32 programs), `CENSUS_CODE=<from>..<to>` (bytes of native code: the few giants of a stage take
 //! most of its time), `CENSUS_DUMP=<dir>` (both modules of every program that changes, `<hash>.off.spv` and `.on.spv`),
 //! `CENSUS_SPV=<dir>` (compare the modules of those names there, as taken from a run's SPIR-V cache, in place of our own), `CENSUS_CONSOLE=0`
 //! (side against side only).
@@ -79,6 +79,9 @@ fn switch_census() {
     }
     if std::env::var_os("CENSUS_WAVE64").is_some() {
         programs.retain(|e| e.program.wave64);
+    }
+    if let Ok(only) = std::env::var("CENSUS_HASHES") {
+        programs.retain(|e| only.split(',').any(|h| e.hash.to_string().starts_with(h)));
     }
     let sizes = std::env::var("CENSUS_CODE").ok();
     if let Some((from, to)) = sizes.as_deref().and_then(|v| v.split_once("..")) {
