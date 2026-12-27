@@ -64,7 +64,7 @@ fn finish(
     if stage != Stage::Mesh {
         super::inline_expand::apply(&mut spirv);
     }
-    if super::lane_uniform::enabled() {
+    if super::lane_uniform::enabled() || super::wave_barrier_opt::enabled() {
         super::lane_batch::apply(&mut spirv);
     }
     super::reg_opt::apply(&mut spirv);
@@ -94,6 +94,7 @@ fn finish(
     }
     super::lane_ff1_reuse::apply(&mut spirv);
     super::lane_batch::apply(&mut spirv);
+    super::wave_barrier_opt::apply(stage, &mut spirv);
     super::guard_coalesce::apply_post_lane_batch(&mut spirv);
     super::flag_pack::apply(&mut spirv, protected);
     super::fn_mem_opt::apply_post_flag_pack(&mut spirv);

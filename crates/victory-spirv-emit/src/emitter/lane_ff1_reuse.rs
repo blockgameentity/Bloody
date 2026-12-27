@@ -94,6 +94,7 @@ pub(crate) fn enabled() -> bool {
             v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
         })
         || super::lane_auto::on("VICTORY_LANE_FF1_REUSE")
+        || super::wave_barrier_opt::enabled()
 }
 
 /// Applies `lane_ff1_reuse` in place when [`enabled`].

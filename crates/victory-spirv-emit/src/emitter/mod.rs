@@ -247,6 +247,7 @@ pub(crate) mod lane_batch;
 pub(crate) mod lane_auto;
 pub(crate) mod lane_ff1_reuse;
 mod lane_uniform;
+pub(crate) mod wave_barrier_opt;
 mod wave_reduce;
 mod wave_scan;
 mod unset_words;

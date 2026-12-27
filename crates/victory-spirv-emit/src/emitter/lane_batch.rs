@@ -40,6 +40,7 @@ const OP_ISUB: u32 = 130;
 const OP_IMUL: u32 = 132;
 const OP_SELECT: u32 = 169;
 const OP_IEQUAL: u32 = 170;
+const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
 const OP_BITWISE_OR: u32 = 197;
 const OP_BITWISE_XOR: u32 = 198;
 const OP_BITWISE_AND: u32 = 199;
@@ -832,10 +833,15 @@ fn find_exchanges(
         let Some(&idx_at) = local_pos.get(&idx_id) else { continue };
         let Some(&bank_at) = local_pos.get(&bank_id) else { continue };
         let bank_i = &blk[bank_at];
-        if bank_i.op != OP_IMUL
-            || bank_i.ops.len() != 4
-            || !ctx.is_const(bank_i.ops[3], ctx.wave_bank_size)
-        {
+        let is_bank_mul = bank_i.op == OP_IMUL
+            && bank_i.ops.len() == 4
+            && ctx.is_const(bank_i.ops[3], ctx.wave_bank_size);
+        let is_bank_shl = super::wave_barrier_opt::enabled()
+            && bank_i.op == OP_SHIFT_LEFT_LOGICAL
+            && bank_i.ops.len() == 4
+            && ctx.wave_bank_size.is_power_of_two()
+            && ctx.is_const(bank_i.ops[3], ctx.wave_bank_size.trailing_zeros());
+        if !is_bank_mul && !is_bank_shl {
             continue;
         }
         let parity_id = bank_i.ops[2];
@@ -941,7 +947,7 @@ fn match_reduce_combine(
     if !matches!(e1.read_kind, ReadKind::UpperHalf) || !matches!(e2.read_kind, ReadKind::Lane0) {
         return None;
     }
-    if !e1.subgroup_uniform {
+    if !e1.subgroup_uniform && !super::wave_barrier_opt::enabled() {
         return None;
     }
     let mut local_def: HashMap<u32, usize> = HashMap::default();
@@ -1039,7 +1045,8 @@ fn match_reduce_combine(
         if let Some(sf) = sub_float_id
             && pure_args(inst).contains(&sf)
         {
-            need_low_cast = Some((blk[local_def[&sf]].ops[0], sf));
+            let sf_at = *local_def.get(&sf)?;
+            need_low_cast = Some((blk[sf_at].ops[0], sf));
         }
         tmpl.push(inst.clone());
     }
@@ -1930,6 +1937,87 @@ mod tests {
         insts.push(i(OP_FUNCTION_END, vec![]));
         let spv = encode_module([victory_spirv::MAGIC, victory_spirv::VERSION, 0, id, 0], &insts, id);
         let (_out, stats) = run(&spv).expect("should fold 2 barriers -> 1");
+        assert_eq!(stats.barriers_before, 2);
+        assert_eq!(stats.barriers_after, 1);
+        assert_eq!(stats.folded_bcasts, 1);
+    }
+
+    #[test]
+    fn accepts_shift_left_bank_under_wave_barrier_opt() {
+        let mut insts = base_header_and_types();
+        insts.push(i(OP_CONSTANT, vec![3, 32, 6])); // shift amount for bank size 64
+        insts.push(i(OP_FUNCTION, vec![1, 40, 0, 6]));
+        insts.push(i(OP_LABEL, vec![41]));
+        insts.push(i(OP_VARIABLE, vec![11, 42, SC_FUNCTION]));
+        insts.push(i(OP_STORE, vec![42, 20]));
+        insts.push(i(OP_LOAD, vec![3, 43, 42]));
+        insts.push(i(OP_GROUP_IADD, vec![3, 50, 23, 0, 21]));
+        insts.push(i(OP_LOAD, vec![3, 51, 30]));
+        insts.push(i(OP_BITWISE_AND, vec![3, 52, 51, 27])); // base
+        insts.push(i(OP_IADD, vec![3, 53, 52, 24])); // base + 32
+        // Exchange 1 with OpShiftLeftLogical instead of OpIMul.
+        insts.push(i(OP_LOAD, vec![3, 100, 30]));
+        insts.push(i(OP_IADD, vec![3, 101, 43, 21]));
+        insts.push(i(OP_BITWISE_AND, vec![3, 102, 43, 21]));
+        insts.push(i(OP_SHIFT_LEFT_LOGICAL, vec![3, 103, 102, 32]));
+        insts.push(i(OP_IADD, vec![3, 104, 103, 100]));
+        insts.push(i(OP_ACCESS_CHAIN, vec![9, 105, 31, 104]));
+        insts.push(i(OP_STORE, vec![105, 50]));
+        insts.push(i(OP_CONTROL_BARRIER, vec![22, 22, 28]));
+        insts.push(i(OP_IADD, vec![3, 106, 103, 53]));
+        insts.push(i(OP_ACCESS_CHAIN, vec![9, 107, 31, 106]));
+        insts.push(i(OP_LOAD, vec![3, 108, 107]));
+        // Combine + Exchange 2 (broadcast lane 0) with OpShiftLeftLogical.
+        insts.push(i(OP_IADD, vec![3, 60, 108, 50]));
+        insts.push(i(OP_LOAD, vec![3, 61, 30]));
+        insts.push(i(OP_BITWISE_AND, vec![3, 62, 61, 27])); // base (lane 0)
+        insts.push(i(OP_LOAD, vec![3, 110, 30]));
+        insts.push(i(OP_IADD, vec![3, 111, 101, 21]));
+        insts.push(i(OP_STORE, vec![42, 111]));
+        insts.push(i(OP_BITWISE_AND, vec![3, 112, 101, 21]));
+        insts.push(i(OP_SHIFT_LEFT_LOGICAL, vec![3, 113, 112, 32]));
+        insts.push(i(OP_IADD, vec![3, 114, 113, 110]));
+        insts.push(i(OP_ACCESS_CHAIN, vec![9, 115, 31, 114]));
+        insts.push(i(OP_STORE, vec![115, 60]));
+        insts.push(i(OP_CONTROL_BARRIER, vec![22, 22, 28]));
+        insts.push(i(OP_IADD, vec![3, 116, 113, 62]));
+        insts.push(i(OP_ACCESS_CHAIN, vec![9, 117, 31, 116]));
+        insts.push(i(OP_LOAD, vec![3, 118, 117]));
+        insts.push(i(253, vec![]));
+        insts.push(i(OP_FUNCTION_END, vec![]));
+        let spv = encode_module([victory_spirv::MAGIC, victory_spirv::VERSION, 0, 120, 0], &insts, 120);
+        assert!(super::super::wave_barrier_opt::with_test_mode(false, || run(&spv)).is_none());
+        let (_out, stats) = super::super::wave_barrier_opt::with_test_mode(true, || run(&spv))
+            .expect("shift-left banks should fold under wave_barrier_opt");
+        assert_eq!(stats.barriers_before, 2);
+        assert_eq!(stats.barriers_after, 1);
+        assert_eq!(stats.folded_bcasts, 1);
+    }
+
+    #[test]
+    fn folds_non_uniform_reduce_broadcast_under_wave_barrier_opt() {
+        let mut insts = base_header_and_types();
+        insts.push(i(OP_FUNCTION, vec![1, 40, 0, 6]));
+        insts.push(i(OP_LABEL, vec![41]));
+        insts.push(i(OP_VARIABLE, vec![11, 42, SC_FUNCTION]));
+        insts.push(i(OP_STORE, vec![42, 20]));
+        insts.push(i(OP_LOAD, vec![3, 43, 42]));
+        // Non-uniform value (loaded LocalInvocationIndex, not a subgroup reduction).
+        insts.push(i(OP_LOAD, vec![3, 50, 30]));
+        insts.push(i(OP_BITWISE_AND, vec![3, 52, 50, 27])); // base
+        insts.push(i(OP_IADD, vec![3, 53, 52, 24])); // base + 32
+        let mut id = 100;
+        let (p1, high_res) = push_exchange(&mut insts, &mut id, 43, 50, 53, false);
+        insts.push(i(OP_IADD, vec![3, 60, high_res, 50]));
+        insts.push(i(OP_LOAD, vec![3, 61, 30]));
+        insts.push(i(OP_BITWISE_AND, vec![3, 62, 61, 27])); // base (lane 0)
+        let (_p2, _bcast_res) = push_exchange(&mut insts, &mut id, p1, 60, 62, true);
+        insts.push(i(253, vec![]));
+        insts.push(i(OP_FUNCTION_END, vec![]));
+        let spv = encode_module([victory_spirv::MAGIC, victory_spirv::VERSION, 0, id, 0], &insts, id);
+        assert!(super::super::wave_barrier_opt::with_test_mode(false, || run(&spv)).is_none());
+        let (_out, stats) = super::super::wave_barrier_opt::with_test_mode(true, || run(&spv))
+            .expect("Rule 2 should fold even non-uniform dual-half broadcast");
         assert_eq!(stats.barriers_before, 2);
         assert_eq!(stats.barriers_after, 1);
         assert_eq!(stats.folded_bcasts, 1);

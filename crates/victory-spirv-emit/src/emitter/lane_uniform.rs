@@ -47,6 +47,7 @@ const MAX_EXPR_DEPTH: u32 = 16;
 pub(crate) fn enabled() -> bool {
     std::env::var_os("VICTORY_LANE_UNIFORM").is_some_and(|v| v == "1")
         || super::lane_auto::on("VICTORY_LANE_UNIFORM")
+        || super::wave_barrier_opt::enabled()
 }
 
 /// Associative-commutative binary operation accepted in a 32-lane reduction tree.
