@@ -9,10 +9,13 @@
 //! small ones that move unsealed by themselves. The rest (nobody looks at their lists, or their seal broke twice) moves alone, as before.
 //!
 //! **Bounds** (w407: one batch held the title for 500 ms). A batch has at most the switch's number of members and [`BYTES`], or what the copies so far say
-//! takes [`COPY_AIM`]; past [`COPY_MOST`] of copying the rest waits for the next batch (`Why::Later`). It takes no further member once its preparation took [`PREPARE`].
-//! It starts in a calm moment (`calm.rs`), and between two batches the title has [`GAP`] to itself. A submission waits at most [`SHARED_HOLD`] for a
+//! takes [`Pace::aim`]; past [`Pace::most`] of copying the rest waits for the next batch (`Why::Later`). It takes no further member once its preparation took [`PREPARE`].
+//! It starts in a calm moment (`calm.rs`), and between two batches the title has [`GAP`] to itself. A submission waits at most [`Pace::hold`] for a
 //! batch, `seal::HOLD` for a batch of one; then the whole batch gives up with nothing moved, its members stay candidates, and the next one is half as large; each that goes
 //! through doubles them again. While one batch moves, the lists of the ranges behind it go on being looked at ([`keep_looked`]). A batch of one that breaks counts against the range (`wide::broke`), so this ends after a few tries. The budget is asked for each member, and counts those before it.
+//!
+//! **A long queue goes in long batches** ([`Pace`]). Until the last range has moved the GPU runs at a third of its speed, so many short holds cost more than a few long ones: w411
+//! moved ~370 MB in 2 s and held submissions 0.54 s in all (125 ms at most), w421 the same in 10 s at 80-90 ms of GPU a frame, 1.25 s of holds.
 //!
 //! **Few and small ones are gathered**: under [`FEW`] ranges, none of them large, wait up to [`GATHER`] for company, as every batch costs the GPU a drain
 //! (w407: 13 of the first 17 batches had one to eight members).
@@ -35,14 +38,30 @@ use super::{calm, gpu_wait, is_medium_len, is_small_len, making, notes, seal, ve
 const BYTES: u64 = 64 << 20;
 /// The pages of the first member stay trapped while the others are prepared.
 const PREPARE: Duration = Duration::from_millis(100);
-/// What the copy of a batch should take, by the rate of those before it, and what it may.
-/// w419: 12 and 25 ms (460 MB/s) cut the 600 MB of the start into 83 batches, and the GPU ran at 60-90 ms a frame for 15 s instead of 5.
-const COPY_AIM: Duration = Duration::from_millis(40);
-const COPY_MOST: Duration = Duration::from_millis(60);
+
+/// What the copy of a batch should take, by the rate of those before it, what it may, and the longest a submission waits for a batch of several.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pace {
+    aim: Duration,
+    most: Duration,
+    hold: Duration,
+}
+
+/// A few ranges in the middle of a scene: a hitch is what one sees of it.
+const SHORT: Pace = Pace { aim: Duration::from_millis(40), most: Duration::from_millis(60), hold: Duration::from_millis(150) };
+/// The start of a scene. w419: 12 and 25 ms (460 MB/s) cut 600 MB into 83 batches, w421: 40 and 60 ms into 66, and the GPU ran at 60-90 ms a frame for 15 and 10 s instead of 5.
+const LONG: Pace = Pace { aim: Duration::from_millis(130), most: Duration::from_millis(180), hold: seal::HOLD };
+/// From this many bytes still to move.
+const LONG_FROM: u64 = 48 << 20;
+
+impl Pace {
+    fn of(left: u64) -> Pace {
+        if left >= LONG_FROM { LONG } else { SHORT }
+    }
+}
+
 /// The least a batch may hold whatever the rate.
 const BYTES_LEAST: u64 = 2 << 20;
-/// The longest a submission waits for a batch of several.
-const SHARED_HOLD: Duration = Duration::from_millis(150);
 /// Between two batches of a tick.
 const GAP: Duration = Duration::from_millis(10);
 /// Fewer ranges than this wait [`GATHER`] for others.
@@ -88,9 +107,9 @@ struct Bounds {
 }
 
 impl Bounds {
-    fn halved(members: usize, times: u32, (bytes, us): (u64, u64)) -> Bounds {
+    fn halved(members: usize, times: u32, aim: Duration, (bytes, us): (u64, u64)) -> Bounds {
         // Under a few MiB the calls are timed, not the bytes.
-        let by_rate = if bytes < BYTES_LEAST { BYTES } else { (u128::from(bytes) * COPY_AIM.as_micros() / u128::from(us.max(1))) as u64 };
+        let by_rate = if bytes < BYTES_LEAST { BYTES } else { (u128::from(bytes) * aim.as_micros() / u128::from(us.max(1))) as u64 };
         Bounds { members: (members >> times).max(1), bytes: by_rate.clamp(BYTES_LEAST, BYTES) >> times }
     }
 
@@ -166,11 +185,16 @@ fn alone(r: Range) {
     drop(held);
 }
 
+/// The short ones first. w421: 8 s of ranges of 37 to 4 MB, the longest first, left the GPU at 80-90 ms a frame; `19f092b5` went from 23 ms a dispatch to 0.1 when those
+/// of 2 to 4 MB had their turn (its ray lists have 3.7 MB). All ranges up to 4 MB are ~70 MB of the 600.
+fn in_turn(shared: &mut [Range]) {
+    shared.sort_by_key(|r| (r.1, r.0));
+}
+
 /// The ripe ranges of this tick.
 pub(super) fn take(ripe: Vec<Range>) {
     let (mut shared, single): (Vec<Range>, Vec<Range>) = ripe.into_iter().partition(|r| members() > 0 && may_share(*r));
-    // The long ones first: they are what the slow kernels write.
-    shared.sort_by_key(|r| (std::cmp::Reverse(r.1), r.0));
+    in_turn(&mut shared);
     let large = shared.iter().any(|r| large_move::watches(r.1) || crate::phys::vram_tiles::written::ring::fast_track(r.0, r.1));
     if waits_for_more(&mut FEW_SINCE.lock(), shared.len(), large, Instant::now()) {
         GATHERED.fetch_add(shared.len() as u64, Relaxed);
@@ -186,7 +210,8 @@ pub(super) fn take(ripe: Vec<Range>) {
             rest.drain(..).for_each(again);
             break;
         }
-        together(&mut rest, &mut waiting, Bounds::halved(members(), HALVED.load(Relaxed), making::copied()));
+        let pace = Pace::of(rest.iter().chain(&waiting).map(|r| r.1).sum());
+        together(&mut rest, &mut waiting, pace, Bounds::halved(members(), HALVED.load(Relaxed), pace.aim, making::copied()));
         keep_looked(rest.iter().chain(&waiting));
     }
     single.into_iter().for_each(alone);
@@ -227,7 +252,7 @@ fn again((start, len, wide): Range) {
 }
 
 /// One batch off the front of `rest`; `waiting` gets the ranges that wait for the next tick.
-fn together(rest: &mut VecDeque<Range>, waiting: &mut Vec<Range>, most: Bounds) {
+fn together(rest: &mut VecDeque<Range>, waiting: &mut Vec<Range>, pace: Pace, most: Bounds) {
     let began = Instant::now();
     // Dropped together at the end: the first one dropped says that no move is under way.
     let mut held = Vec::new();
@@ -257,7 +282,7 @@ fn together(rest: &mut VecDeque<Range>, waiting: &mut Vec<Range>, most: Bounds) 
     }
     if !members.is_empty() {
         let began = Instant::now();
-        let done = making::settle(&members, true, if members.len() > 1 { SHARED_HOLD } else { seal::HOLD }, COPY_MOST, gpu_wait::idle_ungated);
+        let done = making::settle(&members, true, if members.len() > 1 { pace.hold } else { seal::HOLD }, pace.most, gpu_wait::idle_ungated);
         LONGEST_US.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
         MOVES.fetch_add(1, Relaxed);
         MOST.fetch_max(members.len() as u64, Relaxed);
