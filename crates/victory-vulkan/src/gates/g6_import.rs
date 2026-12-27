@@ -31,10 +31,10 @@ fn handle_type() -> vk::ExternalMemoryHandleTypeFlags {
 }
 
 /// What one import cost and left behind.
-struct Imported {
+pub(super) struct Imported {
     memory: vk::DeviceMemory,
-    buffer: vk::Buffer,
-    address: u64,
+    pub(super) buffer: vk::Buffer,
+    pub(super) address: u64,
     /// `vkAllocateMemory` with the host pointer.
     alloc: Duration,
     /// Buffer, bind and device address.
@@ -43,7 +43,7 @@ struct Imported {
 
 impl Gate {
     /// Imports `size` bytes at `at` as one buffer with a device address.
-    fn import_host(&self, at: *mut u8, size: u64) -> Result<Imported, String> {
+    pub(super) fn import_host(&self, at: *mut u8, size: u64) -> Result<Imported, String> {
         let host = ash::ext::external_memory_host::Device::load(&self.instance, &self.device);
         let mut props = vk::MemoryHostPointerPropertiesEXT::default();
         // SAFETY: `at` is a live mapping the caller owns; the raw entry point
@@ -89,7 +89,9 @@ impl Gate {
         let mut external =
             vk::ExternalMemoryBufferCreateInfo::default().handle_types(handle_type());
         let mut info = vk::BufferCreateInfo::default().size(size).usage(
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                | vk::BufferUsageFlags::TRANSFER_SRC,
         );
         info.p_next = std::ptr::from_mut(&mut external).cast();
         // SAFETY: a valid create info on a live device; `memory` is the import.
@@ -108,7 +110,7 @@ impl Gate {
         })
     }
 
-    fn drop_import(&self, i: &Imported) {
+    pub(super) fn drop_import(&self, i: &Imported) {
         // SAFETY: the GPU is idle (every use waited).
         unsafe {
             self.device.destroy_buffer(i.buffer, None);
@@ -118,7 +120,7 @@ impl Gate {
 }
 
 /// The adapter's limits that an import must respect.
-fn limits(g: &Gate) -> (u64, u64) {
+pub(super) fn limits(g: &Gate) -> (u64, u64) {
     let mut host_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
     let mut v11 = vk::PhysicalDeviceVulkan11Properties::default();
     let mut tail: *mut std::ffi::c_void = std::ptr::null_mut();
