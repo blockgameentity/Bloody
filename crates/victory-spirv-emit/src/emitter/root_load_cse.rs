@@ -31,9 +31,8 @@ use victory_spirv::ops::Op;
 
 use super::guard_spv::{
     FnCfg, Inst, OP_CONSTANT, OP_COPY_OBJECT, OP_DECORATE, OP_DECORATE_ID, OP_DECORATE_STRING,
-    OP_FUNCTION, OP_FUNCTION_END, OP_MEMBER_NAME, OP_NAME, build_cfg, def_id, encode,
-    find_functions, is_id_annotation, lca, merge_insert_pos, ops_of, rewrite_values, to_bytes,
-    to_words,
+    OP_FUNCTION, OP_FUNCTION_END, build_cfg, def_id, encode, find_functions, is_id_annotation,
+    lca, merge_insert_pos, ops_of, rewrite_values, to_bytes, to_words,
 };
 
 const OP_TYPE_INT: u32 = Op::TypeInt as u32;
@@ -187,72 +186,53 @@ fn scan_module(w: &[u32], insts: &[Inst]) -> Option<Meta> {
     }
 
     // Whole-module escape/write check: disqualify any variable whose base or derived
-    // pointer is used outside read-only chains, loads, copies, entry points, or annotations.
+    // pointer is used outside read-only chains, loads, copies, or array-length queries.
     let mut derived: HashMap<u32, u32> = meta.ro_vars.iter().map(|&v| (v, v)).collect();
     let mut disqualified = HashSet::new();
+    let mut in_fn = false;
+    let mark = |ids: &[u32], derived: &HashMap<u32, u32>, dq: &mut HashSet<u32>| {
+        for &id in ids {
+            if let Some(&root) = derived.get(&id) {
+                dq.insert(root);
+            }
+        }
+    };
     for &i in insts {
         let o = ops_of(w, i);
-        let safe_op = matches!(
-            i.op,
-            OP_ENTRY_POINT
-                | OP_NAME
-                | OP_MEMBER_NAME
-                | OP_DECORATE
-                | OP_DECORATE_ID
-                | OP_DECORATE_STRING
-                | OP_ARRAY_LENGTH
-        );
-        if safe_op {
+        if i.op == OP_FUNCTION { in_fn = true; continue; }
+        if i.op == OP_FUNCTION_END { in_fn = false; continue; }
+        if !in_fn {
+            if i.op == OP_VARIABLE { mark(o.get(3..).unwrap_or(&[]), &derived, &mut disqualified); }
             continue;
         }
         match i.op {
-            OP_VARIABLE => {
-                // Only an initializer operand (o[3..]) is a use; o[1] is the variable's own definition.
-                for &id in o.get(3..).unwrap_or(&[]) {
-                    if let Some(&root) = derived.get(&id) {
-                        disqualified.insert(root);
-                    }
-                }
-            }
+            OP_ARRAY_LENGTH => {}
+            OP_VARIABLE => mark(o.get(3..).unwrap_or(&[]), &derived, &mut disqualified),
             OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN if o.len() >= 3 => {
                 if let Some(&root) = derived.get(&o[2]) {
-                    if o[3..].iter().any(|id| derived.contains_key(id)) {
-                        disqualified.insert(root);
-                    } else {
-                        derived.insert(o[1], root);
-                    }
+                    if o[3..].iter().any(|id| derived.contains_key(id)) { disqualified.insert(root); }
+                    else { derived.insert(o[1], root); }
                 } else {
-                    for &id in &o[3..] {
-                        if let Some(&root) = derived.get(&id) {
-                            disqualified.insert(root);
-                        }
-                    }
+                    mark(&o[3..], &derived, &mut disqualified);
                 }
             }
             OP_COPY_OBJECT if o.len() == 3 => {
-                if let Some(&root) = derived.get(&o[2]) {
-                    derived.insert(o[1], root);
-                }
+                if let Some(&root) = derived.get(&o[2]) { derived.insert(o[1], root); }
             }
             OP_LOAD if o.len() >= 3 => {
                 if let Some(&root) = derived.get(&o[2]) {
-                    if !plain(&o[3..]) {
-                        disqualified.insert(root);
-                    }
+                    if !plain(&o[3..]) { disqualified.insert(root); }
                 } else {
-                    for &id in &o[3..] {
-                        if let Some(&root) = derived.get(&id) {
-                            disqualified.insert(root);
-                        }
-                    }
+                    mark(&o[3..], &derived, &mut disqualified);
                 }
             }
             _ => {
-                for &id in o {
-                    if let Some(&root) = derived.get(&id) {
-                        disqualified.insert(root);
-                    }
-                }
+                let mut scratch = o.to_vec();
+                let known = rewrite_values(i.op, &mut scratch, |id| {
+                    if let Some(&root) = derived.get(&id) { disqualified.insert(root); }
+                    id
+                });
+                if !known { mark(o, &derived, &mut disqualified); }
             }
         }
     }
