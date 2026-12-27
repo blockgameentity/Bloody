@@ -274,26 +274,6 @@ impl super::sim::mem::Hooks for Footprint {
     }
 }
 
-/// The module without its heap handle loads: the interpreter has no untyped chains,
-/// and no image instruction it runs reads a handle.
-fn without_heap_handles(spirv: &[u8]) -> Vec<u8> {
-    let words: Vec<u32> = spirv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let mut out = words[..5].to_vec();
-    let mut chains = std::collections::HashSet::new();
-    let mut at = 5;
-    while at < words.len() {
-        let inst = &words[at..at + (words[at] >> 16) as usize];
-        at += inst.len();
-        let op = inst[0] & 0xffff;
-        if op == Op::UntypedAccessChainKHR as u32 {
-            chains.insert(inst[2]);
-        } else if !(op == Op::Load as u32 && chains.contains(&inst[3])) {
-            out.extend_from_slice(inst);
-        }
-    }
-    out.iter().flat_map(|w| w.to_le_bytes()).collect()
-}
-
 /// Translates under the switches (validated) and runs one lookup over `texels`.
 fn compared(literal: bool, sampler_state: bool, dref: f32, uv: [f32; 2], texels: [f32; 4]) -> f32 {
     // SAFETY: nextest runs one test per process.
@@ -309,8 +289,8 @@ fn compared(literal: bool, sampler_state: bool, dref: f32, uv: [f32; 2], texels:
     assert_eq!(count(&spirv, Op::ImageGather), 1);
     assert_eq!(count(&spirv, Op::ImageSampleExplicitLod), 0, "no filtered depth");
     let mut host = Footprint { texels, reads: 0 };
-    let out = super::sim::run_hooked(&without_heap_handles(&spirv), &[], &mut host);
-    assert_eq!(host.reads % 4, 0);
+    let out = super::sim::run_hooked(&spirv, &[], &mut host);
+    assert_eq!(host.reads, 4);
     let var = registers.iter().find(|(reg, _)| *reg == victory_shader::ir::Reg::V(8)).expect("result").1;
     f32::from_bits(out.vars[&var].bits().expect("a word"))
 }

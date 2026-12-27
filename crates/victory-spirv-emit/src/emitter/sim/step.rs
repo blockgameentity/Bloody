@@ -365,6 +365,13 @@ pub(crate) fn step(p: &Prep, inv: &mut Inv, shared: &mut HashMap<u32, Val>, hook
         }
         5295 => inv.mesh = Some((inv.get(o[0]).u(), inv.get(o[1]).u())),
         219 | 246 | 247 | 71 | 72 | 5 | 6 | 225 | 5364 | 5365 => {}
+        // OpUntypedAccessChainKHR into a resource or sampler heap. The slot
+        // becomes the opaque handle below. Buffer contents need a separate
+        // access chain and are deliberately outside this case.
+        4419 if o.len() == 5 && p.class.get(&o[3]) == Some(&0) => {
+            let index = inv.get(o[4]).u();
+            inv.vals.insert(o[1], Val::Ptr(o[3], vec![index as usize]));
+        }
         // An image or sampler handle, and what images answer: zero.
         61 if matches!(inv.get(o[2]), Val::Ptr(v, _) if p.class.get(&v) == Some(&0)) => {
             // An image is its slot in the descriptor array.

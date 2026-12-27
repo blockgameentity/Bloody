@@ -166,7 +166,7 @@ pub(crate) fn prepare<'m>(module: &'m [u8], hooks: &mut dyn Hooks) -> Prep<'m> {
             }
             // Images and samplers (`UniformConstant`): an opaque handle; image
             // instructions answer zero (`step.rs`).
-            59 if body.is_none() && o[2] == 0 => {
+            59 | 4418 if body.is_none() && o[2] == 0 => {
                 vals.insert(o[1], Val::Ptr(o[1], vec![]));
                 vars.insert(o[1], Val::Int(0));
                 class.insert(o[1], 0);
