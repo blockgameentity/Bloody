@@ -378,3 +378,74 @@ fn bench_tell_latency() {
         );
     }
 }
+
+#[test]
+fn should_wake_push_skips_only_when_waiting_need_blocks_the_new_due() {
+    use super::engine::should_wake_push;
+    // FIFO never needs a push wake while waiting on an older head.
+    assert!(!should_wake_push(false, [10, 0], &due(1, 1, 1, 0)));
+    assert!(!should_wake_push(false, [10, 5], &due(1, 1, 0, 0)));
+    // OOO: already complete or strictly earlier on every waited-on lane wakes.
+    assert!(should_wake_push(true, [10, 0], &due(1, 1, 0, 0)));
+    assert!(should_wake_push(true, [10, 0], &due(1, 1, 9, 0)));
+    assert!(should_wake_push(true, [10, 0], &due(1, 1, 0, 5)));
+    assert!(should_wake_push(true, [10, 5], &due(1, 1, 9, 4)));
+    // OOO: blocked by any waited-on lane skips the wake.
+    assert!(!should_wake_push(true, [10, 0], &due(1, 1, 10, 0)));
+    assert!(!should_wake_push(true, [10, 0], &due(1, 1, 12, 50)));
+    assert!(!should_wake_push(true, [10, 5], &due(1, 1, 1, 5)));
+    assert!(!should_wake_push(true, [10, 5], &due(1, 1, 10, 2)));
+}
+
+#[test]
+fn smart_wake_skips_redundant_push_wakes_and_still_wakes_earlier_dues() {
+    let gpu = SimGpu::new();
+    let told: Told = Arc::default();
+    let early: Arc<Mutex<Vec<(usize, u64)>>> = Arc::default();
+    let tell = {
+        let (told, early, gpu) = (Arc::clone(&told), Arc::clone(&early), Arc::clone(&gpu));
+        Box::new(move |d: Due| {
+            let done = gpu.s.lock().done;
+            if done[0] < d.graphics || done[1] < d.compute {
+                early.lock().push((d.fence, d.value));
+            }
+            told.lock().push((d.fence, d.value, Instant::now()));
+        })
+    };
+    let engine: &'static Engine<Arc<SimGpu>> = Box::leak(Box::new(Engine::with_smart_wake(Arc::clone(&gpu), true, true, tell)));
+    std::thread::spawn(move || engine.run());
+    let wait_waiting = || {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !engine.is_waiting() && Instant::now() < until {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        assert!(engine.is_waiting(), "worker never entered wait_any");
+    };
+    // Park the worker waiting for graphics=10.
+    engine.push(due(1, 1, 10, 0));
+    wait_waiting();
+    // Pushes at >=10 must skip waking the worker.
+    engine.push(due(2, 1, 10, 0));
+    engine.push(due(3, 1, 15, 3));
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(engine.timing.wakes_skipped.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+    assert_eq!(engine.timing.wakes_push.load(std::sync::atomic::Ordering::Relaxed), 0);
+    // An earlier due (graphics=4) wakes immediately and is told once graphics hits 4.
+    engine.push(due(4, 1, 4, 0));
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(engine.timing.wakes_push.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+    gpu.advance(0, 4);
+    let until = Instant::now() + Duration::from_secs(2);
+    while told.lock().len() < 1 {
+        assert!(Instant::now() < until, "earlier due was not told promptly");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert_eq!(told.lock()[0].0, 4);
+    gpu.advance(0, 15);
+    gpu.advance(1, 3);
+    while told.lock().len() < 4 {
+        assert!(Instant::now() < until, "remaining dues were not told");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    assert!(early.lock().is_empty());
+}

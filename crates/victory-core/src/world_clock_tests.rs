@@ -199,3 +199,27 @@ fn a_present_waits_for_the_sound_of_the_frame_before_it() {
         assert!(began.elapsed() >= Duration::from_millis(15), "{:?}", began.elapsed());
     });
 }
+
+#[test]
+fn wait_sound_condvar_wakes_and_times_out() {
+    let due = AtomicU64::new(5);
+    let lock = parking_lot::Mutex::new(());
+    let cv = parking_lot::Condvar::new();
+    let waiters = AtomicUsize::new(0);
+    assert!(!wait_sound_with(&due, 7, Duration::from_millis(5), Some((&lock, &cv, &waiters))));
+    assert_eq!(waiters.load(Acquire), 0);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(15));
+            due.store(8, SeqCst);
+            if waiters.load(SeqCst) > 0 {
+                let _g = lock.lock();
+                cv.notify_all();
+            }
+        });
+        let began = Instant::now();
+        assert!(wait_sound_with(&due, 7, Duration::from_secs(5), Some((&lock, &cv, &waiters))));
+        assert!(began.elapsed() >= Duration::from_millis(10) && began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+    });
+    assert_eq!(waiters.load(Acquire), 0);
+}

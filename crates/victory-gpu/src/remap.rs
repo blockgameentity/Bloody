@@ -38,6 +38,14 @@ pub(crate) use free_thread::fields as free_fields;
 /// copy submissions before `ExecuteCommandLists`, so keep a 512-submission margin.
 pub(crate) const MARGIN: u64 = 512;
 
+/// Effective retire margin: [`MARGIN`] by default, scaled to `32 * depth` when `VICTORY_RING_DEEP`
+/// raises the ring depth above 16.
+#[inline]
+fn margin() -> u64 {
+    static M: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *M.get_or_init(|| MARGIN.max(32 * crate::overlap::policy().depth as u64))
+}
+
 /// The last timeline value the primary graphics queue issued ([`note_issued`]).
 static ISSUED: AtomicU64 = AtomicU64::new(0);
 
@@ -292,7 +300,7 @@ pub(crate) fn retire(thing: Box<dyn Send>) {
 }
 
 fn push(thing: Deferred, bytes: u64) {
-    let due_gfx = ISSUED.load(Relaxed) + MARGIN;
+    let due_gfx = ISSUED.load(Relaxed) + margin();
     let due_compute = COMPUTE_ISSUED.load(Relaxed);
     let mut retired = RETIRED.lock();
     let gate = crate::record::xqueue::gate();
@@ -406,7 +414,7 @@ fn take_due(graphics_done: u64, compute_done: u64, published: bool) -> Vec<Entry
         for e in retired.iter_mut() {
             if e.gate != 0 && crate::record::xqueue::passed(e.gate) {
                 e.gate = 0;
-                e.due_gfx = e.due_gfx.max(issued_gfx + MARGIN);
+                e.due_gfx = e.due_gfx.max(issued_gfx + margin());
                 e.due_compute = e.due_compute.max(issued_compute);
             }
             any_due |= is_due(e) && (published || !matches!(e.thing, Deferred::Unlisted(_)));

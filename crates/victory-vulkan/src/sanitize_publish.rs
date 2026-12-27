@@ -35,8 +35,33 @@ use victory_shader::guard_flat;
 
 use crate::sanitize::TABLE_BYTES;
 
-/// Table slots kept in rotation.
+/// Table slots kept in rotation by default (sized for `ring depth 16`).
 pub const GENERATIONS: usize = 128;
+
+/// `VICTORY_RING_DEEP` (default off): raises the allowed ring-depth cap from 16 to `32` (`=1|on|true`)
+/// or an explicit `16..=64` value, scaling guard-table generations and retire margin to match.
+pub fn ring_deep_cap(val: Option<&str>) -> usize {
+    match val.map(str::trim) {
+        None | Some("" | "0" | "off" | "false") => 16,
+        Some("1" | "on" | "true") => 32,
+        Some(other) => other.parse::<usize>().unwrap_or(16).clamp(16, 64),
+    }
+}
+
+/// Guard-table generations needed for ring-depth cap `cap` (`8 * cap`, at least [`GENERATIONS`]).
+pub fn generations_for_cap(cap: usize) -> usize {
+    GENERATIONS.max(8usize.saturating_mul(cap))
+}
+
+/// Guard-table generations requested by `VICTORY_RING_DEEP` in this process.
+pub fn requested_generations() -> usize {
+    generations_for_cap(ring_deep_cap(std::env::var("VICTORY_RING_DEEP").ok().as_deref()))
+}
+
+/// Bytes of the whole heap the publisher needs for `generations` table slots.
+pub const fn heap_bytes_for(generations: usize) -> usize {
+    SLOTS_AT + generations * SLOT_BYTES
+}
 
 /// Bytes of the header.
 pub const HEADER_BYTES: usize = 256;
@@ -53,8 +78,8 @@ pub const SLOT_BYTES: usize = TABLE_BYTES.next_multiple_of(256);
 /// Where the first slot is: after the flat table, which has to be near the header.
 pub const SLOTS_AT: usize = guard_flat::AT + guard_flat::PAGES * 4;
 
-/// Bytes of the whole heap the publisher needs.
-pub const HEAP_BYTES: usize = SLOTS_AT + GENERATIONS * SLOT_BYTES;
+/// Bytes of the whole heap the publisher needs by default.
+pub const HEAP_BYTES: usize = heap_bytes_for(GENERATIONS);
 
 const _: () = assert!(HEADER_BYTES <= guard_flat::ZEROS_AT && SLOTS_AT.is_multiple_of(256));
 
@@ -88,6 +113,7 @@ pub struct Publisher {
     mapped: usize,
     address: u64,
     published: u64,
+    generations: usize,
     /// The ranges the flat table holds.
     flat: Vec<(u64, u64)>,
 }
@@ -100,11 +126,22 @@ impl Publisher {
     /// `mapped` must be a live, writable, 8-byte-aligned mapping of
     /// [`HEAP_BYTES`] bytes that outlives the publisher.
     pub unsafe fn new(mapped: usize, address: u64) -> Self {
+        // SAFETY: caller guarantees `HEAP_BYTES` = `heap_bytes_for(GENERATIONS)`.
+        unsafe { Self::with_generations(mapped, address, GENERATIONS) }
+    }
+
+    /// Wraps a mapping of at least [`heap_bytes_for`]`(generations)` bytes.
+    ///
+    /// # Safety
+    /// `mapped` must be a live, writable, 8-byte-aligned mapping of
+    /// `heap_bytes_for(generations)` bytes that outlives the publisher.
+    pub unsafe fn with_generations(mapped: usize, address: u64, generations: usize) -> Self {
+        let generations = generations.max(2);
         // SAFETY: the caller's mapping covers the header, the zeros and the flat table.
         unsafe {
             std::ptr::write_bytes(mapped as *mut u8, 0, SLOTS_AT);
         }
-        Self { mapped, address, published: 0, flat: Vec::new() }
+        Self { mapped, address, published: 0, generations, flat: Vec::new() }
     }
 
     /// The mapped header (for `devmem_bitmap`).
@@ -131,9 +168,14 @@ impl Publisher {
         self.published
     }
 
+    /// Byte offset of the slot generation `n` lives in within a ring of `generations` slots.
+    pub fn slot_offset_in(n: u64, generations: usize) -> usize {
+        SLOTS_AT + (n as usize % generations) * SLOT_BYTES
+    }
+
     /// Byte offset of the slot generation `n` lives in.
     pub fn slot_offset(n: u64) -> usize {
-        SLOTS_AT + (n as usize % GENERATIONS) * SLOT_BYTES
+        Self::slot_offset_in(n, GENERATIONS)
     }
 
     /// Changes the flat table into the one of `ranges` (sorted, disjoint `(base, span)`): each page whose range changed
@@ -152,7 +194,7 @@ impl Publisher {
     /// device address of the slot now current.
     pub fn publish(&mut self, words: &[u32]) -> u64 {
         let n = self.published + 1;
-        let offset = Self::slot_offset(n);
+        let offset = Self::slot_offset_in(n, self.generations);
         let count = words.len().min(SLOT_BYTES / 4);
         // SAFETY: the slot lies inside the mapping (`HEAP_BYTES`), is not the
         // one the header names (`GENERATIONS` > 1), and the copy is bounded by
@@ -304,5 +346,22 @@ mod tests {
         assert_eq!(Publisher::slot_offset(0), SLOTS_AT);
         assert_eq!(Publisher::slot_offset(GENERATIONS as u64 - 1) + SLOT_BYTES, HEAP_BYTES);
         assert!(COUNTER_AT + 4 <= HEADER_BYTES);
+    }
+
+    #[test]
+    fn ring_deep_cap_and_generations_scale_cleanly() {
+        assert_eq!(ring_deep_cap(None), 16);
+        assert_eq!(ring_deep_cap(Some("0")), 16);
+        assert_eq!(ring_deep_cap(Some("off")), 16);
+        assert_eq!(ring_deep_cap(Some("1")), 32);
+        assert_eq!(ring_deep_cap(Some("true")), 32);
+        assert_eq!(ring_deep_cap(Some("48")), 48);
+        assert_eq!(ring_deep_cap(Some("128")), 64);
+        assert_eq!(ring_deep_cap(Some("4")), 16);
+        assert_eq!(generations_for_cap(16), 128);
+        assert_eq!(generations_for_cap(32), 256);
+        assert_eq!(generations_for_cap(64), 512);
+        assert_eq!(Publisher::slot_offset_in(255, 256) + SLOT_BYTES, heap_bytes_for(256));
+        assert_eq!(Publisher::slot_offset_in(256, 256), SLOTS_AT);
     }
 }

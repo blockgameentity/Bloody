@@ -66,6 +66,16 @@ fn ooo() -> bool {
     *ON.get_or_init(|| !std::env::var("VICTORY_FENCE_ASYNC_OOO").is_ok_and(|v| v.trim() == "0"))
 }
 
+/// `VICTORY_FENCE_ASYNC_SMART_WAKE` (default off, `=1|on|true` enables): skip waking the worker
+/// out of `vkWaitSemaphores(ANY)` when a newly pushed due cannot complete before `waiting_need`.
+fn smart_wake() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_FENCE_ASYNC_SMART_WAKE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
+
 /// The real GPU: the graphics and compute timelines of [`crate::record::shared_if_open`] and a
 /// private wake timeline.
 struct RealGpu {
@@ -132,7 +142,7 @@ fn tell(due: Due) {
 /// The engine, made (and its worker started) once the queues exist; `None` before.
 fn engine() -> Option<&'static Engine<RealGpu>> {
     let shared = crate::record::shared_if_open()?;
-    let engine = ENGINE.get_or_init(|| Engine::new(RealGpu::new(shared), ooo(), Box::new(tell)));
+    let engine = ENGINE.get_or_init(|| Engine::with_smart_wake(RealGpu::new(shared), ooo(), smart_wake(), Box::new(tell)));
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         let spawned = std::thread::Builder::new().name("fence-async".into()).spawn(|| {

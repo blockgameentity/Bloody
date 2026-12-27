@@ -9,7 +9,7 @@
 
 use std::sync::LazyLock;
 
-use crate::sanitize_publish::{HEAP_BYTES, Publisher};
+use crate::sanitize_publish::Publisher;
 
 use parking_lot::Mutex;
 use victory_shader::guard_dir;
@@ -424,7 +424,9 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     // with a plain store, and the shader reads it by device address.
     // SAFETY: the device is live and outlives this heap, which is never freed
     // until the process ends (the table lives as long as the device).
-    let heap = unsafe { device.heap(crate::resource::Class::Upload, HEAP_BYTES as u64)? };
+    let generations = crate::sanitize_publish::requested_generations();
+    let heap_bytes = crate::sanitize_publish::heap_bytes_for(generations);
+    let heap = unsafe { device.heap(crate::resource::Class::Upload, heap_bytes as u64)? };
     let Some(address) = heap.address() else {
         return Err("the guard's table heap has no device address".to_owned());
     };
@@ -436,9 +438,9 @@ pub fn open(device: &crate::device::Device) -> Result<(), String> {
     // table alive for the device's life. It holds a `NonNull`, which is why it
     // cannot be stored in the static itself.
     std::mem::forget(heap);
-    // SAFETY: the heap was asked for `HEAP_BYTES`, is mapped, page-aligned, and
+    // SAFETY: the heap was asked for `heap_bytes`, is mapped, page-aligned, and
     // never freed (forgotten above).
-    let mut table = unsafe { Publisher::new(at.as_ptr() as usize, address) };
+    let mut table = unsafe { Publisher::with_generations(at.as_ptr() as usize, address, generations) };
     if crate::sparse_window::direct_requested() {
         // Shaders fold every address into the window: it must exist, and its
         // base must be in the header before any of them runs.

@@ -818,7 +818,10 @@ extern "win64" fn present(
     crate::present_timeline::presented();
     crate::screen::presented();
     victory_core::frame_clock::note_present();
-    victory_core::world_clock::on_present(frame, crate::list::draws_ever);
+    {
+        let _sound = victory_core::world_clock::locked().then(|| crate::critspan::PRESENT_SOUND_WAIT.span());
+        victory_core::world_clock::on_present(frame, crate::list::draws_ever);
+    }
     victory_core::thp::on_present(crate::list::draws_ever);
     // The picture this present shows, when the run asked for one.
     //

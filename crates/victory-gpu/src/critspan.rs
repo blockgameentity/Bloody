@@ -101,6 +101,7 @@ fams! {
     ISSUE_WRITES = "issue.writes";
     // The title's `Present`.
     PRESENT_CALL = "present.call";
+    PRESENT_SOUND_WAIT = "present.sound_wait";
     PRESENT_SYNC_COMPUTE = "present.sync_compute";
     PRESENT_FRAME_DUMP = "present.frame_dump";
     PRESENT_FRAMECAP = "present.framecap";

@@ -21,7 +21,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst}};
 use std::time::{Duration, Instant};
 
 /// Draws and indirect calls of one frame from which it is a world frame (menus and loading screens make 3 to 17, the world thousands).
@@ -310,15 +310,59 @@ pub fn wall() -> Option<u64> {
 
 /// Title ns at which the sound clock takes its next period; `u64::MAX` = nothing to wait for.
 static SOUND_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+static SOUND_WAITERS: AtomicUsize = AtomicUsize::new(0);
+static SOUND_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static SOUND_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+
+/// `VICTORY_WORLD_CLOCK_SOUND_CONDVAR` (default off, `=1|on|true` enables): wake `wait_sound` via
+/// a `parking_lot::Condvar` when `sound_due` advances instead of sleeping in 250 us polling slices.
+#[inline]
+fn sound_condvar_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_WORLD_CLOCK_SOUND_CONDVAR")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+    })
+}
 
 /// The sound clock (`audio_title_clock`) says when its next period is due; `None` = presents do not wait for it.
 pub fn sound_due(at: Option<u64>) {
-    SOUND_DUE.store(at.unwrap_or(u64::MAX), Release);
+    SOUND_DUE.store(at.unwrap_or(u64::MAX), SeqCst);
+    if sound_condvar_on() && SOUND_WAITERS.load(SeqCst) > 0 {
+        let _g = SOUND_LOCK.lock();
+        SOUND_CV.notify_all();
+    }
 }
 
 /// Waits until every period due by `floor` was taken; `false` = `limit` ran out first.
 fn wait_sound(due: &AtomicU64, floor: u64, limit: Duration) -> bool {
+    let cv = sound_condvar_on().then_some((&SOUND_LOCK, &SOUND_CV, &SOUND_WAITERS));
+    wait_sound_with(due, floor, limit, cv)
+}
+
+fn wait_sound_with(
+    due: &AtomicU64,
+    floor: u64,
+    limit: Duration,
+    cv: Option<(&parking_lot::Mutex<()>, &parking_lot::Condvar, &AtomicUsize)>,
+) -> bool {
+    if due.load(Acquire) > floor {
+        return true;
+    }
     let until = Instant::now() + limit;
+    if let Some((lock, condvar, waiters)) = cv {
+        let mut g = lock.lock();
+        waiters.fetch_add(1, SeqCst);
+        let mut ok = true;
+        while due.load(SeqCst) <= floor {
+            if condvar.wait_until(&mut g, until).timed_out() && due.load(SeqCst) <= floor {
+                ok = false;
+                break;
+            }
+        }
+        waiters.fetch_sub(1, AcqRel);
+        return ok;
+    }
     while due.load(Acquire) <= floor {
         if Instant::now() >= until {
             return false;

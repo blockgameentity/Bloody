@@ -109,6 +109,7 @@ pub(super) struct Timing {
     pub ooo_n: AtomicU64,
     pub wakes_gpu: AtomicU64,
     pub wakes_push: AtomicU64,
+    pub wakes_skipped: AtomicU64,
 }
 
 impl Timing {
@@ -130,6 +131,7 @@ impl Timing {
             ("ooo_n", t(&self.ooo_n)),
             ("wakes_gpu", t(&self.wakes_gpu)),
             ("wakes_push", t(&self.wakes_push)),
+            ("wakes_skipped", t(&self.wakes_skipped)),
         ]
     }
 }
@@ -151,9 +153,27 @@ struct State {
     /// The wake counter's value (raised only while the worker waits on the GPU).
     signals: u64,
     waiting: bool,
+    /// Timeline thresholds passed to `wait_any` while `waiting` is true.
+    waiting_need: [u64; 2],
     /// True only while the worker is parked on `idle` waiting for `pending` to become non-empty.
     idle_waiting: bool,
     lost: bool,
+}
+
+/// Whether pushing `due` while the worker is blocked in `wait_any(waiting_need, ..)` requires
+/// waking it early (`VICTORY_FENCE_ASYNC_SMART_WAKE`).
+///
+/// In FIFO mode the head of `pending` is already waited on, so a new tail can never be told first.
+/// In OOO mode, if any waited-on lane (`waiting_need[i] != 0`) is already below `due`'s requirement
+/// on that lane, `due` cannot complete before that lane hits `waiting_need[i]` and wakes `wait_any`.
+#[inline]
+pub(super) fn should_wake_push(ooo: bool, waiting_need: [u64; 2], due: &Due) -> bool {
+    if !ooo {
+        return false;
+    }
+    let blocked_gfx = waiting_need[0] != 0 && due.graphics >= waiting_need[0];
+    let blocked_cmp = waiting_need[1] != 0 && due.compute >= waiting_need[1];
+    !(blocked_gfx || blocked_cmp)
 }
 
 /// What the worker does with a due that is complete and unblocked.
@@ -164,6 +184,7 @@ pub(super) struct Engine<G: Gpu> {
     idle: Condvar,
     gpu: G,
     ooo: bool,
+    smart_wake: bool,
     tell: Tell,
     pub timing: Timing,
 }
@@ -172,8 +193,21 @@ pub(super) struct Engine<G: Gpu> {
 const SAMPLE: Duration = Duration::from_secs(1);
 
 impl<G: Gpu> Engine<G> {
+    #[cfg(test)]
     pub(super) fn new(gpu: G, ooo: bool, tell: Tell) -> Self {
-        Engine { st: Mutex::new(State::default()), idle: Condvar::new(), gpu, ooo, tell, timing: Timing::default() }
+        Self::with_smart_wake(gpu, ooo, false, tell)
+    }
+
+    pub(super) fn with_smart_wake(gpu: G, ooo: bool, smart_wake: bool, tell: Tell) -> Self {
+        Engine {
+            st: Mutex::new(State::default()),
+            idle: Condvar::new(),
+            gpu,
+            ooo,
+            smart_wake,
+            tell,
+            timing: Timing::default(),
+        }
     }
 
     /// Whether work on `fence` / `writes` whose points are complete may be told by the caller now:
@@ -191,13 +225,17 @@ impl<G: Gpu> Engine<G> {
         due.pushed_ns = crate::mono::ns();
         let keys = Keys::new(due.fence, &due.writes);
         let mut st = self.st.lock();
+        let need_wake = st.waiting && (!self.smart_wake || should_wake_push(self.ooo, st.waiting_need, &due));
+        let skip_wake = st.waiting && !need_wake;
         st.pending.push(Entry { due, keys, scanned: false });
-        if st.waiting {
+        if need_wake {
             // Signalled under the lock so the values stay increasing; the worker reads `signals`
             // under it before it waits.
             st.signals += 1;
             self.gpu.wake(st.signals);
             self.timing.wakes_push.fetch_add(1, Relaxed);
+        } else if skip_wake {
+            self.timing.wakes_skipped.fetch_add(1, Relaxed);
         }
         let notify_idle = st.idle_waiting;
         drop(st);
@@ -211,6 +249,12 @@ impl<G: Gpu> Engine<G> {
     pub(super) fn outstanding(&self) -> usize {
         let st = self.st.lock();
         st.pending.len() + st.telling.len()
+    }
+
+    /// Whether the worker is currently blocked inside `wait_any`.
+    #[cfg(test)]
+    pub(super) fn is_waiting(&self) -> bool {
+        self.st.lock().waiting
     }
 
     /// Blocks until at least one due is complete and unblocked; returns every such due in push order
@@ -244,6 +288,7 @@ impl<G: Gpu> Engine<G> {
                 continue;
             }
             st.waiting = true;
+            st.waiting_need = need;
             let target = st.signals + 1;
             let began = crate::mono::ns();
             let waited = parking_lot::MutexGuard::unlocked(&mut st, || self.gpu.wait_any(need, target, SAMPLE));
@@ -251,6 +296,7 @@ impl<G: Gpu> Engine<G> {
             last_ns = ended;
             self.timing.wait_us.fetch_add(ended.saturating_sub(began) / 1000, Relaxed);
             st.waiting = false;
+            st.waiting_need = [0, 0];
             if waited.is_err() {
                 // A lost device advances every fence: tell what is waiting.
                 st.lost = true;

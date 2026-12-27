@@ -55,23 +55,35 @@ pub(crate) struct Policy {
     pub auto: bool,
 }
 
-/// The policy for the three switches (`None` = unset).
+/// The policy for the three switches (`None` = unset), clamped to `1..=MAX_DEPTH`.
 pub(crate) fn decide(ring_depth: Option<usize>, overlap: Option<usize>, fence_async: Option<bool>) -> Policy {
+    decide_with_cap(ring_depth, overlap, fence_async, MAX_DEPTH)
+}
+
+/// The policy for the three switches (`None` = unset), with `cap` as the ceiling and default depth
+/// (`VICTORY_RING_DEEP` raises `cap` from 16 to 32..=64).
+pub(crate) fn decide_with_cap(ring_depth: Option<usize>, overlap: Option<usize>, fence_async: Option<bool>, cap: usize) -> Policy {
+    let cap = cap.max(1);
     let depth = match (ring_depth, overlap) {
-        (None, None) => DEFAULT_DEPTH,
+        (None, None) => cap,
         (Some(r), None) => r,
         (None, Some(o)) => o,
         (Some(r), Some(o)) => r.max(o),
     }
-    .clamp(1, MAX_DEPTH);
+    .clamp(1, cap);
     let deep = depth > 1;
     Policy { depth, fence_async: deep || fence_async == Some(true), hold_writes: deep, auto: false }
 }
 
 /// `VICTORY_QUEUE_OVERLAP=auto`: every bank allocated, honest fences and writes as for any deep ring;
 /// [`crate::record`] decides how many are used ([`crate::record::adapt`]).
+#[cfg(test)]
 pub(crate) fn auto_policy(fence_async: Option<bool>) -> Policy {
-    Policy { auto: true, ..decide(Some(MAX_DEPTH), None, fence_async) }
+    auto_policy_with_cap(fence_async, MAX_DEPTH)
+}
+
+fn auto_policy_with_cap(fence_async: Option<bool>, cap: usize) -> Policy {
+    Policy { auto: true, ..decide_with_cap(Some(cap), None, fence_async, cap) }
 }
 
 fn number(name: &str) -> Option<usize> {
@@ -82,21 +94,24 @@ fn number(name: &str) -> Option<usize> {
 pub(crate) fn policy() -> Policy {
     static P: OnceLock<Policy> = OnceLock::new();
     *P.get_or_init(|| {
+        let cap = victory_vulkan::sanitize_publish::ring_deep_cap(
+            std::env::var("VICTORY_RING_DEEP").ok().as_deref(),
+        );
         let fa = std::env::var("VICTORY_FENCE_ASYNC").ok().and_then(|v| match v.trim() {
             "1" => Some(true),
             "0" => Some(false),
             _ => None,
         });
-        let mut p = decide(number("VICTORY_RING_DEPTH"), number("VICTORY_QUEUE_OVERLAP"), fa);
+        let mut p = decide_with_cap(number("VICTORY_RING_DEPTH"), number("VICTORY_QUEUE_OVERLAP"), fa, cap);
         if std::env::var("VICTORY_QUEUE_OVERLAP").is_ok_and(|v| v.trim() == "auto") {
-            p = auto_policy(fa);
+            p = auto_policy_with_cap(fa, cap);
         }
         if p.depth > 1 {
             if fa == Some(false) {
                 tracing::warn!("VICTORY_FENCE_ASYNC=0 ignored: {} submissions in flight need fences told after the GPU", p.depth);
             }
             let what = if p.auto { "auto: up to" } else { "" };
-            tracing::info!(depth = p.depth, auto = p.auto, "queue overlap: {what} {} submissions in flight, Signals and bottom-of-pipe writes told after the GPU", p.depth);
+            tracing::info!(depth = p.depth, cap, auto = p.auto, "queue overlap: {what} {} submissions in flight, Signals and bottom-of-pipe writes told after the GPU", p.depth);
         }
         p
     })
@@ -182,5 +197,18 @@ mod tests {
         assert_eq!(m.position(1), None);
         m.issued(1, t.lane, t.epoch, t.waits, Some(7));
         assert_eq!(m.position(1), Some([7, 0]));
+    }
+
+    #[test]
+    fn ring_deep_cap_raises_default_and_forces_honest_fences() {
+        use super::decide_with_cap;
+        let p32 = decide_with_cap(None, None, Some(false), 32);
+        assert_eq!((p32.depth, p32.fence_async, p32.hold_writes), (32, true, true));
+        let p64 = decide_with_cap(Some(99), None, None, 64);
+        assert_eq!((p64.depth, p64.fence_async, p64.hold_writes), (64, true, true));
+        let p8 = decide_with_cap(Some(8), None, None, 32);
+        assert_eq!((p8.depth, p8.fence_async, p8.hold_writes), (8, true, true));
+        assert!(victory_vulkan::sanitize_publish::generations_for_cap(32) >= 8 * 32);
+        assert!(victory_vulkan::sanitize_publish::generations_for_cap(64) >= 8 * 64);
     }
 }
