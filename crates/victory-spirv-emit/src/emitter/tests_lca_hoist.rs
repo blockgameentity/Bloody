@@ -448,3 +448,139 @@ fn cached_target_shaders_validate_and_shrink() {
     }
     assert!(total_elim > 4000, "expected substantial reduction on target families, got {total_elim}");
 }
+
+/// Builds a compute shader with two sequential loops (LCA sits in entry, before both loops)
+/// computing an identical `u32` expression and an identical `u64 base + const` address offset.
+fn sibling_loops_module() -> Vec<u8> {
+    let mut b = Builder::new();
+    b.capability(Capability::Shader);
+    b.capability(Capability::Int64);
+    b.capability(Capability::PhysicalStorageBufferAddresses);
+    b.extension("SPV_KHR_physical_storage_buffer");
+    b.memory_model(AddressingModel::PhysicalStorageBuffer64, MemoryModel::Glsl450);
+
+    let void = b.void();
+    let bool_ = b.bool();
+    let u32_ = b.int(32, false);
+    let u64_ = b.int(64, false);
+    let rt_u64 = b.runtime_array(u64_);
+    let blk = b.struct_of(&[rt_u64]);
+    b.decorate(blk, Decoration::Block, &[]);
+    b.member_decorate(blk, 0, Decoration::Offset, &[0]);
+    b.decorate(rt_u64, Decoration::ArrayStride, &[8]);
+    let sb_u64_ptr = b.pointer(StorageClass::StorageBuffer, u64_);
+    let psb_u32_ptr = b.pointer(StorageClass::PhysicalStorageBuffer, u32_);
+    let sb_var = b.variable(blk, StorageClass::StorageBuffer, None);
+    b.decorate(sb_var, Decoration::DescriptorSet, &[0]);
+    b.decorate(sb_var, Decoration::Binding, &[0]);
+
+    let zero = b.constant_u32(0);
+    let one = b.constant_u32(1);
+    let two = b.constant_u32(2);
+    let seven = b.constant_u32(7);
+    let off_4 = b.constant_u64(4);
+
+    let ctr = b.variable(u32_, StorageClass::Private, Some(zero));
+
+    let main = b.function("main", void, &[], 0);
+    b.entry_point(ExecutionModel::GlCompute, main.id, "main", &[sb_var, ctr]);
+    b.execution_mode(main.id, ExecutionMode::LocalSize, &[1, 1, 1]);
+
+    let p_out = b.access_chain(sb_u64_ptr, sb_var, &[zero, zero]);
+    let out_addr = b.load(u64_, p_out);
+    let p_in = b.access_chain(sb_u64_ptr, sb_var, &[zero, one]);
+    let in_raw = b.load(u64_, p_in);
+    let x = b.uconvert(u32_, in_raw);
+
+    let l0_head = b.reserve_label();
+    let l0_body = b.reserve_label();
+    let l0_cont = b.reserve_label();
+    let l0_merge = b.reserve_label();
+    let l1_head = b.reserve_label();
+    let l1_body = b.reserve_label();
+    let l1_cont = b.reserve_label();
+    let l1_merge = b.reserve_label();
+    b.branch(l0_head);
+
+    b.label(l0_head.label);
+    let i0 = b.load(u32_, ctr);
+    let c0 = b.ult(bool_, i0, two);
+    b.loop_merge(l0_merge, l0_cont, 0);
+    b.branch_conditional(c0, l0_body, l0_merge);
+
+    b.label(l0_body.label);
+    let v0 = b.iadd(u32_, x, seven);
+    let a0 = b.iadd(u64_, out_addr, off_4);
+    let p0 = b.convert_u_to_ptr(psb_u32_ptr, a0);
+    b.store_aligned(p0, v0, 4);
+    b.branch(l0_cont);
+
+    b.label(l0_cont.label);
+    let i0_n = b.iadd(u32_, i0, one);
+    b.store(ctr, i0_n);
+    b.branch(l0_head);
+
+    b.label(l0_merge.label);
+    b.store(ctr, zero);
+    b.branch(l1_head);
+
+    b.label(l1_head.label);
+    let i1 = b.load(u32_, ctr);
+    let c1 = b.ult(bool_, i1, two);
+    b.loop_merge(l1_merge, l1_cont, 0);
+    b.branch_conditional(c1, l1_body, l1_merge);
+
+    b.label(l1_body.label);
+    let v1 = b.iadd(u32_, x, seven);
+    let a1 = b.iadd(u64_, out_addr, off_4);
+    let p1 = b.convert_u_to_ptr(psb_u32_ptr, a1);
+    b.store_aligned(p1, v1, 4);
+    b.branch(l1_cont);
+
+    b.label(l1_cont.label);
+    let i1_n = b.iadd(u32_, i1, one);
+    b.store(ctr, i1_n);
+    b.branch(l1_head);
+
+    b.label(l1_merge.label);
+    b.return_void();
+    b.end_function(main);
+    b.finish()
+}
+
+#[test]
+fn does_not_hoist_out_of_sibling_loops_or_u64_imm_addr() {
+    let base = sibling_loops_module();
+    validate_if_available(&base);
+    assert!(
+        run_with_stats(&base).is_none(),
+        "expressions inside sibling loops must not hoist above both loops"
+    );
+    let mut m1 = BufMem { storage: vec![0x2000_0000, 42], out: [0; 4] };
+    sim::run_hooked(&base, &[], &mut m1);
+    assert_eq!(m1.out[1], 49);
+}
+
+/// `LCA_HOIST_DIR=<dir of .spv>`: dumps post-`lca_hoist` `<name>.spv` into `LCA_HOIST_OUT`.
+#[test]
+#[ignore]
+fn lca_hoist_dump_dir() {
+    let dir = std::env::var("LCA_HOIST_DIR").expect("set LCA_HOIST_DIR");
+    let out_dir = std::env::var("LCA_HOIST_OUT").expect("set LCA_HOIST_OUT");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    for ent in std::fs::read_dir(dir).unwrap() {
+        let p = ent.unwrap().path();
+        if p.extension().and_then(|s| s.to_str()) != Some("spv") {
+            continue;
+        }
+        let name = p.file_name().unwrap().to_str().unwrap();
+        let raw = std::fs::read(&p).unwrap();
+        let (out, st) = run_with_stats(&raw).unwrap_or((raw.clone(), lca_hoist::Stats::default()));
+        validate_if_available(&out);
+        std::fs::write(std::path::Path::new(&out_dir).join(name), &out).unwrap();
+        eprintln!(
+            "{name:24}: elim={:4} hoisted={:4} rounds={} words {} -> {}",
+            st.eliminated, st.hoisted, st.rounds, raw.len() / 4, out.len() / 4
+        );
+    }
+}
