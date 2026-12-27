@@ -225,9 +225,22 @@ impl ImportTable {
         self.find(addr).is_some_and(|r| r.contains(addr, span))
     }
 
+    /// Batch [`Self::contains`] writing `1` (admitted) or `0` (refused) into `out`.
+    pub fn contains_batch(&self, addrs: &[u64], spans: &[u64], out: &mut [u8]) {
+        if crate::sanitize_blood::contains_batch(&self.ranges, None, addrs, spans, out) {
+            return;
+        }
+        for i in 0..addrs.len() {
+            out[i] = u8::from(self.contains(addrs[i], spans[i]));
+        }
+    }
+
     /// Up to [`HOT_ENTRIES`] widest ranges (largest `span`, tie-broken by
     /// lowest `base`) for the shader's branchless fast path.
     pub fn hot_ranges(&self) -> [Option<Range>; HOT_ENTRIES] {
+        if let Some(top) = crate::sanitize_blood::hot_ranges(&self.ranges) {
+            return top;
+        }
         let mut top: [Option<Range>; HOT_ENTRIES] = [None; HOT_ENTRIES];
         for &r in &self.ranges {
             let better = |cand: Range, cur: Range| {
@@ -254,6 +267,9 @@ impl ImportTable {
     /// On the heap: the submitting thread is the title's, and its stack is the title's size.
     pub fn words(&self) -> Vec<u32> {
         let mut out = vec![0u32; TABLE_WORDS];
+        if crate::sanitize_blood::encode_words(&self.ranges, &mut out) {
+            return out;
+        }
         for (i, r) in self.ranges.iter().enumerate() {
             let at = i * (ENTRY_BYTES / 4);
             out[at] = r.base as u32;

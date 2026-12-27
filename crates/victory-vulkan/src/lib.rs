@@ -100,6 +100,7 @@ pub mod rt_alias;
 pub mod devmem_bitmap;
 pub mod sampler_state;
 pub mod sanitize;
+mod sanitize_blood;
 pub mod mesh_probe;
 pub mod mesh_scratch;
 pub mod sanitize_publish;

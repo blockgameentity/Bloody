@@ -28,6 +28,7 @@ pub mod bc7_decode;
 pub mod tile_fast;
 pub mod pixel_conv;
 pub mod spirv_cost;
+pub mod vk_sanitize;
 
 pub use tile_fast::tile_fast;
 

@@ -38,6 +38,7 @@ fn main() {
         "tile_fast.blood",
         "pixel_conv.blood",
         "spirv_cost.blood",
+        "vk_sanitize.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
