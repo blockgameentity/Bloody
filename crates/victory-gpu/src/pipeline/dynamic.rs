@@ -212,6 +212,15 @@ fn compute_blend_parts(
     SmallVec<[ash::vk::ColorComponentFlags; 8]>,
 ) {
     let blend = blend_of(state);
+    let has_rest = colors > 1 && !state.blend_rest.is_empty();
+    let indep = super::independent_blend::supported();
+    if has_rest {
+        if indep {
+            super::independent_blend::note_applied_rest();
+        } else {
+            super::independent_blend::note_fallback_no_feature();
+        }
+    }
     // Targets 1..7: the title's own words where its description named them.
     let blend_at = |at: usize| {
         if integer_target(state, at) {
@@ -219,7 +228,8 @@ fn compute_blend_parts(
         }
         match at {
             0 => blend,
-            _ => state.blend_rest.get(at - 1).and_then(|&control| victory_vulkan::translate::gfx10_blend(control)),
+            _ if indep => state.blend_rest.get(at - 1).and_then(|&control| victory_vulkan::translate::gfx10_blend(control)),
+            _ => None,
         }
     };
     let dual = blend_at(0).is_some_and(|b| b.equation().reads_src1()) && super::dual_source::supported();

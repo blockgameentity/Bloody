@@ -314,6 +314,7 @@ pub(crate) extern "win64" fn create_stream(
     let mut shaders = Vec::new();
     let mut input_elements: Vec<(u32, u32, u32)> = Vec::new();
     let (mut stream_blend, mut stream_depth, mut stream_raster) = (None, None, None);
+    let mut stream_blend_rest: Arc<[u32]> = Arc::default();
     let mut stream_writes = [0xf; 8];
     // The bias's unit is the depth format's, which may be stated after it.
     let (mut stream_bias, mut depth_format) = (None, 0);
@@ -415,6 +416,11 @@ pub(crate) extern "win64" fn create_stream(
                 8 => {
                     unsafe { ignored_census::blend(data) };
                     stream_blend = unsafe { stream_state::blend(data) };
+                    stream_blend_rest = if independent_blend::enabled() {
+                        unsafe { stream_state::blend_rest(data) }
+                    } else {
+                        Arc::default()
+                    };
                     stream_writes = unsafe { stream_state::writes(data) };
                 }
                 10 => {
@@ -443,7 +449,7 @@ pub(crate) extern "win64" fn create_stream(
         stream_raster,
         stream_bias.and_then(|bias| depth_bias::described(bias, depth_format)),
         stream_depth_clip,
-        Arc::default(),
+        stream_blend_rest,
         stream_writes,
         iid,
         out,

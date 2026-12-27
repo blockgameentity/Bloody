@@ -104,6 +104,8 @@ pub struct Extensions {
     pub depth_bias_clamp: bool,
     /// `depthClamp` enabled: `vkCmdSetDepthClampEnableEXT` may clamp depth instead of clipping.
     pub depth_clamp: bool,
+    /// `independentBlend` enabled: per-target blend enable/equation may differ across MRTs.
+    pub independent_blend: bool,
     /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
     /// depth and stencil state, vertex strides as commands.
     pub extended_dynamic_state: bool,
@@ -248,6 +250,7 @@ impl Extensions {
             dual_src_blend = self.dual_src_blend,
             depth_bias_clamp = self.depth_bias_clamp,
             depth_clamp = self.depth_clamp,
+            independent_blend = self.independent_blend,
             fragment_shader_interlock = self.fragment_shader_interlock,
             sparse_strict = self.sparse_strict,
             sparse_residency_aliased = self.sparse.residency_aliased,

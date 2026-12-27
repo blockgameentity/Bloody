@@ -85,6 +85,7 @@ fn state_outside_the_key_is_the_same_entry() {
     let shape = shape_of(&draw, &list);
     for (what, draw) in [
         ("write masks", State { writes: vec![1, 2].into(), ..base() }),
+        ("blend_rest", State { blend_rest: vec![0xe501_0504].into(), ..base() }),
         ("stride", State { stride: Some(24), ..base() }),
         ("raster", State { raster: Some(0x20_1a42), ..base() }),
         ("depth bias", State { depth_bias: Some([1, 2, 3]), ..base() }),

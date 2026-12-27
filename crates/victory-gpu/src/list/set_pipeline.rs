@@ -195,6 +195,9 @@ fn finish_graphics_bind(
     if draw.depth_clip.is_some() && !skipped {
         crate::pipeline::depth_clip::note_bind(&draw);
     }
+    if !draw.blend_rest.is_empty() && !skipped {
+        crate::pipeline::independent_blend::note_bind();
+    }
     let command = crate::pipeline::vulkan::kept::bind(&draw, shaders, keys).filter(|_| !skipped);
     victory_core::critpath::record_part(victory_core::critpath::event::FAM_PIPELINE_KEY);
     if let Some(command) = command {

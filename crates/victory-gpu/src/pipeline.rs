@@ -439,6 +439,7 @@ pub(crate) mod dynamic;
 pub(crate) mod raster_mode;
 pub(crate) mod depth_bias;
 pub(crate) mod depth_clip;
+pub(crate) mod independent_blend;
 pub(crate) mod depth_census;
 pub(crate) mod ignored_census;
 pub(crate) mod dual_source;

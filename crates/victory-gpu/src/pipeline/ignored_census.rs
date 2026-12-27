@@ -63,7 +63,8 @@ pub(super) unsafe fn blend(data: *const u8) {
     let words = unsafe { data.cast::<[u32; 82]>().read_unaligned() };
     let (targets, _) = words[2..].as_chunks::<10>();
     count(0, words[0] != 0);
-    // Another target's blending counts when it differs from target 0's; the write mask (last word) is applied.
+    // Another target's blending is now applied by `stream_state::blend_rest` (`pipeline::independent_blend`);
+    // keep counting here for comparison. The write mask (last word) is applied too.
     count(1, words[1] != 0 && targets[1..].iter().any(|t| (t[0] | targets[0][0]) != 0 && t[..8] != targets[0][..8]));
     count(2, targets[0][1] != 0);
 }

@@ -173,6 +173,10 @@ the session scratchpad and are lost on reboot; each run's `report.txt` banner li
     - `VICTORY_DEPTH_CLIP` (default on 2026-12-27, CPU-proved only; `=0` = old): `DepthClipEnable` of stream pipelines (`D3D12_RASTERIZER_DESC` offset 24,
       ~4,271 pipelines with 0). Dynamic state (`VK_EXT_extended_dynamic_state3` `depthClampEnable` + `VK_EXT_depth_clip_enable`): no key and no translation
       moves, but every graphics pipeline needs **one warm** (`warm-state-6`); the switch itself needs none. Read `depth_clip.*`.
+    - `VICTORY_INDEPENDENT_BLEND` (default on 2026-12-27, CPU-proved only, **no warm**; `=0` = old): targets 1..7 of stream pipelines when
+      `IndependentBlendEnable != 0` (`D3D12_BLEND_DESC` offset 4, ~2,263 pipelines). Carried in `blend_rest` as dynamic EDS3 blend state;
+      `hot_pipelines.rs` records no blend equations, so stored pipelines and warm books stay valid. Dual-source RT0 still suppresses RT1..7;
+      requires core `independentBlend` (fallback leaves RT1..7 off). Read `independent_blend.*`.
     - `VICTORY_ALIAS_CENSUS=1` (2026-12-26, **off**, a count, frees nothing, no warm, not run yet): which render-target images share console pages, which are idle,
       and which the title's own barriers gave up (`LayoutAfter = UNDEFINED`, not begun again). Read `alias_census.*` and `<out>/alias-census.tsv` (one line an image).
     - `VICTORY_FORMAT_STAND_IN=1` (**off**, not run yet, no warm): a B5G5R5A1 / B4G4R4A4 / R9G9B9E5 texture with unordered access is made as RGBA8 /

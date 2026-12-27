@@ -34,6 +34,27 @@ pub(crate) fn combine(d3d: u32) -> Option<u32> {
     })
 }
 
+const BLEND_OFF: u32 = 0x8000_0000;
+
+/// One `D3D12_RENDER_TARGET_BLEND_DESC` (10 words) as `CB_BLENDn_CONTROL`.
+fn encode_target(rt: [u32; 10]) -> Option<u32> {
+    if rt[0] == 0 {
+        return Some(BLEND_OFF);
+    }
+    let [_, _, src, dst, op, src_a, dst_a, op_a, _, _] = rt;
+    Some(
+        BLEND_OFF // DISABLE_ROP3
+            | 1 << 30 // ENABLE
+            | 1 << 29 // SEPARATE_ALPHA_BLEND
+            | factor(src)?
+            | combine(op)? << 5
+            | factor(dst)? << 8
+            | factor(src_a)? << 16
+            | combine(op_a)? << 21
+            | factor(dst_a)? << 24,
+    )
+}
+
 /// Target 0 of a `D3D12_BLEND_DESC` at `data` as `CB_BLEND0_CONTROL`:
 /// `0x8000_0000` (off) when blending is off, `None` for a factor or
 /// operation with no hardware equal.
@@ -44,21 +65,45 @@ pub(crate) fn combine(d3d: u32) -> Option<u32> {
 pub(crate) unsafe fn blend(data: *const u8) -> Option<u32> {
     // SAFETY: the caller vouches for the description; target 0 is words 2..12.
     let rt: [u32; 10] = unsafe { data.add(8).cast::<[u32; 10]>().read_unaligned() };
-    if rt[0] == 0 {
-        return Some(0x8000_0000);
+    encode_target(rt)
+}
+
+/// Targets 1..7 of a `D3D12_BLEND_DESC` at `data` when `IndependentBlendEnable`
+/// (offset 4) is non-zero. Trailing disabled targets (`0x8000_0000`) are trimmed
+/// so an all-off MRT allocates nothing.
+///
+/// # Safety
+///
+/// `data` must point at a whole `D3D12_BLEND_DESC` (2 + 8 x 10 words).
+pub(crate) unsafe fn blend_rest(data: *const u8) -> std::sync::Arc<[u32]> {
+    // SAFETY: the caller vouches for the whole description (328 bytes).
+    let indep = unsafe { data.add(4).cast::<u32>().read_unaligned() } != 0;
+    let rt0_on = unsafe { data.add(8).cast::<u32>().read_unaligned() } != 0;
+    if !indep {
+        if rt0_on {
+            super::independent_blend::note_non_indep_rt0_on();
+        }
+        return std::sync::Arc::default();
     }
-    let [_, _, src, dst, op, src_a, dst_a, op_a, _, _] = rt;
-    Some(
-        0x8000_0000 // DISABLE_ROP3
-            | 1 << 30 // ENABLE
-            | 1 << 29 // SEPARATE_ALPHA_BLEND
-            | factor(src)?
-            | combine(op)? << 5
-            | factor(dst)? << 8
-            | factor(src_a)? << 16
-            | combine(op_a)? << 21
-            | factor(dst_a)? << 24,
-    )
+    super::independent_blend::note_indep();
+    let mut rest = [BLEND_OFF; 7];
+    for (i, slot) in rest.iter_mut().enumerate() {
+        // SAFETY: target `i + 1` starts at byte `8 + (i + 1) * 40`.
+        let rt: [u32; 10] = unsafe { data.add(8 + (i + 1) * 40).cast::<[u32; 10]>().read_unaligned() };
+        *slot = match encode_target(rt) {
+            Some(word) => word,
+            None => {
+                super::independent_blend::note_unsupported_target();
+                BLEND_OFF
+            }
+        };
+    }
+    let len = rest.iter().rposition(|&w| w != BLEND_OFF).map_or(0, |last| last + 1);
+    if len == 0 {
+        return std::sync::Arc::default();
+    }
+    super::independent_blend::note_indep_applied();
+    std::sync::Arc::from(&rest[..len])
 }
 
 /// Every target's `RenderTargetWriteMask`, in target order: one byte each,
