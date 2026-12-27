@@ -270,14 +270,43 @@ pub(crate) fn hash_slice(bytes: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(bytes)
 }
 
+thread_local! {
+    /// This thread looks at memory no program is about to read (`heap_fresh`): the title may take it away between the question whether
+    /// it is readable and the read, so it is read through the kernel, which refuses where a load would fault.
+    pub(crate) static BESIDE_TITLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Title memory just found readable: itself, or on a [`BESIDE_TITLE`] thread a copy, `None` when it is gone by now.
+///
+/// # Safety
+/// `start..start + len` was found readable, and stays so while the result is used if this thread is not [`BESIDE_TITLE`].
+pub(crate) unsafe fn title_bytes(start: u64, len: usize) -> Option<std::borrow::Cow<'static, [u8]>> {
+    if BESIDE_TITLE.get() {
+        return kernel_copy(start, len).map(Into::into);
+    }
+    // SAFETY: the caller's contract.
+    Some(unsafe { std::slice::from_raw_parts(start as *const u8, len) }.into())
+}
+
+fn kernel_copy(start: u64, len: usize) -> Option<Vec<u8>> {
+    let mut copy = vec![0u8; len];
+    crate::host_os::read_own_memory(start, &mut copy).then_some(copy)
+}
+
+/// What a CPU detile of `start..start + len` reads on a [`BESIDE_TITLE`] thread: `Some(None)` = the memory is gone. `None` on any other
+/// thread, which reads the memory itself.
+pub(super) fn copy_beside_title(start: u64, len: u64) -> Option<Option<Vec<u8>>> {
+    BESIDE_TITLE.get().then(|| kernel_copy(start, len as usize))
+}
+
 fn hash_bytes(start: u64, end: u64) -> Option<u64> {
     let len = end.checked_sub(start)?;
     if len == 0 || len > MAX_SPAN || start < 0x10000 || crate::maps::readable_end(start)? < end {
         return None;
     }
     // SAFETY: `start..end` lies in one readable mapping (`readable_end`).
-    let bytes = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) };
-    Some(hash_slice(bytes))
+    let bytes = unsafe { title_bytes(start, len as usize) }?;
+    Some(hash_slice(&bytes))
 }
 
 /// The hash of the span an image is about to be made from (`None`: gate off, too big, not readable).
@@ -429,5 +458,25 @@ mod tests {
                 fast_gbs / xxh_gbs
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn memory_taken_away_after_it_was_found_readable_is_refused_not_a_fault() {
+        let _serial = crate::test_serial::lock();
+        let len = 0x4000usize;
+        // SAFETY: a new mapping of our own.
+        let p = unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0) };
+        let (start, end) = (p as u64, p as u64 + len as u64);
+        let plain = hash_bytes(start, end);
+        BESIDE_TITLE.set(true);
+        assert_eq!(hash_bytes(start, end), plain, "the same hash either way");
+        assert!(plain.is_some());
+        // SAFETY: our own mapping. `readable_end` still answers from its snapshot, as in the race.
+        assert_eq!(unsafe { libc::mprotect(p, len, libc::PROT_NONE) }, 0);
+        assert_eq!(hash_bytes(start, end), None);
+        BESIDE_TITLE.set(false);
+        // SAFETY: as above.
+        unsafe { libc::munmap(p, len) };
     }
 }

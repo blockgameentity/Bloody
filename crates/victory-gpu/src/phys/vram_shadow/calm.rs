@@ -40,7 +40,8 @@ fn search(calm: Duration, most: Duration, mut passed: impl FnMut(Duration) -> bo
         if !passed(left) {
             return (false, false);
         }
-        if gpu(left) <= calm {
+        // At the end of the search the wait is cut short, however busy the GPU is.
+        if gpu(left) <= calm && began.elapsed() < most {
             return (true, true);
         }
         if began.elapsed() >= most {
@@ -77,6 +78,17 @@ mod tests {
         };
         assert_eq!(search(MS(35), MS(20), |_| true, gpu), (true, false));
         assert!(began.elapsed() >= MS(20));
+    }
+
+    /// The last wait ends with the search, not with the GPU's work: how short it was says nothing.
+    #[test]
+    fn a_wait_cut_short_is_no_calm_moment() {
+        let gpu = |limit: Duration| {
+            let took = limit.min(MS(60));
+            std::thread::sleep(took);
+            took
+        };
+        assert_eq!(search(MS(35), MS(80), |_| true, gpu), (true, false));
     }
 
     #[test]

@@ -109,7 +109,7 @@ fn differs(addr: u64, desc: &ResourceDesc) -> bool {
     }
     let Some(bytes) = span(addr, desc) else { return false };
     CHECKS.fetch_add(1, Ordering::Relaxed);
-    let now = hash(bytes);
+    let now = hash(&bytes);
     let outcome = SEEN.write().publish(true, addr, Due { id, frame }, now);
     if outcome == Outcome::Rewritten {
         rewritten(addr, desc, frame);

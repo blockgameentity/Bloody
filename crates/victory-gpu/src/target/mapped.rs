@@ -190,12 +190,14 @@ fn packed(desc: &ResourceDesc) -> bool {
 ///
 /// # Safety
 /// `start..start + len` is mapped and readable.
-unsafe fn copy_of(start: u64, len: usize) -> Vec<u8> {
+unsafe fn copy_of(start: u64, len: usize) -> Option<Vec<u8>> {
     // SAFETY: the caller's contract.
-    let raw = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
-    let bytes = super::detile::pull_if_wc(start, raw).into_owned();
+    let bytes = match unsafe { super::content_hash::title_bytes(start, len) }? {
+        std::borrow::Cow::Borrowed(raw) => super::detile::pull_if_wc(start, raw).into_owned(),
+        std::borrow::Cow::Owned(copy) => copy,
+    };
     crate::counters::memory::read(crate::counters::memory::Reader::MappedCompare, start, len as u64);
-    bytes
+    Some(bytes)
 }
 
 fn readable(start: u64, len: usize) -> bool {
@@ -217,7 +219,7 @@ pub(super) fn keep_shadow(key: usize, start: u64, len: u64, desc: &ResourceDesc)
     // mapped and readable.
     let bytes = unsafe { copy_of(start, len as usize) };
     let mut guard = SHADOWS.lock();
-    insert(guard.get_or_insert_with(FxHashMap::default), key, Shadow::new(start, len as usize, desc, Some(bytes)));
+    insert(guard.get_or_insert_with(FxHashMap::default), key, Shadow::new(start, len as usize, desc, bytes));
 }
 
 /// An upload of `start..start + len` into `key`'s image, begun before anything reads the memory.
@@ -238,7 +240,7 @@ impl Upload {
         let bytes = (is_mapped(key) && linear(desc) && readable(start, len)).then(|| {
             // SAFETY: just checked.
             unsafe { copy_of(start, len) }
-        });
+        }).flatten();
         Upload { key, start, len, desc: *desc, begun, bytes }
     }
 
@@ -433,7 +435,7 @@ fn rewritten(shadow: &Mutex<Shadow>) -> Option<(Vec<u8>, Option<(usize, usize)>)
         }
         None if readable(start, len) => {
             // SAFETY: just checked.
-            (unsafe { copy_of(start, len) }, None)
+            (unsafe { copy_of(start, len) }?, None)
         }
         None => return None,
     };

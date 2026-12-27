@@ -200,14 +200,16 @@ pub(super) fn detile_placed_cpu(
     base: u32,
     mip_shift: u32,
 ) -> CpuDetiledLevels {
-    detile_placed_with_layout(addr, &TextureLayout::new(desc), d, needed, base, mip_shift)
+    detile_placed_with_layout(addr, None, &TextureLayout::new(desc), d, needed, base, mip_shift)
 }
 
 /// Detiles all required levels of a placed texture at `addr` on the CPU,
 /// pulling WC/UC guest memory **once** via AVX2 `MOVNTDQA` into cached RAM
 /// before running `layout.detile` across mip 0 and all remaining levels.
+/// `copy`: the bytes from `addr` on, copied before; the memory itself is then not read, and a raw mip 0 is always in `raw_mip0`.
 pub(super) fn detile_placed_with_layout(
     addr: u64,
+    copy: Option<&[u8]>,
     texture: &TextureLayout<'_>,
     d: victory_vulkan::image::Description,
     needed: u64,
@@ -238,6 +240,9 @@ pub(super) fn detile_placed_with_layout(
     };
 
     let pull_raw_mip0 = || -> Option<Vec<u8>> {
+        if let Some(copy) = copy {
+            return copy.get(..needed as usize).filter(|_| base == 0).map(<[u8]>::to_vec);
+        }
         if base != 0 || !is_uncached_wc(addr) {
             return None;
         }
@@ -273,8 +278,10 @@ pub(super) fn detile_placed_with_layout(
     } else {
         texture.size
     };
-    let readable_all = crate::resource::readable_end(addr)
-        .is_some_and(|end| addr.saturating_add(reads) <= end);
+    let readable_all = match copy {
+        Some(copy) => copy.len() as u64 >= reads,
+        None => crate::resource::readable_end(addr).is_some_and(|end| addr.saturating_add(reads) <= end),
+    };
     if !readable_all {
         log_fail("layout not readable");
         return CpuDetiledLevels {
@@ -285,10 +292,16 @@ pub(super) fn detile_placed_with_layout(
     }
 
     crate::counters::memory::read(Reader::Detile, addr, reads);
-    // SAFETY: `addr..addr+reads` lies in readable memory (checked above).
-    let raw_tiled = unsafe { std::slice::from_raw_parts(addr as *const u8, reads as usize) };
-    // Pull WC/UC source ONCE via AVX2 MOVNTDQA so every mip/layer detiles from cached RAM.
-    let tiled = pull_if_wc(addr, raw_tiled);
+    let tiled = match copy {
+        Some(copy) => Cow::Borrowed(&copy[..reads as usize]),
+        None => {
+            // SAFETY: `addr..addr+reads` lies in readable memory (checked above).
+            let raw_tiled = unsafe { std::slice::from_raw_parts(addr as *const u8, reads as usize) };
+            // Pull WC/UC source ONCE via AVX2 MOVNTDQA so every mip/layer detiles from cached RAM.
+            pull_if_wc(addr, raw_tiled)
+        }
+    };
+    let keep_raw = copy.is_some() || is_uncached_wc(addr);
     let tiled_slice: &[u8] = tiled.as_ref();
 
     let element = layout.desc.element_bytes as usize;
@@ -311,7 +324,7 @@ pub(super) fn detile_placed_with_layout(
                 log_fail("mip outside the layout");
                 return CpuDetiledLevels {
                     mip0: (base == 0).then_some(None),
-                    raw_mip0: (base == 0 && tiled_slice.len() >= needed as usize && is_uncached_wc(addr))
+                    raw_mip0: (base == 0 && tiled_slice.len() >= needed as usize && keep_raw)
                         .then(|| tiled_slice[..needed as usize].to_vec()),
                     rest: Vec::new(),
                 };
@@ -345,7 +358,7 @@ pub(super) fn detile_placed_with_layout(
         log_fail("detile refused");
         return CpuDetiledLevels {
             mip0: (base == 0).then_some(None),
-            raw_mip0: (base == 0 && tiled_slice.len() >= needed as usize && is_uncached_wc(addr))
+            raw_mip0: (base == 0 && tiled_slice.len() >= needed as usize && keep_raw)
                 .then(|| tiled_slice[..needed as usize].to_vec()),
             rest: Vec::new(),
         };
@@ -374,7 +387,7 @@ pub(super) fn detile_placed_with_layout(
         if let Some(det) = mip0_bytes {
             (Some(Some(det)), None)
         } else {
-            let cached_raw = if is_uncached_wc(addr) && tiled_slice.len() >= needed as usize {
+            let cached_raw = if keep_raw && tiled_slice.len() >= needed as usize {
                 Some(tiled_slice[..needed as usize].to_vec())
             } else {
                 None

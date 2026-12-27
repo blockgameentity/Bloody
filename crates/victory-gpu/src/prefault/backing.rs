@@ -120,6 +120,35 @@ mod tests {
         assert!(!commit(-1, 0, 4096), "a refusal is told");
     }
 
+    #[test]
+    fn a_store_beside_the_commit_is_never_lost() {
+        let len = 4 * MIB;
+        for round in 1..=30u8 {
+            let fd = memfd(len);
+            let p = view(fd, len) as usize;
+            let start = std::sync::Barrier::new(3);
+            std::thread::scope(|s| {
+                for t in 0..2usize {
+                    let start = &start;
+                    s.spawn(move || {
+                        start.wait();
+                        for page in (0..len as usize / 4096).rev().filter(|n| n % 2 == t) {
+                            // SAFETY: inside the mapping, in a page of this thread alone.
+                            unsafe { ((p + page * 4096 + 7) as *mut u8).write_volatile(round) };
+                        }
+                    });
+                }
+                start.wait();
+                assert!(commit(fd, 0, len));
+            });
+            // SAFETY: inside the mapping; the writers are done.
+            let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, len as usize) };
+            assert!(bytes.iter().enumerate().all(|(i, b)| *b == if i % 4096 == 7 { round } else { 0 }), "round {round}");
+            // SAFETY: both are ours.
+            unsafe { (libc::munmap(p as *mut _, len as usize), libc::close(fd)) };
+        }
+    }
+
     /// `cargo nextest run -p victory-gpu --lib --release --run-ignored only bench_mmap_beside --no-capture`
     #[test]
     #[ignore = "timing: prints how long another thread's mmap waits"]

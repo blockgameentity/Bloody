@@ -425,8 +425,15 @@ pub(crate) fn sampled_placed_view(
             super::made::retire(key);
             return None;
         }
+        let copy = super::content_hash::copy_beside_title(addr, if source.covers(span) { span } else { reads });
+        if let Some(None) = copy {
+            *uploaded = false;
+            super::made::retire(key);
+            return None;
+        }
+        let copy = copy.flatten();
         let detiling = crate::counters::time(crate::counters::Stage::Detile);
-        let cpu = super::detile::detile_placed_with_layout(addr, &layout, img_desc, needed, base, mip_shift);
+        let cpu = super::detile::detile_placed_with_layout(addr, copy.as_deref(), &layout, img_desc, needed, base, mip_shift);
         detiling.done();
         let mut levels: smallvec::SmallVec<[((u32, u32), &[u8]); 16]> = smallvec::SmallVec::with_capacity(1 + cpu.rest.len());
         if let Some(detiled) = &cpu.mip0 {

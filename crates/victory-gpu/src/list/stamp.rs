@@ -312,8 +312,7 @@ fn stamp_slot_inner(slot_addr: u64, expected: Option<[u32; 3]>, heap: Option<usi
             let view_dxgi = srv_desc.map_or(0, |d| d[0]);
             let plane = crate::target::Plane::from_dxgi(view_dxgi);
             let desc = held.as_ref().map(crate::resource::pin::Pin::desc);
-            let shape = resolved_shape(false, srv_desc.as_ref().map(|d| &d[..]), desc.as_ref());
-            let first = if plane == crate::target::Plane::Default { srv_desc.map_or(0, |d| committed_mip(crate::resource::first_mip(&d), false)) } else { 0 };
+            let (first, shape) = encode::committed_sampled(srv_desc.as_ref().map(|d| &d[..]), plane, desc.as_ref());
             super::table_shared::note_texture(res, true);
             let epoch = super::stamp_frame_keep::epoch_before(res);
             let slot = crate::pipeline::vulkan::bind_sampled_texture(res, first, plane, view_dxgi, shape);

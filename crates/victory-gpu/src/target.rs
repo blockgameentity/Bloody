@@ -131,6 +131,11 @@ pub(crate) use inplace::{
     take_pending as take_remake_pending,
 };
 mod content_hash;
+#[cfg(test)]
+pub(crate) use content_hash::BESIDE_TITLE;
+pub(crate) use content_hash::title_bytes;
+#[cfg(all(test, target_os = "linux"))]
+mod beside_title_tests;
 mod dirty;
 pub(crate) mod freshen;
 pub(crate) mod heap_fresh;
@@ -180,7 +185,10 @@ pub(crate) use storage::{storage_placed_view, storage_read_view, storage_view};
 pub(crate) mod warm_list;
 pub(crate) use level::{Level, refresh as refresh_level, refresh_rect};
 use made::{linear_mip0, span, track_writable_phys};
+#[cfg(test)]
+pub(crate) use made::uploaded as test_uploaded;
 pub(crate) use made::{
+    shows_memory,
     memory_changed, memory_changed_kind, missed, missed_count, note_bound_slot,
     dirty_snapshot, is_dirty, note_bound_storage_slot, prefetch_dirty, retire, retire_resource, stale, touch,
 };

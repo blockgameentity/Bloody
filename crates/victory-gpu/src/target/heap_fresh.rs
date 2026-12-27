@@ -7,24 +7,36 @@
 //!
 //! The thread `heap-fresh` looks at the marks ten times a second: those of placed textures with a slot in the heap whose memory was quiet for
 //! [`QUIET_MS`] (or written for `MAX_DEFER_MS`) are compared with their memory and, when it differs, made again as before a bake
-//! ([`super::freshen`]): in place when that is possible (the slots stand), else given up and stamped again. An image the GPU wrote or copied
-//! into is left alone, and so is one whose memory is not mapped now. At most [`PASS_BYTES`] a pass, last written first.
+//! ([`super::freshen`]): in place when that is possible (the slots stand), else as a new image, made before the slots are stamped again. An image the GPU wrote or copied
+//! into is left alone, and so is one whose memory is not mapped now. How often one texture
+//! is made again and what a pass may cost: [`pace`]. The oldest write goes first, a texture looked at a moment ago behind the others.
 //!
-//! `VICTORY_HEAP_FRESH=0` = the old behaviour. Counters `heap_fresh.*`: `same`, `remade`, `gone`, `kept` (GPU contents), `unmapped`,
-//! `waiting` (left for the next pass), `arrays` (remade or gone, with layers).
+//! `VICTORY_HEAP_FRESH=0` = the old behaviour. Counters `heap_fresh.*`: `same`, `remade`, `gone`, `again` (of those two: made again before, a
+//! short while ago), `remade_bytes`, `hashed_bytes`, `kept` (GPU contents), `unmapped`, `unnamed` (no descriptor in the heap names it any
+//! more: left to the next bind; asked again, and counted, once a second), `arrays` (remade or gone, with layers); as they are now: `waiting` (no room in the last pass), `held`
+//! (made again too often). The log names the textures made again most often once a minute.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use rustc_hash::FxHashMap;
 
-use super::freshen::{Fresh, freshen};
+use super::freshen::{Fresh, freshen_with};
 use super::{dirty, made};
+
+#[path = "heap_fresh_pace.rs"]
+mod pace;
+use pace::{Budget, Pace};
 
 const EVERY: Duration = Duration::from_millis(100);
 /// Longer than the quiet time of a bind (`VICTORY_DIRTY_QUIET_MS`): a stamp after this look takes the mark itself.
 pub(super) const QUIET_MS: u64 = 100;
-const PASS_BYTES: u64 = 16 << 20;
+/// Hashing costs about 0.1 ms a MiB of a thread nobody waits for.
+const HASH_BYTES: u64 = 64 << 20;
+const REMAKE_BYTES: u64 = 16 << 20;
+/// A remake costs no less than this many bytes, however small the texture (0.7 ms each in w421, mostly finding its memory).
+const REMAKE_LEAST: u64 = 128 << 10;
+const HOTTEST_MS: u64 = 60_000;
 const LOGGED: u64 = 64;
 
 macro_rules! tallies {
@@ -36,7 +48,7 @@ macro_rules! tallies {
         }
     };
 }
-tallies!(same, remade, gone, kept, unmapped, waiting, arrays);
+tallies!(same, remade, gone, again, remade_bytes, hashed_bytes, kept, unmapped, unnamed, waiting, held, arrays);
 
 /// Starts the thread, once (`list::heap_roots`, with its own worker).
 pub(crate) fn start() {
@@ -47,11 +59,12 @@ pub(crate) fn start() {
         }
         crate::counters::register_provider(fields);
         let run = || {
+            super::content_hash::BESIDE_TITLE.set(true);
             let mut looked = Looked::default();
             loop {
                 std::thread::sleep(EVERY);
                 if crate::record::shared().is_some() {
-                    pass(&mut looked, dirty::now_ms(), PASS_BYTES, |key| freshen(key, true, &mut 0).0);
+                    pass(&mut looked, dirty::now_ms(), |key| crate::list::heap_owners::named(key as u64), again);
                 }
             }
         };
@@ -61,42 +74,92 @@ pub(crate) fn start() {
     });
 }
 
-/// The marks that need no second look, by the number of the mark: a new write is a new mark.
-#[derive(Default)]
-struct Looked(FxHashMap<usize, u64>);
+/// Nothing reads these images for the last time, as before a bake, but they may be on screen.
+fn again(key: usize) -> Fresh {
+    freshen_with(key, &mut 0, crate::pipeline::vulkan::remake_placed_shown).0
+}
+
+struct Looked {
+    /// The marks that need no second look for now, by the number of the mark: a new write is a new mark.
+    skip: FxHashMap<usize, u64>,
+    skip_until: u64,
+    pace: Pace,
+    hash: Budget,
+    remake: Budget,
+    told: u64,
+}
+
+impl Default for Looked {
+    fn default() -> Self {
+        Self {
+            skip: FxHashMap::default(),
+            skip_until: 0,
+            pace: Pace::default(),
+            hash: Budget::new(HASH_BYTES, HASH_BYTES),
+            remake: Budget::new(REMAKE_BYTES, 4 * REMAKE_BYTES),
+            told: 0,
+        }
+    }
+}
 
 /// One look at the marks; how many images were not those of their memory.
-fn pass(looked: &mut Looked, now: u64, mut bytes: u64, mut fresh: impl FnMut(usize) -> Fresh) -> usize {
-    let mut marks = dirty::settled(now, QUIET_MS);
-    marks.sort_unstable_by_key(|m| std::cmp::Reverse(m.last_ms));
-    let mut then = std::mem::take(&mut looked.0);
-    let mut old = 0;
-    for m in marks {
+fn pass(looked: &mut Looked, now: u64, named: impl Fn(usize) -> bool, mut fresh: impl FnMut(usize) -> Fresh) -> usize {
+    let Looked { skip, skip_until, pace, hash, remake, told } = looked;
+    hash.next_pass();
+    remake.next_pass();
+    if now >= *skip_until {
+        // The heap may name one again without a stamp that looks at the mark.
+        skip.clear();
+        *skip_until = now + 1000;
+    }
+    let mut then = std::mem::take(skip);
+    let mut held = 0;
+    let mut turns = Vec::new();
+    for m in dirty::settled(now, QUIET_MS) {
         let key = m.key;
         if then.remove(&key) == Some(m.seq) {
-            looked.0.insert(key, m.seq);
+            skip.insert(key, m.seq);
             continue;
         }
-        let ours = crate::list::heap_owners::has(key as u64) && super::DESCRIPTIONS.get(key).is_some_and(|d| !d.gpu_writable());
-        let kept = ours && made::copied::must_stay(key);
-        if !ours || kept {
-            tally::kept.fetch_add(u64::from(kept), Relaxed);
-            looked.0.insert(key, m.seq);
+        let desc = super::DESCRIPTIONS.get(key).filter(|d| !d.gpu_writable() && crate::list::heap_owners::has(key as u64));
+        let Some(desc) = desc else {
+            skip.insert(key, m.seq);
             continue;
+        };
+        match pace.turn(key, &desc, m.first_ms, now) {
+            Some(turn) => turns.push((turn, desc, m)),
+            None => held += 1,
         }
+    }
+    tally::held.store(held, Relaxed);
+    turns.sort_unstable_by_key(|(turn, _, m)| (*turn, m.key));
+    let (mut old, mut waiting) = (0, 0);
+    for (_, desc, m) in turns {
+        let key = m.key;
         let Some((start, end)) = made::span_of_made(key) else { continue };
+        let size = end - start;
+        let cost = size.max(REMAKE_LEAST);
+        // The mark is gone once it is looked at, so there has to be room for the remake too.
+        // Nothing goes past one that waits, or small ones would keep a large one waiting for good.
+        if waiting != 0 || !hash.has(size) || !remake.has(cost) {
+            waiting += 1;
+            continue;
+        }
+        let kept = made::copied::must_stay(key);
+        if kept || !named(key) {
+            (if kept { &tally::kept } else { &tally::unnamed }).fetch_add(1, Relaxed);
+            skip.insert(key, m.seq);
+            continue;
+        }
         if crate::resource::readable_end(start).is_none_or(|r| r < end) {
             tally::unmapped.fetch_add(1, Relaxed);
             continue;
         }
-        // One larger than a whole pass goes alone.
-        if end - start > bytes && bytes < PASS_BYTES {
-            tally::waiting.fetch_add(1, Relaxed);
-            continue;
-        }
-        bytes = bytes.saturating_sub(end - start);
         let shape = super::TARGETS.with_ref(key, |t| t.image.description());
         let got = fresh(key);
+        hash.take(size);
+        tally::hashed_bytes.fetch_add(size, Relaxed);
+        let again = pace.looked(key, &desc, got != Fresh::Same, now);
         let n = match got {
             Fresh::Same => &tally::same,
             Fresh::Remade => &tally::remade,
@@ -106,6 +169,9 @@ fn pass(looked: &mut Looked, now: u64, mut bytes: u64, mut fresh: impl FnMut(usi
         if got == Fresh::Same {
             continue;
         }
+        remake.take(cost);
+        tally::remade_bytes.fetch_add(size, Relaxed);
+        tally::again.fetch_add(u64::from(again), Relaxed);
         old += 1;
         let layers = shape.map_or(0, |d| d.layers);
         let array = layers > 1 && tally::arrays.fetch_add(1, Relaxed) < LOGGED;
@@ -116,6 +182,13 @@ fn pass(looked: &mut Looked, now: u64, mut bytes: u64, mut fresh: impl FnMut(usi
                 first_write_ms_ago = now.saturating_sub(m.first_ms), last_write_ms_ago = now.saturating_sub(m.last_ms),
                 frame = crate::frame::current(), "a heap texture was older than its memory"
             );
+        }
+    }
+    tally::waiting.store(waiting, Relaxed);
+    if now.saturating_sub(*told) >= HOTTEST_MS {
+        *told = now;
+        for (key, desc, remakes) in pace.hottest(8, now) {
+            tracing::info!(addr = format_args!("{key:#x}"), ?desc, remakes, "a heap texture is made again often");
         }
     }
     old
@@ -138,9 +211,9 @@ mod tests {
         buf.as_ptr() as u64
     }
 
-    fn asked(looked: &mut Looked, now: u64, bytes: u64, ours: &[usize]) -> Vec<usize> {
+    fn asked(looked: &mut Looked, now: u64, ours: &[usize]) -> Vec<usize> {
         let mut keys = Vec::new();
-        pass(looked, now, bytes, |key| {
+        pass(looked, now, |_| true, |key| {
             if ours.contains(&key) {
                 keys.push(key);
             }
@@ -165,10 +238,10 @@ mod tests {
             assert_eq!(made::memory_changed(start, start + 0x2000), 1);
         }
         let mut looked = Looked::default();
-        assert!(asked(&mut looked, dirty::now_ms(), PASS_BYTES, &[heap, table]).is_empty(), "still being written");
-        assert_eq!(asked(&mut looked, LATER, PASS_BYTES, &[heap, table]), [heap], "a texture of a root table has its next bind");
+        assert!(asked(&mut looked, dirty::now_ms(), &[heap, table]).is_empty(), "still being written");
+        assert_eq!(asked(&mut looked, LATER, &[heap, table]), [heap], "a texture of a root table has its next bind");
         assert!(!dirty::is_dirty(heap) && dirty::is_dirty(table));
-        assert!(asked(&mut looked, LATER, PASS_BYTES, &[heap, table]).is_empty(), "once");
+        assert!(asked(&mut looked, LATER, &[heap, table]).is_empty(), "once");
         crate::list::heap_owners::take(heap as u64);
         crate::target::retire(heap);
         crate::target::retire(table);
@@ -187,15 +260,71 @@ mod tests {
             buf.fill(9);
             made::memory_changed(start, start + 0x2000);
         }
-        let mut looked = Looked::default();
-        let first = asked(&mut looked, LATER, 0x2000, &keys);
+        let mut looked = Looked { hash: Budget::new(0x2000, 0x2000), ..Default::default() };
+        let first = asked(&mut looked, LATER, &keys);
         assert_eq!(first.len(), 1, "room for one");
-        let second = asked(&mut looked, LATER, 0x2000, &keys);
+        let second = asked(&mut looked, LATER, &keys);
         assert_eq!(second.len(), 1);
         assert!(first[0] != second[0] && !first.contains(&keys[0]) && !second.contains(&keys[0]), "the copy would be lost");
         for key in keys {
             crate::list::heap_owners::take(key as u64);
             crate::target::retire(key);
         }
+    }
+
+    /// Eight hot textures use up every pass; a face streamed in once more is not behind them.
+    #[test]
+    fn a_texture_written_once_late_is_made_again_beside_ones_rewritten_for_ever() {
+        let _serial = crate::test_serial::lock();
+        let hot: Vec<usize> = (0..8).map(|i| 0xF4E7_0000 + i * 0x100).collect();
+        let face = 0xF4E7_8000usize;
+        let mut bufs = vec![vec![0u8; 0x2000]; 9];
+        let starts: Vec<u64> = hot.iter().chain([&face]).zip(&bufs).enumerate().map(|(i, (&key, buf))| image(key, buf, Some(0x7300 + i as u64 * 32))).collect();
+        // Room for four remakes a pass.
+        let mut looked = Looked { remake: Budget::new(4 * REMAKE_LEAST, 4 * REMAKE_LEAST), ..Default::default() };
+        let begun = dirty::now_ms() + 1_000_000;
+        let (mut shown, mut remakes) = (None, 0);
+        for i in 0..100u64 {
+            let now = begun + i * 100;
+            for k in (0..8).chain((i == 50).then_some(8)) {
+                bufs[k].fill(i as u8 + 1);
+                std::hint::black_box(&bufs[k]);
+                // Written long enough ago for this pass.
+                dirty::mark_at([if k == 8 { face } else { hot[k] }], 0, now - QUIET_MS);
+            }
+            assert_eq!(starts.len(), 9);
+            for key in asked(&mut looked, now, &[&hot[..], &[face]].concat()) {
+                if key == face {
+                    shown.get_or_insert(i);
+                } else {
+                    remakes += 1;
+                }
+                let k = hot.iter().position(|&h| h == key).unwrap_or(8);
+                made::uploaded(key, starts[k], 0x2000, &ResourceDesc::sampled(71, 64, 64));
+            }
+        }
+        assert!(shown.is_some_and(|i| (50..=51).contains(&i)), "{shown:?}");
+        assert!((40..=88).contains(&remakes), "{remakes} remakes of eight textures in 10 s, 100 writes each");
+        for key in hot.into_iter().chain([face]) {
+            crate::list::heap_owners::take(key as u64);
+            crate::target::retire(key);
+        }
+    }
+
+    #[test]
+    fn a_texture_no_descriptor_names_is_left_to_its_next_bind() {
+        let _serial = crate::test_serial::lock();
+        let key = 0xF4E7_9000usize;
+        let mut buf = vec![0u8; 0x2000];
+        let start = image(key, &buf, Some(0x7500));
+        buf.fill(9);
+        std::hint::black_box(&buf);
+        made::memory_changed(start, start + 0x2000);
+        let mut looked = Looked::default();
+        pass(&mut looked, LATER, |k| k != key, |k| if k == key { panic!("looked at") } else { freshen_as(k) });
+        assert!(dirty::is_dirty(key), "the bind still sees the mark");
+        assert_eq!(asked(&mut looked, LATER + 1000, &[key]), [key], "named again");
+        crate::list::heap_owners::take(key as u64);
+        crate::target::retire(key);
     }
 }
