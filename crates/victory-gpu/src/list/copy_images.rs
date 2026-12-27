@@ -138,7 +138,19 @@ pub(super) fn texture_to_texture(
     drop(recorded);
     crate::target::gpu_writes_image(dst.resource as usize);
     let memory = (dst_ptr as u64, dst_ptr as u64 + crate::resource::texture_layout(&dst_desc).map_or(0, |l| l.size));
-    super::bake_witness::copied(list, dst.resource, memory, src.resource, d_mip);
+    let (sw, sh) = (right - left, bottom - top);
+    let (dw, dh) = match (
+        victory_vulkan::footprint::block_size(handles::format(from_format)),
+        victory_vulkan::footprint::block_size(handles::format(to_format)),
+    ) {
+        (Some((sbx, sby, _)), Some((dbx, dby, _))) => (
+            sw.div_ceil(sbx as u32) * dbx as u32,
+            sh.div_ceil(sby as u32) * dby as u32,
+        ),
+        _ => (sw, sh),
+    };
+    let rect = (x, y, dw.min(d_w.saturating_sub(x)), dh.min(d_h.saturating_sub(y)));
+    super::bake_witness::copied(list, dst.resource, memory, src.resource, d_mip, rect);
     if first_seen_pair(from_format, to_format) {
         tracing::info!(
             source = crate::resource::summary(src.resource),

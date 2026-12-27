@@ -892,6 +892,14 @@ pub(crate) fn gpu_written(key: usize) -> bool {
     maybe_written(key as u64) && TRACKER.read().as_ref().is_some_and(|t| t.is_written(key))
 }
 
+/// The frame of the last storage bind on `key`, if it was GPU-written.
+pub(crate) fn last_storage_frame(key: usize) -> Option<u64> {
+    if !maybe_written(key as u64) {
+        return None;
+    }
+    TRACKER.read().as_ref()?.entry(key).filter(|e| e.written).map(|e| e.last_storage_frame)
+}
+
 fn fields(out: &mut Vec<(String, u64)>) {
     let (a, b) = (STALE_READ[0].load(Relaxed), STALE_READ[1].load(Relaxed));
     out.push(("hazard.stale_image_read".into(), a + b));

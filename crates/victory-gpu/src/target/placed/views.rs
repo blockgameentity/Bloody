@@ -48,6 +48,245 @@ pub(super) fn alias_view_dxgi_with(on: bool, view_dxgi: u32, resource_dxgi: u32,
     if on && view_dxgi == 0 && plane == Plane::Default { resource_dxgi } else { view_dxgi }
 }
 
+static MISMATCH_COUNT: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_MISMATCH_COUNT: AtomicU64 = AtomicU64::new(0);
+static FORMAT_ALIAS_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn register_desc_check_counters(out: &mut Vec<(String, u64)>) {
+    out.push(("placed_cache.target_desc_mismatch".to_owned(), MISMATCH_COUNT.load(Ordering::Relaxed)));
+    out.push(("placed_cache.written_desc_mismatch".to_owned(), WRITTEN_MISMATCH_COUNT.load(Ordering::Relaxed)));
+    out.push(("placed_cache.target_format_alias".to_owned(), FORMAT_ALIAS_COUNT.load(Ordering::Relaxed)));
+}
+
+#[cold]
+fn init_placed_desc_check(slot: &std::sync::atomic::AtomicU8) -> bool {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| crate::counters::register_provider(register_desc_check_counters));
+    let on = std::env::var_os("VICTORY_PLACED_DESC_CHECK").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+/// `VICTORY_PLACED_DESC_CHECK=0` = old behavior: `sampled_placed_view` reuses
+/// an existing `TARGETS[addr]` without comparing its description to `desc`.
+#[inline]
+pub(super) fn placed_desc_check_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_placed_desc_check(&ON),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExistingMatch {
+    Exact,
+    /// GPU-written image with same geometry and compatible uncompressed format: served as before.
+    FormatAlias,
+    /// GPU-written image with different geometry or incompatible format: served as before (content is nowhere else) and counted apart.
+    WrittenMismatch,
+    /// Read-only image with different `phys_signature()`: retired and remade.
+    ReadonlyMismatch,
+}
+
+fn format_alias_compatible(existing_dxgi: u32, wanted_dxgi: u32) -> bool {
+    if existing_dxgi == wanted_dxgi {
+        return true;
+    }
+    let (Some(a), Some(b)) = (
+        victory_vulkan::format::from_console(existing_dxgi),
+        victory_vulkan::format::from_console(wanted_dxgi),
+    ) else {
+        return false;
+    };
+    if a == b {
+        return true;
+    }
+    let color = ash::vk::ImageAspectFlags::COLOR;
+    let (aa, ab) = (victory_vulkan::format::aspect(a), victory_vulkan::format::aspect(b));
+    if aa == color && ab == color {
+        return victory_vulkan::format::view_format_compatible(a, b);
+    }
+    if aa != color && ab == color {
+        return matches!(
+            (crate::resource::element(existing_dxgi), crate::resource::element(wanted_dxgi)),
+            (Some((x, 1)), Some((y, 1))) if x == y
+        );
+    }
+    false
+}
+
+/// Whether an existing target described by `existing` may serve a placed SRV
+/// asking for `wanted`. Read-only images require an exact `phys_signature()`
+/// (`ReadonlyMismatch` otherwise). GPU-written images are never retired here
+/// because their content exists nowhere else: compatible uncompressed aliases
+/// return `FormatAlias`, and shape or incompatible-format differences return
+/// `WrittenMismatch` (count and log only).
+pub(super) fn placed_existing_matches(
+    existing: &ResourceDesc,
+    wanted: &ResourceDesc,
+    gpu_written: bool,
+) -> ExistingMatch {
+    if existing.phys_signature() == wanted.phys_signature() {
+        return ExistingMatch::Exact;
+    }
+    if !gpu_written {
+        return ExistingMatch::ReadonlyMismatch;
+    }
+    let same_geom = (
+        existing.dimension,
+        existing.width,
+        existing.height,
+        existing.depth_or_array_size,
+        existing.mip_count(),
+        existing.sample_count,
+    ) == (
+        wanted.dimension,
+        wanted.width,
+        wanted.height,
+        wanted.depth_or_array_size,
+        wanted.mip_count(),
+        wanted.sample_count,
+    );
+    if same_geom && format_alias_compatible(existing.format, wanted.format) {
+        ExistingMatch::FormatAlias
+    } else {
+        ExistingMatch::WrittenMismatch
+    }
+}
+
+pub(super) fn check_target_desc_with(
+    on: bool,
+    addr: u64,
+    existing: Option<&ResourceDesc>,
+    wanted: &ResourceDesc,
+    gpu_written: bool,
+    last_write_frame: Option<u64>,
+) -> (ExistingMatch, Option<(u32, u32, u32, u32, u32)>) {
+    if !on {
+        return (ExistingMatch::Exact, None);
+    }
+    match existing {
+        Some(prev) => {
+            let written = gpu_written || prev.gpu_writable();
+            let m = placed_existing_matches(prev, wanted, written);
+            match m {
+                ExistingMatch::FormatAlias => {
+                    let n = FORMAT_ALIAS_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_power_of_two() {
+                        tracing::info!(
+                            n,
+                            addr = format_args!("{addr:#x}"),
+                            existing_fmt = prev.format,
+                            wanted_fmt = wanted.format,
+                            size = ?(wanted.width, wanted.height),
+                            mips = wanted.mip_count(),
+                            "placed SRV reuses a GPU-written image under a compatible alias format"
+                        );
+                    }
+                }
+                ExistingMatch::WrittenMismatch => {
+                    let n = WRITTEN_MISMATCH_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 32 {
+                        tracing::warn!(
+                            n,
+                            addr = format_args!("{addr:#x}"),
+                            last_write_frame = ?last_write_frame,
+                            released_or_remapped_since = "not_seen_by_retire",
+                            rewritten_since = "unknown",
+                            existing = ?(prev.dimension, prev.width, prev.height, prev.depth_or_array_size, prev.mip_count(), prev.format, prev.layout, prev.flags),
+                            wanted = ?(wanted.dimension, wanted.width, wanted.height, wanted.depth_or_array_size, wanted.mip_count(), wanted.format, wanted.layout, wanted.flags),
+                            "GPU-written placed target differs from view description; keeping it (content is nowhere else)"
+                        );
+                    }
+                }
+                ExistingMatch::ReadonlyMismatch => {
+                    let n = MISMATCH_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_power_of_two() {
+                        tracing::warn!(
+                            n,
+                            addr = format_args!("{addr:#x}"),
+                            existing = ?(prev.dimension, prev.width, prev.height, prev.depth_or_array_size, prev.mip_count(), prev.format, prev.layout),
+                            wanted = ?(wanted.dimension, wanted.width, wanted.height, wanted.depth_or_array_size, wanted.mip_count(), wanted.format, wanted.layout),
+                            "read-only placed target at recycled address does not match the new description; retiring it"
+                        );
+                    }
+                }
+                ExistingMatch::Exact => {}
+            }
+            (m, None)
+        }
+        None if gpu_written => (ExistingMatch::Exact, None),
+        None => (
+            ExistingMatch::Exact,
+            Some((
+                wanted.width as u32,
+                wanted.height,
+                if wanted.dimension == crate::resource::TEXTURE_3D {
+                    u32::from(wanted.depth_or_array_size).max(1)
+                } else {
+                    1
+                },
+                wanted.array_layers(),
+                wanted.mip_count(),
+            )),
+        ),
+    }
+}
+
+pub(super) fn image_geom_matches(
+    img_desc: victory_vulkan::image::Description,
+    mip_shift: u32,
+    want: (u32, u32, u32, u32, u32),
+) -> bool {
+    let s = mip_shift;
+    img_desc.width == (want.0 >> s).max(1)
+        && img_desc.height == (want.1 >> s).max(1)
+        && img_desc.depth == (want.2 >> s).max(1)
+        && img_desc.layers == want.3
+        && img_desc.mips == want.4.saturating_sub(s).max(1)
+}
+
+/// Checks an existing `TARGETS[key]` before `sampled_placed_view` reuses it
+/// directly by address. Returns `None` only when a **read-only** mismatched
+/// image was retired so the caller makes a new one. GPU-written images are
+/// never retired here (their content is nowhere else; tracked release/remap
+/// already retires them in `retire_resource` / `memory_changed_kind`, and
+/// content writes are not tracked for `writable` targets).
+///
+/// Lock & lifetime note: no `TARGETS`, `DESCRIPTIONS`, or `hazard` lock is
+/// held when `made::retire(key)` runs (every read guard has already dropped).
+/// `made::retire` calls `forget_texture_slots`, `table_cache::bump_texture`,
+/// and hands the old `Target` to `crate::remap::retire` (the retire ring), so
+/// no recorded list can observe a freed view or keep showing the retired image.
+pub(super) fn check_and_prepare_direct_hit(
+    key: usize,
+    addr: u64,
+    desc: &ResourceDesc,
+) -> Option<Option<(u32, u32, u32, u32, u32)>> {
+    if !placed_desc_check_enabled() || !TARGETS.contains(key) {
+        return Some(None);
+    }
+    let existing = DESCRIPTIONS.get(key);
+    let written = crate::hazard::gpu_written(key);
+    let last_write_frame = written.then(|| crate::hazard::last_storage_frame(key)).flatten();
+    let (verdict, geom) = check_target_desc_with(true, addr, existing.as_ref(), desc, written, last_write_frame);
+    if verdict == ExistingMatch::ReadonlyMismatch {
+        // Re-check before retiring so a concurrent thread that replaced `key`
+        // with a matching or GPU-written image is never torn down.
+        if DESCRIPTIONS.get(key).as_ref().is_some_and(|now| {
+            placed_existing_matches(now, desc, crate::hazard::gpu_written(key) || now.gpu_writable())
+                == ExistingMatch::ReadonlyMismatch
+        }) {
+            crate::hazard::retiring(key, crate::hazard::Reason::DescChanged);
+            super::super::made::retire(key);
+        }
+        return None;
+    }
+    Some(geom)
+}
+
 /// Read-only probe for [`view_from`]:
 /// - `Some(Some(raw))` = cached/default view hit under a shared read lock.
 /// - `Some(None)` = guaranteed `None` (e.g. `rel >= d.mips`) without creating a view.

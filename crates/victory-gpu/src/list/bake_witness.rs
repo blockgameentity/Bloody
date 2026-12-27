@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Rel
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use victory_vulkan::copy_memory::{ImageToBuffer, Staging, grid_stride};
 use victory_vulkan::stream::{Command, Stream, handles};
 
@@ -31,10 +31,11 @@ const AFTER: Duration = Duration::from_secs(3);
 const LOOKS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(20)];
 const PIECE: usize = 4096;
 const PIECES: usize = 1024;
-/// Textures read again in one submission, textures watched, lines a kind.
+/// Textures read again in one submission, textures watched, lines a kind, lines per `(what, key)`.
 const AT_ONCE: usize = 4;
 const WATCHED: usize = 512;
 const LINES: u64 = 300;
+const LINES_PER_KEY: u32 = 12;
 const UNREAD: u8 = 0xA5;
 
 macro_rules! tallies {
@@ -48,7 +49,8 @@ macro_rules! tallies {
 }
 // textures: watched. reads: looked at. zero, flat: of a copy, a target or a later look. source_zero: of a source. unread: the copy never ran.
 // full: no room for a read. first_empty, lower_empty: copies of level 0 / of a lower level of 16 blocks and more that hold nothing.
-tallies!(textures, reads, zero, flat, source_zero, unread, full, replaced, retired, covered, first_empty, lower_empty);
+// replaced: the baked resource's own image changed or vanished. mem_other: a different placed image sits at its memory address.
+tallies!(textures, reads, zero, flat, source_zero, unread, full, replaced, mem_other, retired, covered, first_empty, lower_empty);
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -129,8 +131,14 @@ impl Ring {
     }
 }
 
-/// The part of level `level` of `s` that is read: the command's rectangle `(offset, extent, grid)`, its bytes and those of a block.
+/// The part of level `level` of `s` that is read (inside `rect = (x, y, w, h)` when given): the command's rectangle `(offset, extent, grid)`,
+/// its bytes and those of a block.
+#[cfg(test)]
 fn part(s: &Shown, level: u32) -> Option<((u32, u32), (u32, u32), (u32, u32), usize, usize)> {
+    part_in(s, level, None)
+}
+
+fn part_in(s: &Shown, level: u32, rect: Option<(u32, u32, u32, u32)>) -> Option<((u32, u32), (u32, u32), (u32, u32), usize, usize)> {
     let format = handles::format(s.format);
     if victory_vulkan::format::aspect(format) != ash::vk::ImageAspectFlags::COLOR || level >= s.mips {
         return None;
@@ -138,20 +146,25 @@ fn part(s: &Shown, level: u32) -> Option<((u32, u32), (u32, u32), (u32, u32), us
     let (bx, by, bytes) = victory_vulkan::footprint::block_size(format)?;
     let (bx, by) = (bx as u32, by as u32);
     let (w, h) = ((s.size.0 >> level).max(1), (s.size.1 >> level).max(1));
-    if (bx, by) == (1, 1) && w >= 16 && h >= 16 {
+    if rect.is_none() && (bx, by) == (1, 1) && w >= 16 && h >= 16 {
         let stride = grid_stride(format) as usize;
         return Some(((0, 0), (w, h), (16, 16), 256 * stride, stride)).filter(|p| p.3 <= PIECE);
     }
+    let (rx, ry, rw, rh) = rect.map_or((0, 0, w, h), |(x, y, rw, rh)| {
+        let x = x.min(w.saturating_sub(1));
+        let y = y.min(h.saturating_sub(1));
+        (x, y, rw.max(1).min(w - x), rh.max(1).min(h - y))
+    });
     let most = if (bx, by) == (1, 1) { 16 } else { 64 };
-    let (ew, eh) = (w.min(most), h.min(most));
-    let middle = |size: u32, part: u32, block: u32| (size - part) / 2 / block * block;
+    let (ew, eh) = (rw.min(most), rh.min(most));
+    let at = |origin: u32, span: u32, part: u32, block: u32| (origin + (span - part) / 2) / block * block;
     let len = ew.div_ceil(bx) as usize * eh.div_ceil(by) as usize * bytes as usize;
-    Some(((middle(w, ew, bx), middle(h, eh, by)), (ew, eh), (0, 0), len, bytes as usize)).filter(|p| p.3 <= PIECE)
+    Some(((at(rx, rw, ew, bx), at(ry, rh, eh, by)), (ew, eh), (0, 0), len, bytes as usize)).filter(|p| p.3 <= PIECE)
 }
 
-/// Reads level `level` of the image `s` of `key` at the end of `stream` as it is now.
-fn read(stream: &mut Stream, key: usize, s: Shown, level: u32, what: &'static str, program: &'static str) {
-    let Some((offset, extent, grid, len, block)) = part(&s, level) else { return };
+/// Reads level `level` of the image `s` of `key` (inside `rect` when given) at the end of `stream` as it is now.
+fn read(stream: &mut Stream, key: usize, s: Shown, level: u32, rect: Option<(u32, u32, u32, u32)>, what: &'static str, program: &'static str) {
+    let Some((offset, extent, grid, len, block)) = part_in(&s, level, rect) else { return };
     let mut ring = RING.lock();
     let Some(ring) = ring.get_or_insert_with(Ring::new).as_mut() else { return };
     let Some(piece) = ring.free.pop() else {
@@ -167,8 +180,8 @@ fn read(stream: &mut Stream, key: usize, s: Shown, level: u32, what: &'static st
     ring.reads.push(Read { piece, len, block, what, program, key, level, shown: s, frame: crate::frame::current(), at: Instant::now() });
 }
 
-/// A copy into level `level` of texture `to` (memory `memory`) was just recorded into `list`.
-pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level: u32) {
+/// A copy into rectangle `rect = (x, y, w, h)` of level `level` of texture `to` (memory `memory`) was just recorded into `list`.
+pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level: u32, rect: (u32, u32, u32, u32)) {
     if !on() || (COUNT.load(Relaxed) == 0 && !super::bake::is_one(list)) {
         return;
     }
@@ -187,12 +200,12 @@ pub(super) fn copied(list: This, to: This, memory: (u64, u64), from: This, level
     let targets = if level == 0 { super::bake::compressed(list) } else { Vec::new() };
     let Some(mut recorded) = super::vulkan(list) else { return };
     let stream = recorded.stream_mut();
-    read(stream, key, s, level, "copy", program);
+    read(stream, key, s, level, Some(rect), "copy", program);
     for target in targets {
         if let Some(t) = shown(target) {
             // The title bakes a map into the level of a shared target that has the map's size.
             let at = (0..t.mips).find(|&l| (t.size.0 >> l).max(1) == s.size.0).unwrap_or(0);
-            read(stream, target, t, at, "target", program);
+            read(stream, target, t, at, None, "target", program);
         }
     }
     drop(recorded);
@@ -240,7 +253,7 @@ pub(crate) fn later(streams: &mut [Stream]) {
         let seen = held.1.get_or_insert_default();
         let new: Vec<_> = keys.into_iter().filter_map(|(k, p)| shown(k).map(|s| (k, p, s))).filter(|(k, _, s)| seen.insert((*k, s.image))).collect();
         drop(held);
-        new.into_iter().for_each(|(k, p, s)| read(stream, k, s, 0, "source", p));
+        new.into_iter().for_each(|(k, p, s)| read(stream, k, s, 0, None, "source", p));
     }
     if !due {
         return;
@@ -262,17 +275,45 @@ pub(crate) fn later(streams: &mut [Stream]) {
     for (key, at, image, program, baked, levels) in ready {
         let now = shown(key);
         let of_memory = (at != key).then(|| shown(at)).flatten();
-        if now.is_none_or(|s| s.image != image) || of_memory.is_some_and(|s| s.image != image) {
-            if tally::replaced.fetch_add(1, Relaxed) < LINES {
-                tracing::warn!(
-                    key = format_args!("{key:#x}"), memory = format_args!("{at:#x}"), baked, frame = crate::frame::current(), program,
-                    was = format_args!("{image:#x}"), ?now, ?of_memory, "a baked texture: another image shows it"
-                );
+        match classify_later(image, now, of_memory) {
+            LaterState::Same => {}
+            LaterState::Replaced => {
+                if tally::replaced.fetch_add(1, Relaxed) < LINES {
+                    tracing::warn!(
+                        key = format_args!("{key:#x}"), memory = format_args!("{at:#x}"), baked, frame = crate::frame::current(), program,
+                        was = format_args!("{image:#x}"), ?now, ?of_memory, "a baked texture: another image shows it"
+                    );
+                }
+            }
+            LaterState::MemOther { same_shape } => {
+                if tally::mem_other.fetch_add(1, Relaxed) < LINES {
+                    tracing::warn!(
+                        key = format_args!("{key:#x}"), memory = format_args!("{at:#x}"), baked, frame = crate::frame::current(), program,
+                        was = format_args!("{image:#x}"), same_shape, ?now, ?of_memory, "a baked texture: another image sits at its memory"
+                    );
+                }
             }
         }
         let Some(s) = now else { continue };
         tracing::debug!(key = format_args!("{key:#x}"), levels = format_args!("{levels:#b}"), ?s, "a baked texture is read again");
-        (0..s.mips).for_each(|level| read(stream, key, s, level, "later", program));
+        (0..s.mips).for_each(|level| read(stream, key, s, level, None, "later", program));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaterState {
+    Same,
+    Replaced,
+    MemOther { same_shape: bool },
+}
+
+fn classify_later(image: u64, now: Option<Shown>, of_memory: Option<Shown>) -> LaterState {
+    let Some(now) = now.filter(|s| s.image == image) else {
+        return LaterState::Replaced;
+    };
+    match of_memory.filter(|s| s.image != image) {
+        Some(other) => LaterState::MemOther { same_shape: other.format == now.format && other.size == now.size },
+        None => LaterState::Same,
     }
 }
 
@@ -369,31 +410,47 @@ fn look() {
         if r.what == "copy" && (held == Held::Flat || held == Held::Zero && r.len >= 16 * r.block) {
             if r.level == 0 { &tally::first_empty } else { &tally::lower_empty }.fetch_add(1, Relaxed);
         }
-        let n = match held {
-            Held::Unread => &tally::unread,
-            Held::Zero if source => &tally::source_zero,
-            Held::Zero => &tally::zero,
-            Held::Flat if !source => &tally::flat,
+        let (n, logged) = match held {
+            Held::Unread => (&tally::unread, 0u8),
+            Held::Zero if source => (&tally::source_zero, 1),
+            Held::Zero => (&tally::zero, 2),
+            Held::Flat if !source => (&tally::flat, 3),
             _ => {
-                // One good line a texture and look, to set the bad ones against.
+                // One good line a texture and look (and target at any level, e.g. level 3 for 256 maps), to set the bad ones against.
                 static GOOD: AtomicU64 = AtomicU64::new(0);
-                if r.level == 0 && !source && GOOD.fetch_add(1, Relaxed) < 2 * LINES {
+                if (r.level == 0 || r.what == "target") && !source && GOOD.fetch_add(1, Relaxed) < 2 * LINES {
                     let (format, size) = (r.shown.format, r.shown.size);
                     tracing::info!(
-                        what = r.what, key = format_args!("{:#x}", r.key), frame = r.frame, program = r.program, format, ?size,
+                        what = r.what, key = format_args!("{:#x}", r.key), level = r.level, frame = r.frame, program = r.program, format, ?size,
                         hash = format_args!("{hash:016x}"), "a baked texture holds a picture"
                     );
                 }
                 continue;
             }
         };
-        if n.fetch_add(1, Relaxed) < LINES {
+        n.fetch_add(1, Relaxed);
+        static PER_KEY: Mutex<Option<FxHashMap<(&'static str, usize, u8), u32>>> = Mutex::new(None);
+        static SHOWN: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+        let key_ok = {
+            let mut map = PER_KEY.lock();
+            allow_log(map.get_or_insert_default(), (r.what, r.key, held as u8), LINES_PER_KEY)
+        };
+        if key_ok && SHOWN[logged as usize].fetch_add(1, Relaxed) < LINES {
             tracing::warn!(
                 what = r.what, ?held, key = format_args!("{:#x}", r.key), level = r.level, frame = r.frame, program = r.program, image = ?r.shown,
                 common = format_args!("{common:02x?}"), "a baked texture holds no picture"
             );
         }
     }
+}
+
+fn allow_log(counts: &mut FxHashMap<(&'static str, usize, u8), u32>, entry: (&'static str, usize, u8), cap: u32) -> bool {
+    let n = counts.entry(entry).or_insert(0);
+    if *n >= cap {
+        return false;
+    }
+    *n += 1;
+    true
 }
 
 #[cfg(test)]
