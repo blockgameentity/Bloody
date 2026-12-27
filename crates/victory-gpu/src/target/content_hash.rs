@@ -260,10 +260,37 @@ unsafe fn hash_avx2_full(bytes: &[u8]) -> u64 {
     h
 }
 
+#[cfg(target_arch = "x86_64")]
+#[cold]
+fn init_blood(slot: &std::sync::atomic::AtomicU8) -> bool {
+    let on = std::env::var_os("VICTORY_BLOOD_CONTENT_HASH").is_none_or(|v| v != "0");
+    slot.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn blood_enabled() -> bool {
+    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match ON.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_blood(&ON),
+    }
+}
+
 #[inline]
 pub(crate) fn hash_slice(bytes: &[u8]) -> u64 {
     #[cfg(target_arch = "x86_64")]
-    if bytes.len() >= 128 && has_avx2() {
+    if bytes.len() >= 1024 && has_avx2() {
+        if blood_enabled() {
+            return victory_blood::content_hash::hash(bytes);
+        }
+        // SAFETY: `has_avx2()` verified AVX2 support.
+        return unsafe { hash_avx2_full(bytes) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 128 && has_avx2() && !blood_enabled() {
         // SAFETY: `has_avx2()` verified AVX2 support.
         return unsafe { hash_avx2_full(bytes) };
     }

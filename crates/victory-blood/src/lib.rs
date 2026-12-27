@@ -3,6 +3,7 @@
 
 #![feature(portable_simd)]
 
+pub mod content_hash;
 pub mod probe_reduce;
 pub mod raw;
 pub mod range_scan;

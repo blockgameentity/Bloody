@@ -32,6 +32,7 @@ fn main() {
         "span_flips.blood",
         "bc6h_decode.blood",
         "gfx10_decode.blood",
+        "content_hash.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
