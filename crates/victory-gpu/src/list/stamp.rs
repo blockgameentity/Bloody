@@ -12,7 +12,7 @@
 use victory_vulkan::view_shape::{self, Fallback, ImageKind, ViewShape};
 
 use super::stamp_cas;
-use super::stamp_view::{buffer_view_window, committed_mip, uav_first_mip};
+use super::stamp_view::{buffer_view_window, committed_mip, srv_first_mip, uav_first_mip};
 use super::tex_lazy::{self, Want};
 
 mod depth_view;

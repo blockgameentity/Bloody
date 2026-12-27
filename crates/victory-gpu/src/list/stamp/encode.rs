@@ -128,7 +128,7 @@ pub(super) fn committed_sampled(
     desc: Option<&crate::resource::ResourceDesc>,
 ) -> (u32, ViewShape) {
     let asked = view.map_or(0, crate::resource::first_mip);
-    let first = if plane == crate::target::Plane::Default { super::committed_mip(asked, false) } else { 0 };
+    let first = view.map_or(0, |v| super::srv_first_mip(plane, v));
     let shape = resolved_shape(false, view, desc);
     // Its number of levels counts from the level it asked for: from another one it would end too early.
     (first, if first == asked { shape } else { shape.with_mips(0) })
