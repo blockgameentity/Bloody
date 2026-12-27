@@ -540,6 +540,7 @@ fn open(instance: &ash::Instance, chosen: &Chosen) -> Result<OpenedDevice, Strin
         ray_tracing: offered.ray_tracing,
         dual_src_blend: offered.dual_src_blend,
         depth_bias_clamp: offered.depth_bias_clamp,
+        depth_clamp: offered.depth_clamp,
         sparse_strict: sparse && sparse_caps.residency_non_resident_strict,
         sparse: sparse_caps,
         ..Extensions::default()

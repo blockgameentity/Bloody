@@ -155,6 +155,7 @@ pub(in crate::device) fn available_features(
         geometry_shader: core.geometry_shader == vk::TRUE,
         dual_src_blend: core.dual_src_blend == vk::TRUE,
         depth_bias_clamp: core.depth_bias_clamp == vk::TRUE,
+        depth_clamp: core.depth_clamp == vk::TRUE,
         clip_distance: core.shader_clip_distance == vk::TRUE,
         cull_distance: core.shader_cull_distance == vk::TRUE,
         independent_blend: core.independent_blend == vk::TRUE,

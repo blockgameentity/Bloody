@@ -18,13 +18,16 @@ use crate::object::This;
 
 /// The calls one state means, always in this order: topology, vertex input,
 /// blend enable, blend equation, the per-target write masks, the eight of depth
-/// and stencil, blend constants, the culled faces, the front winding and the depth bias.
+/// and stencil, blend constants, the culled faces, the front winding, the depth bias
+/// and the depth clip/clamp mode.
 pub(crate) type Block = Arc<[DynamicState]>;
 
 /// Calls in a block.
-pub(crate) const BLOCK: usize = 17;
+pub(crate) const BLOCK: usize = 18;
 /// The depth bias's slot (`super::depth_bias`): on with its numbers, or off.
 const BIAS: usize = 16;
+/// The depth clip / clamp slot (`super::depth_clip`).
+const DEPTH_CLIP: usize = 17;
 
 /// Fixed-length block kept as `draw_state::Draw::sent` so `dynamic::delta`
 /// can mutate changed slots in place via `Arc::make_mut` without reallocating.
@@ -263,6 +266,7 @@ fn build_block_in(state: &State, colors: usize, has_depth: bool) -> Option<[Dyna
         cull,
         front,
         super::depth_bias::state(state, has_depth),
+        super::depth_clip::state(state),
     ])
 }
 
@@ -295,6 +299,7 @@ fn emit_block_in(
         emit(Command::Dynamic(r));
     }
     emit(Command::Dynamic(super::depth_bias::state(state, has_depth)));
+    emit(Command::Dynamic(super::depth_clip::state(state)));
     true
 }
 
@@ -420,6 +425,11 @@ fn apply_partial(
             emit(Command::Dynamic(bias.clone()));
             sink.set(BIAS, bias);
         }
+        let clip = super::depth_clip::state(d);
+        if *sink.slot(DEPTH_CLIP) != clip {
+            emit(Command::Dynamic(clip.clone()));
+            sink.set(DEPTH_CLIP, clip);
+        }
     }
     if mask & draw_state::DIRTY_BLEND_FACTOR != 0 {
         let bf = blend_constants_state(d);
@@ -515,22 +525,35 @@ pub(crate) fn delta_into(this: This, stream: &mut victory_vulkan::stream::Stream
     delta_with(this, |cmd| stream.push(cmd));
 }
 
-/// The depth bias of list `this`'s state, for a null bind. The submission may put the pipeline in there
-/// (`inject::passes`), and its draws then run under what the stream was last told: a caster's bias must not reach
-/// them, nor theirs go missing.
+/// The depth bias and depth clip of list `this`'s state, for a null bind. The submission may put the pipeline in there
+/// (`inject::passes`), and its draws then run under what the stream was last told: a caster's bias or clip mode must not
+/// reach them, nor theirs go missing.
 pub(crate) fn bias_into(this: This, stream: &mut victory_vulkan::stream::Stream) {
     draw_state::with_existing(this, |d| {
         let Some(formats) = d.formats.as_ref() else {
             return;
         };
         let bias = super::depth_bias::state(d, formats.1.is_some());
-        if let Some(sent) = d.sent.as_mut() {
-            if sent[BIAS] == bias {
-                return;
+        let clip = super::depth_clip::state(d);
+        let send_bias = d.sent.as_ref().is_none_or(|sent| sent[BIAS] != bias);
+        let send_clip = d.sent.as_ref().is_none_or(|sent| sent[DEPTH_CLIP] != clip);
+        if let Some(sent) = d.sent.as_mut()
+            && (send_bias || send_clip)
+        {
+            let dst = Arc::make_mut(sent);
+            if send_bias {
+                dst[BIAS] = bias.clone();
             }
-            Arc::make_mut(sent)[BIAS] = bias.clone();
+            if send_clip {
+                dst[DEPTH_CLIP] = clip.clone();
+            }
         }
-        stream.push(Command::Dynamic(bias));
+        if send_bias {
+            stream.push(Command::Dynamic(bias));
+        }
+        if send_clip {
+            stream.push(Command::Dynamic(clip));
+        }
     });
 }
 

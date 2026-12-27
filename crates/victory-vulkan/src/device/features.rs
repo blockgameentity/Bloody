@@ -102,6 +102,8 @@ pub struct Extensions {
     pub dual_src_blend: bool,
     /// `depthBiasClamp` enabled: `vkCmdSetDepthBias` may bound the bias.
     pub depth_bias_clamp: bool,
+    /// `depthClamp` enabled: `vkCmdSetDepthClampEnableEXT` may clamp depth instead of clipping.
+    pub depth_clamp: bool,
     /// `VK_EXT_extended_dynamic_state` (core 1.3): cull, front face, topology,
     /// depth and stencil state, vertex strides as commands.
     pub extended_dynamic_state: bool,
@@ -245,6 +247,7 @@ impl Extensions {
             mesh_shader = self.mesh_shader,
             dual_src_blend = self.dual_src_blend,
             depth_bias_clamp = self.depth_bias_clamp,
+            depth_clamp = self.depth_clamp,
             fragment_shader_interlock = self.fragment_shader_interlock,
             sparse_strict = self.sparse_strict,
             sparse_residency_aliased = self.sparse.residency_aliased,
@@ -285,6 +288,8 @@ pub(super) struct Offered {
     pub(super) dual_src_blend: bool,
     /// `depthBiasClamp`: a title's `DepthBiasClamp` (`raster::bias`).
     pub(super) depth_bias_clamp: bool,
+    /// `depthClamp`: `vkCmdSetDepthClampEnableEXT` may clamp depth instead of clipping.
+    pub(super) depth_clamp: bool,
     /// `shaderClipDistance`, `shaderCullDistance`: what `exp pos1..` becomes.
     pub(super) clip_distance: bool,
     pub(super) cull_distance: bool,
@@ -364,7 +369,7 @@ impl Offered {
         if self.dual_src_blend {
             core = core.dual_src_blend(true);
         }
-        core = core.depth_bias_clamp(self.depth_bias_clamp);
+        core = core.depth_bias_clamp(self.depth_bias_clamp).depth_clamp(self.depth_clamp);
         core = core.shader_clip_distance(self.clip_distance).shader_cull_distance(self.cull_distance);
         if self.independent_blend {
             core = core.independent_blend(true);

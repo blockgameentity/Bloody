@@ -47,6 +47,8 @@ pub enum DynRec {
     BindVertexBuffers2 { first: u32, buffers: Vec<VBuf> },
     /// `[constant, clamp, slope]` as bits: the bias on, with these.
     DepthBias([u32; 3]),
+    /// D3D12 `DepthClipEnable` (`None` = old host state: clip on, clamp off).
+    DepthClip(Option<bool>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

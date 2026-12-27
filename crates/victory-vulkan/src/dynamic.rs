@@ -84,6 +84,10 @@ pub enum DynamicState {
         clamp: f32,
         slope: f32,
     },
+    /// D3D12 `DepthClipEnable` (`raster::depth_clip_pair`): `Some(clip)` applies
+    /// both `depthClampEnable` and `depthClipEnable` as the device supports;
+    /// `None` is the old host state (clip on, clamp off: `VICTORY_DEPTH_CLIP=0`).
+    DepthClip(Option<bool>),
     StencilTest(bool),
     StencilOp {
         faces: vk::StencilFaceFlags,
@@ -133,6 +137,7 @@ impl DynamicState {
             DynamicState::DepthBoundsTest(_) => "set_depth_bounds_test",
             DynamicState::DepthBiasEnable(_) => "set_depth_bias_enable",
             DynamicState::DepthBias { .. } => "set_depth_bias",
+            DynamicState::DepthClip(_) => "set_depth_clip",
             DynamicState::StencilTest(_) => "set_stencil_test",
             DynamicState::StencilOp { .. } => "set_stencil_op",
             DynamicState::StencilCompareMask(_) => "set_stencil_compare_mask",
@@ -163,6 +168,22 @@ impl DynamicState {
             DynamicState::DepthBias { constant, clamp, slope } => {
                 commands.set_depth_bias_enable(true)?;
                 commands.set_depth_bias(*constant, *clamp, *slope);
+                Ok(())
+            }
+            DynamicState::DepthClip(clip) => {
+                let e = &commands.backend_device().extensions;
+                let (clamp, clip) = crate::raster::depth_clip_pair(
+                    *clip,
+                    e.eds3.depth_clamp_enable,
+                    e.depth_clamp,
+                    e.eds3.depth_clip_enable,
+                );
+                if let Some(on) = clamp {
+                    commands.set_depth_clamp_enable(on)?;
+                }
+                if let Some(on) = clip {
+                    commands.set_depth_clip_enable(on)?;
+                }
                 Ok(())
             }
             DynamicState::StencilTest(on) => commands.set_stencil_test(*on),
@@ -287,6 +308,28 @@ pub const PIPELINE_STATES: [vk::DynamicState; 20] = [
     vk::DynamicState::STENCIL_REFERENCE,
     vk::DynamicState::BLEND_CONSTANTS,
 ];
+
+/// Appends optional EDS3 depth-clamp / depth-clip dynamic states that `device` supports.
+pub(crate) fn push_depth_clip_states(
+    device: &crate::device::Device,
+    out: &mut smallvec::SmallVec<[vk::DynamicState; 24]>,
+) {
+    if device.extensions.eds3.depth_clamp_enable {
+        out.push(vk::DynamicState::DEPTH_CLAMP_ENABLE_EXT);
+    }
+    if device.extensions.eds3.depth_clip_enable {
+        out.push(vk::DynamicState::DEPTH_CLIP_ENABLE_EXT);
+    }
+}
+
+/// [`PIPELINE_STATES`] plus any optional dynamic states `device` supports (depth clamp / depth clip).
+pub(crate) fn pipeline_states_for(
+    device: &crate::device::Device,
+) -> smallvec::SmallVec<[vk::DynamicState; 24]> {
+    let mut out = smallvec::SmallVec::from_slice(&PIPELINE_STATES);
+    push_depth_clip_states(device, &mut out);
+    out
+}
 
 /// D3D12's `RenderTargetWriteMask` byte as Vulkan's flags: the four bits are
 /// the same numbers in both (1 red, 2 green, 4 blue, 8 alpha), so a mask is

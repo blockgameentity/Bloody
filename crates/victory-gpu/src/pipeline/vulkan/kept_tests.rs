@@ -88,6 +88,7 @@ fn state_outside_the_key_is_the_same_entry() {
         ("stride", State { stride: Some(24), ..base() }),
         ("raster", State { raster: Some(0x20_1a42), ..base() }),
         ("depth bias", State { depth_bias: Some([1, 2, 3]), ..base() }),
+        ("depth clip", State { depth_clip: Some(false), ..base() }),
         ("the depth function", State { depth_stencil: Some([0b111_0110, 0, 0]), ..base() }),
     ] {
         assert_eq!(shape_of(&draw, &list), shape, "{what}");

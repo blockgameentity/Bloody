@@ -76,6 +76,7 @@ pub(super) unsafe fn blend(data: *const u8) {
 pub(super) unsafe fn raster(data: *const u8) {
     // SAFETY: the caller vouches for the description.
     let words = unsafe { data.cast::<[u32; 11]>().read_unaligned() };
+    // `words[6]` (`DepthClipEnable`) is now applied by `pipeline::depth_clip`; keep counting here for comparison.
     count(3, words[6] == 0);
     count(4, words[7] != 0 || words[8] != 0);
     count(5, words[9] != 0);

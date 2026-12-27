@@ -29,6 +29,7 @@ fn a_block_is_seventeen_calls_in_a_fixed_order() {
     assert_eq!(block.len(), BLOCK);
     assert_eq!([block[14].name(), block[15].name()], ["set_cull_mode", "set_front_face"]);
     assert_eq!(block[BIAS], DynamicState::DepthBiasEnable(false));
+    assert_eq!(block[DEPTH_CLIP], DynamicState::DepthClip(None));
     match &block[2] {
         DynamicState::ColorBlendEnable { enable, .. } => assert_eq!(enable, &[false, false]),
         other => panic!("{other:?}"),
@@ -231,6 +232,14 @@ fn delta_matches_full_block_diff_for_every_single_field_mutation() {
     });
     check("clear_depth_bias", &|| {
         draw_state::edit(list, |d| d.depth_bias = None);
+        assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_DEPTH);
+    });
+    check("set_depth_clip", &|| {
+        draw_state::edit(list, |d| d.depth_clip = Some(false));
+        assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_DEPTH);
+    });
+    check("clear_depth_clip", &|| {
+        draw_state::edit(list, |d| d.depth_clip = None);
         assert_eq!(draw_state::snapshot(list).dirty_mask, draw_state::DIRTY_DEPTH);
     });
     check("set_rectangle_list", &|| {

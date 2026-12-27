@@ -120,6 +120,7 @@ fn dynamic(c: &Ctx, d: &DynRec) -> R<DynamicState> {
             let [constant, clamp, slope] = bits.map(f32::from_bits);
             DynamicState::DepthBias { constant, clamp, slope }
         }
+        DynRec::DepthClip(v) => DynamicState::DepthClip(*v),
         DynRec::StencilTest(v) => DynamicState::StencilTest(*v),
         DynRec::StencilOp { faces, fail, pass, depth_fail, compare } => DynamicState::StencilOp {
             faces: vk::StencilFaceFlags::from_raw(*faces),
@@ -470,18 +471,25 @@ pub fn stream_of(recs: &[CmdRec], map: &dyn RawMap) -> Result<crate::stream::Str
     Ok(crate::stream::Stream::from_commands(with_bias_off(recs, commands)))
 }
 
-/// A capture of before 2026-12-26 says nothing of the depth bias, which the pipelines a replay makes leave to the stream:
-/// each of its passes starts with the bias off, as it ran. A newer capture's commands are left alone.
+/// A capture of before 2026-12-26/27 says nothing of the depth bias or depth clip, which the pipelines a replay makes
+/// leave to the stream: each of its passes starts with the bias off and clip on / clamp off, as it ran.
 fn with_bias_off(recs: &[CmdRec], commands: Vec<Command>) -> Vec<Command> {
-    if recs.iter().any(|c| matches!(c, CmdRec::Dynamic(DynRec::DepthBiasEnable(_) | DynRec::DepthBias(_)))) {
+    let need_bias = !recs.iter().any(|c| matches!(c, CmdRec::Dynamic(DynRec::DepthBiasEnable(_) | DynRec::DepthBias(_))));
+    let need_clip = !recs.iter().any(|c| matches!(c, CmdRec::Dynamic(DynRec::DepthClip(_))));
+    if !need_bias && !need_clip {
         return commands;
     }
-    let mut out = Vec::with_capacity(commands.len() + 8);
+    let mut out = Vec::with_capacity(commands.len() + 16);
     for c in commands {
         let opens = matches!(c, Command::BeginTarget { .. });
         out.push(c);
         if opens {
-            out.push(Command::Dynamic(DynamicState::DepthBiasEnable(false)));
+            if need_bias {
+                out.push(Command::Dynamic(DynamicState::DepthBiasEnable(false)));
+            }
+            if need_clip {
+                out.push(Command::Dynamic(DynamicState::DepthClip(None)));
+            }
         }
     }
     out

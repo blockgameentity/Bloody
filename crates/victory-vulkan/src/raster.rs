@@ -76,15 +76,61 @@ pub fn front_face(counter_clockwise: bool) -> vk::FrontFace {
 /// Whether Vulkan clamps a fragment outside the frustum, given D3D12's
 /// `DepthClipEnable`.
 ///
-/// Vulkan has no depth-clip switch: a pipeline has a depth *clamp*, and on is
-/// the console's clip off (`false` in a `D3D12_RASTERIZER_DESC`, which a decal
-/// and a shadow-volume trick both ask for). Handing `DepthClipEnable` to
-/// `depthClampEnable` unchanged inverts it, so every pipeline clamps and a
-/// title that asked for the clip has its geometry smeared along the far plane
-/// instead of cut. The two are not quite each other: Vulkan's clamp covers z
-/// only, where D3D12 also stops clipping x and y.
+/// Without `VK_EXT_depth_clip_enable`, Vulkan has no separate depth-clip switch:
+/// core spec "Primitive Clipping" states that `depthClampEnable = VK_TRUE` both
+/// disables depth clipping against the near/far planes and clamps fragment depth
+/// to `[min(minDepth, maxDepth), max(minDepth, maxDepth)]`; `VK_FALSE` enables
+/// clipping and disables clamping. Handing `DepthClipEnable` to `depthClampEnable`
+/// unchanged inverts it. The two are not quite each other on x/y: Vulkan's clamp
+/// covers z only, where D3D12 also stops clipping x and y only with viewport-off
+/// modes.
 pub fn depth_clamp(depth_clip_enable: bool) -> bool {
     !depth_clip_enable
+}
+
+/// The Vulkan `(depthClampEnable, depthClipEnable)` pair for D3D12's
+/// `DepthClipEnable` (`None` = old host state: clip on, clamp off).
+///
+/// D3D12 always clamps fragment depth to `[min(MinDepth, MaxDepth), max(MinDepth, MaxDepth)]`
+/// after the pixel shader whether `DepthClipEnable` is `TRUE` or `FALSE`; `DepthClipEnable`
+/// only controls near/far clipping (`0 <= z_c <= w_c`).
+///
+/// With `VK_EXT_depth_clip_enable`, Vulkan decouples clipping from clamping
+/// (`VK_EXT_depth_clip_enable`: `depthClipEnable` controls depth clipping
+/// independently of `depthClampEnable`), so when both `depthClamp` and
+/// `depth_clip_enable` are available:
+/// - `Some(true)` -> `(Some(true), Some(true))` (clip near/far AND clamp post-PS depth)
+/// - `Some(false)` -> `(Some(true), Some(false))` (no near/far clip, clamp depth)
+///
+/// Without `VK_EXT_depth_clip_enable`, `depthClampEnable = VK_TRUE` disables
+/// clipping as well as enabling clamping (Vulkan spec "Primitive Clipping"), so
+/// `Some(true)` must keep `depthClampEnable = false` to preserve clipping.
+/// Without `VkPhysicalDeviceFeatures::depthClamp`, `depthClampEnable` must be
+/// `false` (`VUID-vkCmdSetDepthClampEnableEXT-depthClamp-07449`).
+///
+/// A `None` element means the device lacks that EDS3 dynamic state bit.
+pub fn depth_clip_pair(
+    d3d_depth_clip_enable: Option<bool>,
+    has_clamp_dyn: bool,
+    has_clamp_feat: bool,
+    has_clip_dyn: bool,
+) -> (Option<bool>, Option<bool>) {
+    let Some(clip_on) = d3d_depth_clip_enable else {
+        return (has_clamp_dyn.then_some(false), has_clip_dyn.then_some(true));
+    };
+    let clamp = has_clamp_dyn.then(|| {
+        if !has_clamp_feat {
+            false
+        } else if has_clip_dyn {
+            // D3D12 always clamps to the viewport depth range after the pixel shader.
+            true
+        } else {
+            // Without `VK_EXT_depth_clip_enable`, depthClampEnable also turns clipping off.
+            depth_clamp(clip_on)
+        }
+    });
+    let clip = has_clip_dyn.then_some(clip_on);
+    (clamp, clip)
 }
 
 /// `D3D12_FILL_MODE` as a polygon mode.
@@ -348,5 +394,27 @@ mod tests {
         for state in [vk::DynamicState::DEPTH_BIAS_ENABLE, vk::DynamicState::DEPTH_BIAS] {
             assert!(crate::dynamic::PIPELINE_STATES.contains(&state));
         }
+    }
+
+    #[test]
+    fn depth_clip_pair_respects_d3d12_and_vulkan_semantics() {
+        // Both EDS3 depthClampEnable + core depthClamp + VK_EXT_depth_clip_enable:
+        // D3D12 always clamps after the PS, and depthClipEnable independently controls clipping.
+        assert_eq!(depth_clip_pair(Some(true), true, true, true), (Some(true), Some(true)));
+        assert_eq!(depth_clip_pair(Some(false), true, true, true), (Some(true), Some(false)));
+        assert_eq!(depth_clip_pair(None, true, true, true), (Some(false), Some(true)));
+        // Without VK_EXT_depth_clip_enable, depthClampEnable=true also disables clipping.
+        assert_eq!(depth_clip_pair(Some(true), true, true, false), (Some(false), None));
+        assert_eq!(depth_clip_pair(Some(false), true, true, false), (Some(true), None));
+        assert_eq!(depth_clip_pair(None, true, true, false), (Some(false), None));
+        // Without core depthClamp feature, depthClampEnable must stay false (VUID-07449).
+        assert_eq!(depth_clip_pair(Some(true), true, false, true), (Some(false), Some(true)));
+        assert_eq!(depth_clip_pair(Some(false), true, false, true), (Some(false), Some(false)));
+        assert_eq!(depth_clip_pair(Some(false), true, false, false), (Some(false), None));
+        // Without EDS3 depthClampEnable dynamic state.
+        assert_eq!(depth_clip_pair(Some(true), false, false, true), (None, Some(true)));
+        assert_eq!(depth_clip_pair(Some(false), false, false, true), (None, Some(false)));
+        assert_eq!(depth_clip_pair(Some(false), false, false, false), (None, None));
+        assert_eq!(depth_clip_pair(None, false, false, false), (None, None));
     }
 }

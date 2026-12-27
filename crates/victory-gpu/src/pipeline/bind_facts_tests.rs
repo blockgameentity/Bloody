@@ -14,6 +14,7 @@ pub(crate) fn compute_pipeline(bytes: &[u8]) -> Box<Pipeline> {
         depth: None,
         raster: None,
         depth_bias: None,
+        depth_clip: None,
         facts: OnceLock::new(),
     })
 }
@@ -104,6 +105,7 @@ fn graphics_facts_match_uncached_pipeline_accessors() {
     p.depth = Some([1, 2, 3]);
     p.raster = Some(0x20_1a42);
     p.depth_bias = Some([1, 2, 3]);
+    p.depth_clip = Some(false);
     let this = (&*p as *const Pipeline).cast();
 
     let Some(Facts::Graphics(g)) = build(&p) else {
@@ -120,6 +122,8 @@ fn graphics_facts_match_uncached_pipeline_accessors() {
     assert_eq!(g.raster, super::super::raster_of(this));
     assert_eq!(g.depth_bias, Some([1, 2, 3]));
     assert_eq!(g.depth_bias, super::super::depth_bias_of(this));
+    assert_eq!(g.depth_clip, Some(false));
+    assert_eq!(g.depth_clip, super::super::depth_clip_of(this));
     assert_eq!(g.int_inputs, super::super::vertex_layout::integer_inputs(&super::super::input_elements_of(this)));
     assert_ne!(g.int_inputs, 0, "integer element bit must be set");
     let w1 = g.writes(this);

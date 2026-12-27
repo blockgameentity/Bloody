@@ -209,6 +209,7 @@ pub struct Pipeline {
 
 /// Dynamic states for mesh-shader graphics pipelines: `PIPELINE_STATES` without
 /// vertex-input / primitive-topology states.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const MESH_PIPELINE_STATES: [vk::DynamicState; 18] = [
     vk::DynamicState::VIEWPORT,
     vk::DynamicState::SCISSOR,
@@ -301,12 +302,20 @@ impl Pipeline {
         let has_mesh = stages
             .iter()
             .any(|s| s.stage == vk::ShaderStageFlags::MESH_EXT);
-        let dynamic: &[vk::DynamicState] = if has_mesh {
-            &MESH_PIPELINE_STATES
-        } else {
-            &crate::dynamic::PIPELINE_STATES
-        };
-        let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic);
+        let mut dynamic_vec = crate::dynamic::pipeline_states_for(device);
+        if has_mesh {
+            dynamic_vec.retain(|s| {
+                !matches!(
+                    *s,
+                    vk::DynamicState::VERTEX_INPUT_EXT
+                        | vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
+                        | vk::DynamicState::PRIMITIVE_TOPOLOGY
+                        | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                )
+            });
+        }
+        let dynamic_state =
+            vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_vec);
         // Culling is the console's: a title that culls back faces gets the
         // same winding rule it was compiled for, and one that culls nothing
         // (the default here) draws every triangle.
