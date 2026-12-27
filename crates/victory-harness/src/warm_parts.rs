@@ -69,7 +69,7 @@ mod tests {
         assert!(step.trim_start().starts_with("[ \"$parts\" != 0 ] || return 0") && warmd.contains("wait_min=; parts=0\n"), "a plain warm is as short as ever");
         assert!(!include_str!("../../../scripts/load").contains("--parts"));
         assert!(step.contains("[ -z \"$keyed\" ]"), "an experiment's own folder is not filled");
-        assert!(step.contains("blocked=\n"), "a GPU run that stops it does not make the pass start again");
+        assert!(step.ends_with("blocked="), "a GPU run that stops it does not make the pass start again");
         assert!(warmd.matches("parts_step\n").count() + warmd.matches("parts_step;").count() >= 2, "after a warm and when up to date");
     }
 }
