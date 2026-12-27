@@ -1,4 +1,3 @@
-        crate::target::heap_fresh::start();
 //! The resource-heap root argument: the base a bindless shader indexes.
 //! A shader with dynamic resources (SM 6.6) loads a descriptor from
 //! `ResourceDescriptorHeap[index]` with `s_load` through the heap's address in
@@ -221,6 +220,7 @@ static WORKER_START: std::sync::Once = std::sync::Once::new();
 
 fn worker_ensure_started() {
     WORKER_START.call_once(|| {
+        crate::target::heap_fresh::start();
         if let Err(e) = std::thread::Builder::new().name("heap-publish".into()).spawn(worker_loop) {
             tracing::warn!(%e, "no heap-publish thread");
         }
