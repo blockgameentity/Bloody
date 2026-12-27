@@ -176,9 +176,9 @@ fn apply_over_cap_returns_none_and_increments_capped_counter() {
 
 #[test]
 fn the_default_cap_holds_the_demand_of_a_load() {
-    // w250: 559 distinct twins asked for.
+    // w411-slim: 814 distinct twins asked for (peak across w400..w424).
     let mut budget = TwinBudget::default();
-    for n in 0..559u32 {
+    for n in 0..814u32 {
         assert!(budget.try_admit(&format!("{n:016x}"), 0b0101, DEFAULT_MAX_TWINS), "twin {n}");
     }
 }
