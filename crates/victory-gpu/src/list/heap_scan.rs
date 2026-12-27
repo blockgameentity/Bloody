@@ -155,16 +155,8 @@ pub(super) fn read_descriptor(start: u64, step: u64, i: usize) -> [u32; 3] {
 
 #[inline]
 fn blood_heap_scan_enabled() -> bool {
-    static ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    match ON.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = std::env::var_os("VICTORY_BLOOD_HEAP_SCAN").is_none_or(|v| v != "0");
-            ON.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            on
-        }
-    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_HEAP_SCAN").is_none_or(|v| v != "0"))
 }
 
 #[inline]
@@ -180,8 +172,7 @@ fn scan_unmasked_into<J>(
     let count = hi - lo;
     if step == 32 && count >= 16 && blood_heap_scan_enabled() {
         let base = start + lo as u64 * 32;
-        // SAFETY: `lo..hi` lies within the readable 32-byte-strided descriptor heap (`heap_roots`),
-        // and `Seen` has compile-time-verified identical layout to `victory_blood::heap_scan::SeenSlot`.
+        // SAFETY: `lo..hi` is readable 32B-strided heap memory; `Seen` matches `SeenSlot` layout.
         let heap_bytes = unsafe { std::slice::from_raw_parts(base as *const u8, count * 32) };
         let seen_slots = unsafe {
             std::slice::from_raw_parts(seen[lo..hi].as_ptr().cast::<victory_blood::heap_scan::SeenSlot>(), count)
