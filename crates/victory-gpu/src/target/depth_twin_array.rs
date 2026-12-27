@@ -79,7 +79,7 @@ static ARRAY_COPY_BYTES: AtomicU64 = AtomicU64::new(0);
 ///
 /// Plain single-layer depth UAVs retain the existing twin path (including
 /// mip-chained images that skip copy-back). Any non-plain shape or multi-layer
-/// target requires `VICTORY_DEPTH_ARRAY_TWIN=1` and must cover all layers of a
+/// target is refused with `VICTORY_DEPTH_ARRAY_TWIN=0` and must cover all layers of a
 /// single-mip, non-stencil 2D image as `TYPE_2D_ARRAY` so a whole-resource
 /// barrier never overwrites unwritten slices with stale twin contents.
 pub(super) fn classify_depth_uav(
