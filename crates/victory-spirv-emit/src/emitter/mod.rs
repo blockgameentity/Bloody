@@ -297,6 +297,7 @@ mod lds_rmw;
 mod machine;
 mod lane_bits;
 mod literal_mask;
+mod mask_halves;
 mod mask_words;
 mod masks;
 mod memory;

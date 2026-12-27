@@ -78,6 +78,7 @@ const KEYED: &[&str] = &[
     // `0`: `v_cndmask_b32` on a constant SGPR mask tests the word, not the lane's bit (`literal_mask.rs`).
     "VICTORY_LITERAL_MASK",
     "VICTORY_MASK_LANE_BITS",
+    "VICTORY_MASK_HALVES",
     "VICTORY_MASK_LANE_BITS_QUAD",
     "VICTORY_SAVEEXEC_EXEC",
     "VICTORY_WRITELANE_NO_EXEC",

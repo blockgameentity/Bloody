@@ -145,6 +145,53 @@ fn programs(o: &Ops) -> Vec<(&'static str, Vec<u32>)> {
     ]
 }
 
+/// Half of a wave64 mask copied into an SGPR of its own and gone over bit by bit (993228c8's light loop), and each half
+/// read after the other's register was written again.
+#[test]
+fn a_moved_half_of_a_mask_is_the_waves_word() {
+    // The count of EXEC gives the program the exact plan (`lane_exact`), without which the halves cannot meet.
+    let mask = [sop1(W64.bcnt, 10, EXEC), vopc(LT, int(4), 0), sop2(W64.and, 4, VCC, EXEC)];
+    let scc_1 = sop2(W32.and, 9, int(1), int(1)); // s_and_b32 s9, 1, 1: SCC = 1
+    let loop_over = |half: u32| {
+        // s2 += each set bit's number.
+        let lsb = [sop1(W32.ff1, 3, 6), sop2(0x00, 2, 2, 3), sop2(0x0E, 7, 6, 6)];
+        let next = [sop2(0x01, 7, 6, int(1)), sop2(W32.and, 6, 6, 7), 0xBF85_FFFA]; // s_sub_u32, s_and_b32, s_cbranch_scc1 -6
+        let head = [sop1(W32.mov, 2, int(0)), sop1(W32.mov, 6, half)];
+        [&mask[..], &head, &lsb, &next, &[mov(3, 2), END]].concat()
+    };
+    let after = |gone: u32, half: u32| {
+        [&mask[..], &[sop1(W32.mov, gone, int(3)), sop1(W32.mov, 6, half), sop1(W32.bcnt, 2, 6), mov(3, 2), END]].concat()
+    };
+    let programs = [
+        ("bits of the low half", loop_over(4)),
+        ("bits of the high half", loop_over(5)),
+        ("a half or zero", [&mask[..], &[scc_1, sop2(0x0A, 6, 5, int(0)), sop1(W32.bcnt, 2, 6), mov(3, 2), END]].concat()),
+        ("the high half alone", after(4, 5)),
+        ("the low half alone", after(5, 4)),
+    ];
+    // SAFETY: nextest runs each test in its own process; this test is single-threaded.
+    unsafe { std::env::set_var("ARCHDIFF_NO_UB", "1") };
+    // SAFETY: as above.
+    unsafe { std::env::set_var("ARCHDIFF_IGNORE", "S4,S5,Scc") };
+    let differ = |on: &str| {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_MASK_HALVES", on) };
+        let mut bad = Vec::new();
+        for (what, words) in &programs {
+            for host in [32, 64] {
+                let v = wg::compare(&make(words, true), 7, host, None);
+                println!("halves {on} host {host} {what}: {v:?}");
+                if !matches!(v, WgVerdict::Match { registers: 1.., .. }) {
+                    bad.push(format!("host {host} {what}: {v:?}"));
+                }
+            }
+        }
+        bad
+    };
+    assert_eq!(differ("1"), Vec::<String>::new());
+    assert!(!differ("0").is_empty(), "the old rule takes the lane's bit");
+}
+
 #[test]
 fn masks_read_as_data_are_the_waves() {
     // SAFETY: nextest runs each test in its own process; this test is single-threaded.

@@ -44,9 +44,13 @@ pub(crate) struct MaskWords {
     /// Mask operations whose SCC is read as data.
     scc: HashSet<Site>,
     /// Of both, those balloted where they stand.
-    here: HashSet<Site>,
+    pub(super) here: HashSet<Site>,
     /// `(low word, high word, holds a mask)` of each register `needed` names.
-    vars: HashMap<u8, (Id, Id, Id)>,
+    pub(super) vars: HashMap<u8, (Id, Id, Id)>,
+    /// Moves of half a mask that read its word ([`super::mask_halves`]).
+    pub(super) halves: HashSet<Site>,
+    /// By low register: `(low, high)` word still the mask's, each for itself.
+    pub(super) half_holds: HashMap<u8, (Id, Id)>,
     /// Register words of the instruction being emitted that are not the lane's bit.
     over: Vec<(Reg, Id)>,
     /// Words the instruction being emitted makes: `(result, for SCC too)`.
@@ -59,14 +63,14 @@ pub(crate) struct MaskWords {
 
 /// The operation of a lane-width mask instruction, less `_saveexec`/`_wrexec`.
 #[derive(Clone, Copy, PartialEq)]
-enum Form {
+pub(super) enum Form {
     Plain,
     SaveExec,
     WrExec,
 }
 
 /// `s_and_b64` -> (`and`, plain) where the suffix is the program's mask width.
-fn mask_op(name: &str, wave64: bool) -> Option<(&str, Form)> {
+pub(super) fn mask_op(name: &str, wave64: bool) -> Option<(&str, Form)> {
     let op = name.strip_prefix("s_")?.strip_suffix(if wave64 { "_b64" } else { "_b32" })?;
     let (f, form) = match (op.strip_suffix("_saveexec"), op.strip_suffix("_wrexec")) {
         (Some(f), _) => (f, Form::SaveExec),
@@ -98,7 +102,7 @@ fn scalar_code(op: &Operand) -> Option<u8> {
 impl MaskWords {
     /// `at_site(block, instruction, register)`: the mask read there can be balloted there.
     pub(crate) fn plan(ir: &Program, st: &Structured, at_site: impl Fn(usize, usize, u8) -> bool) -> Self {
-        let mut plan = Self::default();
+        let mut plan = Self { halves: super::mask_halves::read_as_numbers(ir, st), ..Self::default() };
         let low = |v: Value| if st.masks.contains_key(&v) { Some(v) } else { st.highs.get(&v).copied() };
         let mut defs: HashMap<Value, Site> = HashMap::default();
         let mut phis: HashMap<Value, (Reg, Vec<Value>)> = HashMap::default();
@@ -150,7 +154,7 @@ impl MaskWords {
                     };
                     // These two ballot EXEC themselves (`scalar.rs`).
                     let own = matches!(name, "s_ff1_i32_b64" | "s_bcnt1_i32_b64");
-                    if keeps_bits(name) || lane_compare {
+                    if (keeps_bits(name) && !plan.halves.contains(&site)) || lane_compare {
                         continue;
                     }
                     codes.extend(masks.iter().map(|m| m.0).filter(|&c| !(own && c == EXEC)));
@@ -284,6 +288,7 @@ impl Emitter<'_> {
             b.store(vars[1], zero);
             b.store(vars[2], no);
             self.mask_words.vars.insert(code, (vars[0], vars[1], vars[2]));
+            self.init_half_holds(b, code);
         }
     }
 
@@ -314,6 +319,7 @@ impl Emitter<'_> {
                 b.store(valid, no);
             }
         }
+        self.clear_half_holds(b, code);
     }
 
     /// The console's word of register `reg` at the instruction being emitted, where it reads a mask as data.
@@ -456,6 +462,7 @@ impl Emitter<'_> {
                     let op = Operand::Scalar { code: base, dwords: 1 };
                     self.operand_words(b, inst, op)
                 };
+                let (lo, hi) = self.half_alone(b, inst, base, (lo, hi));
                 if high {
                     self.mask_words.over.push((Reg::S(code), hi));
                 } else {
@@ -504,6 +511,7 @@ impl Emitter<'_> {
             let yes = b.constant_bool(true);
             b.store(valid, yes);
         }
+        self.set_half_holds(b, code);
     }
 
     /// After an instruction: keeps the words it made, and makes SCC the wave's where it is data.
