@@ -51,8 +51,19 @@ impl fmt::Debug for Hash {
     }
 }
 
+fn blood_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BLOOD_CORE_HASH").is_none_or(|v| v != "0"))
+}
+
 /// The hash of `bytes`.
 pub fn hash(bytes: &[u8]) -> Hash {
+    if bytes.len() > victory_blood::core_fast::SHORT_MAX
+        && blood_enabled()
+        && let Some(digest) = victory_blood::core_fast::xxh3_128_long(bytes)
+    {
+        return Hash(digest.to_be_bytes());
+    }
     Hash(xxhash_rust::xxh3::xxh3_128(bytes).to_be_bytes())
 }
 
@@ -99,5 +110,15 @@ mod tests {
         assert_eq!(h.finalize(), hash(b"shader container"));
         assert_eq!(hash(b"x").to_hex().len(), 32);
         assert_eq!(Hash::from_bytes(*hash(b"x").as_bytes()), hash(b"x"));
+    }
+
+    #[test]
+    fn long_inputs_match_reference_xxh3_128() {
+        let data: Vec<u8> = (0..20_000usize).map(|i| (i.wrapping_mul(37) ^ (i >> 5)) as u8).collect();
+        for len in [240usize, 241, 512, 1024, 1025, 4096, 16_384, 20_000] {
+            let input = &data[..len];
+            let expected = Hash(xxhash_rust::xxh3::xxh3_128(input).to_be_bytes());
+            assert_eq!(hash(input), expected, "len={len}");
+        }
     }
 }

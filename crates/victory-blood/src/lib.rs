@@ -31,6 +31,7 @@ pub mod spirv_cost;
 pub mod vk_sanitize;
 pub mod bcpack;
 pub mod spirv_dce;
+pub mod core_fast;
 
 pub use tile_fast::tile_fast;
 

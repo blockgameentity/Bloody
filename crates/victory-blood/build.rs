@@ -42,6 +42,7 @@ fn main() {
         "vk_sanitize.blood",
         "bcpack.blood",
         "spirv_dce.blood",
+        "core_fast.blood",
     ] {
         println!("cargo::rerun-if-changed={}", package.join(file).display());
     }
@@ -60,8 +61,15 @@ fn main() {
     }
     if std::env::var_os("BLOOD_CC").is_none() {
         let clang23 = "/nix/store/795crp5dkq1p6bjrafw289mmrjqww363-clang-wrapper-23.1.7/bin/clang";
-        if std::path::Path::new(clang23).exists() {
+        let lld23_bin = "/nix/store/1g02802lpaj3xi1ndr8krmn309cwrzin-lld-23.1.7/bin";
+        if std::path::Path::new(clang23).exists() && std::path::Path::new(lld23_bin).exists() {
             cmd.env("BLOOD_CC", clang23);
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = std::env::split_paths(&path).collect::<Vec<_>>();
+            paths.insert(0, PathBuf::from(lld23_bin));
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
         }
     }
     let status = cmd
