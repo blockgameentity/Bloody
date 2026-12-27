@@ -99,7 +99,7 @@ fn idle(gates: &mut [MutexGuard<'_, State>], seal: &mut dyn FnMut() -> bool) -> 
 }
 
 /// `words` moved beside four threads that write them; every write must be in the copy that counts afterwards.
-fn beside_writers(words: &[Word], sealed: bool) -> (Settled, bool) {
+fn beside_writers(words: &[Word], sealed: bool, copy_most: Duration) -> (Settled, bool) {
     let (stop, written) = (AtomicBool::new(false), words.iter().map(|_| AtomicU64::new(100)).collect::<Vec<_>>());
     let done = std::thread::scope(|s| {
         for t in 0..4usize {
@@ -114,7 +114,7 @@ fn beside_writers(words: &[Word], sealed: bool) -> (Settled, bool) {
                 }
             });
         }
-        let done = settle(words, sealed, seal::HOLD, Duration::MAX, idle);
+        let done = settle(words, sealed, seal::HOLD, copy_most, idle);
         std::thread::sleep(Duration::from_millis(1));
         stop.store(true, SeqCst);
         done
@@ -130,7 +130,7 @@ fn no_write_is_lost_while_several_ranges_move_behind_one_wait() {
         let mut words: Vec<Word> = (0..7).map(Word::new).collect();
         words[2].fails = true;
         words[4].aborted = AtomicBool::new(true);
-        let (done, whole) = beside_writers(&words, true);
+        let (done, whole) = beside_writers(&words, true, Duration::MAX);
         assert!(!done.broke && whole, "round {round}");
         for (i, (w, r)) in words.iter().zip(&done.results).enumerate() {
             let made = i != 2 && i != 4;
@@ -139,7 +139,18 @@ fn no_write_is_lost_while_several_ranges_move_behind_one_wait() {
         assert!(matches!((&done.results[2], &done.results[4]), (Err(Why::Slow), Err(Why::Aborted))));
     }
     // The model sees the hole that the seal closes.
-    assert!((0..40).any(|_| !beside_writers(&(0..7).map(Word::new).collect::<Vec<_>>(), false).1));
+    assert!((0..40).any(|_| !beside_writers(&(0..7).map(Word::new).collect::<Vec<_>>(), false, Duration::MAX).1));
+}
+
+#[test]
+fn no_write_is_lost_when_a_batch_puts_members_off() {
+    let _serial = crate::test_serial::lock();
+    for round in 0..40 {
+        let words: Vec<Word> = (0..7).map(Word::new).collect();
+        let (done, whole) = beside_writers(&words, true, Duration::ZERO);
+        assert!(!done.broke && whole, "round {round}");
+        assert!(done.results.iter().any(|r| matches!(r, Err(Why::Later))), "round {round}");
+    }
 }
 
 #[test]
