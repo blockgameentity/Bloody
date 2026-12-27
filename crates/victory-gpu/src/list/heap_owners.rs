@@ -53,6 +53,11 @@ pub(crate) fn note(slot_addr: u64, tex_addr: u64) {
     RECENT.with(|r| VERSIONS.remember(r, b, tex_addr, slot_addr));
 }
 
+/// Whether a slot of the heap shows the texture at `tex_addr`.
+pub(crate) fn has(tex_addr: u64) -> bool {
+    OWNER_LOCK.lock(shard_of_bucket(bucket(tex_addr))).as_ref().is_some_and(|m| m.contains_key(&tex_addr))
+}
+
 /// The slots stamped for the texture at `tex_addr`, forgotten (a new stamp notes them again).
 pub(crate) fn take(tex_addr: u64) -> Vec<u64> {
     let b = bucket(tex_addr);

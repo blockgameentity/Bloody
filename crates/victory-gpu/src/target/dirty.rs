@@ -20,6 +20,10 @@
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::time::Instant;
 
+#[path = "dirty_settled.rs"]
+mod settled;
+pub(super) use settled::settled;
+
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
