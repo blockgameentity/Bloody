@@ -33,3 +33,37 @@ fn an_image_over_a_baked_textures_memory_is_named_until_the_texture_is_released(
     assert_eq!(covered(&all, 0x2000, 0x9000), Some((5, (0x1000, 0x3000), 7)));
     assert_eq!(covered(&all, 0x3000, 0x9000), None);
 }
+
+#[test]
+fn a_copy_into_an_atlas_cell_is_read_inside_that_cell() {
+    use ash::vk::Format as F;
+    let atlas = image(F::BC1_RGBA_UNORM_BLOCK, (5808, 5808), 1);
+    assert_eq!(part_in(&atlas, 0, Some((1320, 2640, 1320, 1320))), Some(((1948, 3268), (64, 64), (0, 0), 2048, 8)));
+    assert_eq!(part_in(&atlas, 0, Some((40, 80, 16, 12))), Some(((40, 80), (16, 12), (0, 0), 96, 8)));
+    assert_eq!(part_in(&atlas, 0, Some((5804, 5804, 64, 64))), Some(((5804, 5804), (4, 4), (0, 0), 8, 8)));
+}
+
+#[test]
+fn another_image_at_the_same_memory_is_not_counted_as_replaced() {
+    use ash::vk::Format as F;
+    let now = Shown { image: 10, format: F::BC3_SRGB_BLOCK.as_raw(), size: (256, 256), mips: 9, from_memory: true, slots: 10 };
+    let other_shape = Shown { image: 20, format: F::BC1_RGBA_SRGB_BLOCK.as_raw(), size: (128, 128), mips: 6, from_memory: true, slots: 2 };
+    let same_shape = Shown { image: 21, format: F::BC3_SRGB_BLOCK.as_raw(), size: (256, 256), mips: 7, from_memory: true, slots: 2 };
+    assert_eq!(classify_later(10, Some(now), Some(now)), LaterState::Same);
+    assert_eq!(classify_later(10, Some(now), None), LaterState::Same);
+    assert_eq!(classify_later(10, Some(now), Some(other_shape)), LaterState::MemOther { same_shape: false });
+    assert_eq!(classify_later(10, Some(now), Some(same_shape)), LaterState::MemOther { same_shape: true });
+    assert_eq!(classify_later(10, None, None), LaterState::Replaced);
+    assert_eq!(classify_later(10, Some(other_shape), Some(now)), LaterState::Replaced);
+}
+
+#[test]
+fn one_noisy_texture_cannot_exhaust_the_log_cap_for_others() {
+    let mut map = FxHashMap::default();
+    let atlas = ("copy", 0x100usize, Held::Zero as u8);
+    let ped = ("copy", 0x200usize, Held::Zero as u8);
+    assert!(allow_log(&mut map, atlas, 2));
+    assert!(allow_log(&mut map, atlas, 2));
+    assert!(!allow_log(&mut map, atlas, 2));
+    assert!(allow_log(&mut map, ped, 2));
+}
