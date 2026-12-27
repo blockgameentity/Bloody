@@ -39,6 +39,7 @@ mod tests_wg_fold_subgroup;
 mod tests_cost;
 mod tests_xchg_census;
 mod tests_lds_open;
+mod tests_lds_resolves;
 mod tests_lds_particles;
 mod tests_rfl;
 #[cfg(test)]
