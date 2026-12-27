@@ -184,7 +184,7 @@ pub fn pass_closed(why: Close) {
     PASS_CLOSE[why as usize].fetch_add(1, Relaxed);
 }
 
-/// A timestamp mark was written (each one an `ALL_COMMANDS` timestamp, a drain of its own).
+/// A timestamp mark was written. It waits for earlier work; no later command waits for it (gate G22).
 pub fn timestamp_mark() {
     TS_MARKS.fetch_add(1, Relaxed);
 }

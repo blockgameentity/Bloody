@@ -127,7 +127,7 @@ impl GpuStats {
             per(g("barrier_image_only_calls")),
         )];
         out.push(format!(
-            "  barrier why   clamp pre {:.0}/frame full + {:.0} scoped + {:.0} none (VICTORY_CLAMP_PRE), clamp post {:.0}; images {:.0} to GENERAL, {:.0} to attachment, {:.0} same-layout, {:.0} other; passes closed early {:.0} (barrier {:.0}, dispatch {:.0}, clamp {:.0}, clear {:.0}); timestamp marks {:.0}/frame (each an ALL_COMMANDS drain unless VICTORY_GPU_TIMESTAMP_STAGE)",
+            "  barrier why   clamp pre {:.0}/frame full + {:.0} scoped + {:.0} none (VICTORY_CLAMP_PRE), clamp post {:.0}; images {:.0} to GENERAL, {:.0} to attachment, {:.0} same-layout, {:.0} other; passes closed early {:.0} (barrier {:.0}, dispatch {:.0}, clamp {:.0}, clear {:.0}); timestamp marks {:.0}/frame (profiling only; a mark stalls nothing, 0.04 us in gate G22)",
             per(g("barrier_clamp_pre_full")),
             per(g("barrier_clamp_pre_scoped")),
             per(g("barrier_clamp_pre_none")),
@@ -220,6 +220,7 @@ mod barrier_tests {
         let lines = stats.barrier_lines();
         assert!(lines[0].contains("1900/frame") && lines[0].contains("600 calls/frame wait on ALL_COMMANDS"), "{lines:?}");
         assert!(lines[1].contains("clamp pre 600/frame full"), "{lines:?}");
+        assert!(!lines[1].contains("drain"), "a mark is not a drain: {lines:?}");
         assert!(lines[2].contains("all->compute 600, compute->graphics 500"), "{lines:?}");
         assert!(GpuStats::default().barrier_lines().is_empty(), "no census, no lines");
     }

@@ -5,8 +5,8 @@
 //!   (window total minus the listed rows); its rows are only listed with `VICTORY_GPU_TIME_TOP=<n>` or
 //!   `VICTORY_GPU_TIME_ALL=1`, then it is split by ms per bind;
 //! - the `GPU time intervals:` events (`victory-gpu/src/gpu_time_all.rs`): every interval between two
-//!   timestamp marks by length. A mark is a full `ALL_COMMANDS` drain, so the short intervals are a floor
-//!   the profiler puts under every bind (G16 measures what a drain costs on the card).
+//!   timestamp marks by length. A mark makes no later command wait (0.04 us a mark, gate G22), but overlapped
+//!   work is charged to whichever job finishes last, so read short intervals as attribution, not as cost.
 
 use crate::perf::TOP;
 use crate::perf_log::{GpuBlock, parse_ts};
@@ -110,7 +110,7 @@ impl Tail {
                 }
             }
             out.push(format!(
-                "perf tail     {marks:.0} marks/frame (each an ALL_COMMANDS drain): median interval {median:.0}-{:.0} us | under 6 us {:.0} marks = {:.2} ms/frame, under 12 us {:.0} = {:.2}, under 20 us {:.0} = {:.2}, under 50 us {:.0} = {:.2} | a drain costing d us adds {marks:.0} x d us/frame (gate G16 measures d)",
+                "perf tail     {marks:.0} marks/frame (profiling only, none stalls later work): median interval {median:.0}-{:.0} us | under 6 us {:.0} marks = {:.2} ms/frame, under 12 us {:.0} = {:.2}, under 20 us {:.0} = {:.2}, under 50 us {:.0} = {:.2} | a mark itself cost 0.04 us in gate G22",
                 median + 1.0,
                 cnt_under(edge(6.0)),
                 ms_under(edge(6.0)),
@@ -198,6 +198,7 @@ mod tests {
         assert!((h[5].0 - 1500.0).abs() < 1e-9, "only the second window counts: 3000 marks / 2 frames");
         let lines = Tail::build(&rows, 500.0, 2.0, &log, &[&block(t0)]).unwrap().lines();
         assert!(lines[1].contains("1500 marks/frame"), "{}", lines[1]);
+        assert!(!lines[1].contains("drain"), "a mark is not a drain: {}", lines[1]);
         assert!(lines[1].contains("under 6 us 1500 marks = 8.10 ms/frame"), "{}", lines[1]);
     }
 }
