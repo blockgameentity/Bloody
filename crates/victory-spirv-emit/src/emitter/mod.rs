@@ -157,6 +157,10 @@ pub(crate) mod late_gvn;
 pub(crate) mod lca_hoist;
 #[cfg(test)]
 mod tests_lca_hoist;
+mod lca_load_guard;
+pub(crate) mod lca_load_hoist;
+#[cfg(test)]
+mod tests_lca_load_hoist;
 pub(crate) mod private_promote;
 pub(crate) mod resolve_hoist;
 mod resolve_hoist_post;

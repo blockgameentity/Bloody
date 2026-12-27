@@ -324,6 +324,8 @@ const KEYED: &[&str] = &[
     "VICTORY_COMPUTE_OPT",
     // `1`: iterative dominator-tree LCA hoisting and deduplication of pure SPIR-V instructions (`emitter/lca_hoist.rs`).
     "VICTORY_LCA_HOIST",
+    // `1`: deep pure LCA + guarded/clobber-free `PhysicalStorageBuffer` load LCA hoisting (`emitter/lca_load_hoist.rs`).
+    "VICTORY_LCA_LOAD_HOIST",
     // `1`: guarded `_root` resolves of sibling arms hoisted onto their dominator (`emitter/compute_opt.rs`).
     "VICTORY_RESOLVE_SPECULATE",
     // `psv`: colour exports numbered by the PSV0 targets, not CB_SHADER_MASK (`io::targets`).

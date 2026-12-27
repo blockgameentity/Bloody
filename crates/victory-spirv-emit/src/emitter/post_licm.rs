@@ -124,6 +124,7 @@ fn finish(
     super::wave_butterfly::apply(&mut spirv);
     super::call_free::apply(stage, &mut spirv);
     super::lca_hoist::apply(&mut spirv);
+    super::lca_load_hoist::apply(&mut spirv, super::read_load_cse::wants_fresh(program));
     if std::env::var_os("VICTORY_LATE_DCE").is_some_and(|v| v == "1")
         && let Some(pruned) = super::guard_coalesce::pure_dce(&spirv)
     {
