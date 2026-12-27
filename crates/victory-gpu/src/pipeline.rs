@@ -469,6 +469,7 @@ pub mod hot_pipelines;
 pub mod warm_index;
 mod warm_build;
 mod warm_memory;
+pub mod warm_parts;
 pub mod compute_warm;
 mod ab_shader;
 pub(crate) mod draw_state;

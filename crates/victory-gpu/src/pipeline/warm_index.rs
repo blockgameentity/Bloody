@@ -47,7 +47,7 @@ const SALT_VARS: [&str; 6] = [
     "VICTORY_SASS_DUMP",
 ];
 
-fn salt() -> String {
+pub(super) fn salt() -> String {
     salt_of(victory_shader::emit::host_max_wave(), |name| std::env::var(name).ok())
 }
 

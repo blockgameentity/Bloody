@@ -597,6 +597,7 @@ pub fn soak_with_env(
         score: None,
         tax: None,
         placement: None, inrun: None, world_clock: crate::world_clock::WorldClock::load(std::path::Path::new(&log_file), std::path::Path::new(&crate::soak_paths::screenshot_dir(options))),
+        warm_parts: None,
         draw_stats: Vec::new(),
         revision: crate::revision::current(),
         host_notes: crate::host_notes::lines(options),

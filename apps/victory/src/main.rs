@@ -50,6 +50,7 @@ mod pgo;
 mod windowed;
 // The Vulkan warm is one path on every host (the Windows D3D12 `warm` went with the host D3D12).
 mod warm_compute;
+mod warm_parts;
 mod warm_pipelines;
 mod warm_translate;
 mod warm_vulkan;
@@ -196,6 +197,16 @@ enum Command {
         /// device; run inside the dev shell.
         #[arg(long, requires = "warm")]
         warm_pipelines: Option<PathBuf>,
+        /// Prepare programs no load has bound yet: `<file>` is the warm book
+        /// (`hot-pipelines.txt`), whose families come first. Translations and
+        /// pipeline-library parts only, for `VICTORY_WARM_PARTS_S` (180) seconds; the next
+        /// call goes on. Needs a Vulkan device and `VICTORY_PIPELINE_STORE=binary`.
+        #[arg(long, conflicts_with = "warm")]
+        warm_parts: Option<PathBuf>,
+        /// A file that names the `hot-pipelines.txt` of earlier loads, one a line: families
+        /// that gained a program often come before the others.
+        #[arg(long, requires = "warm_parts")]
+        warm_parts_runs: Option<PathBuf>,
         /// Print the translator build id (what a cached translation is keyed by)
         /// and exit: static, no device, no archive.
         #[arg(long)]
@@ -391,6 +402,8 @@ fn main() -> Result<()> {
             jobs,
             warm,
             warm_pipelines,
+            warm_parts,
+            warm_parts_runs,
             translator_id,
             translator_from,
             key_vars,
@@ -430,6 +443,9 @@ fn main() -> Result<()> {
             }
             // The denormal execution modes a run on this machine's adapter declares.
             victory_vulkan::device::float_controls::state_from_adapter();
+            if let Some(book) = warm_parts {
+                return warm_parts::run(paths, &book, warm_parts_runs.as_deref(), jobs);
+            }
             if let Some(file) = warm {
                 return translate::warm(paths, &file, jobs, warm_pipelines.as_deref());
             }
