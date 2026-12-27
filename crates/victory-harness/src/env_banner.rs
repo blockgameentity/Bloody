@@ -111,6 +111,10 @@ pub fn collect_from(
     if let Some(entry) = arena_entry(arena.as_deref()) {
         out.push(entry);
     }
+    let top_pad = std::env::var("VICTORY_ARENA_TOP_PAD_MIB").ok();
+    if let Some(entry) = arena_top_pad_entry(top_pad.as_deref()) {
+        out.push(entry);
+    }
     // The mask is stated as the canonical value, not as typed: two runs that
     // asked for the same fallbacks print one banner line.
     if let Some(entry) = caps_mask_entry(caps_mask.as_deref()) {
@@ -223,6 +227,11 @@ pub fn trace_dt_entry(path: Option<&std::path::Path>) -> Option<String> {
 /// The `overrides` entry for a glibc arena cap, when one is in force.
 pub fn arena_entry(value: Option<&str>) -> Option<String> {
     victory_core::arena::parse(value).map(|arenas| format!("VICTORY_ARENA_MAX={arenas}"))
+}
+
+/// The `overrides` entry for `VICTORY_ARENA_TOP_PAD_MIB`, when one is in force.
+pub fn arena_top_pad_entry(value: Option<&str>) -> Option<String> {
+    victory_core::arena::top_pad::parse(value).map(|mib| format!("VICTORY_ARENA_TOP_PAD_MIB={mib}"))
 }
 
 /// Extracts `frame=<N>` from a `frame presented` or `a screenshot was written` line.
@@ -354,6 +363,16 @@ mod tests {
         assert_eq!(
             arena_entry(Some("100000")),
             Some("VICTORY_ARENA_MAX=1024".to_owned())
+        );
+        assert_eq!(
+            arena_top_pad_entry(Some("64")),
+            Some("VICTORY_ARENA_TOP_PAD_MIB=64".to_owned())
+        );
+        assert_eq!(arena_top_pad_entry(None), None);
+        assert_eq!(arena_top_pad_entry(Some("0")), None);
+        assert_eq!(
+            arena_top_pad_entry(Some("256")),
+            Some("VICTORY_ARENA_TOP_PAD_MIB=64".to_owned())
         );
     }
 

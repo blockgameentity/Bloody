@@ -12,6 +12,9 @@
 //! glibc hands an arena to a thread the first time that thread allocates, so a
 //! `mallopt` after the title's pools exist changes nothing already made.
 
+#[path = "arena_top_pad.rs"]
+pub mod top_pad;
+
 /// The most arenas `M_ARENA_MAX` may be set to, and the least.
 ///
 /// 1024 is glibc's own ceiling in effect (the arenas are bounded by
@@ -81,6 +84,7 @@ pub fn parse(value: Option<&str>) -> Option<i32> {
 /// a caller can report it. On a target without glibc (or without libc at all)
 /// there is nothing to cap: the variable is read and reported but not acted on.
 pub fn limit_arenas() -> Option<i32> {
+    let _ = top_pad::apply_from_env();
     let requested = std::env::var("VICTORY_ARENA_MAX").ok();
     if requested.as_deref().is_some_and(|v| v.trim() == "0") {
         tracing::info!("VICTORY_ARENA_MAX=0: glibc arena count left uncapped");
