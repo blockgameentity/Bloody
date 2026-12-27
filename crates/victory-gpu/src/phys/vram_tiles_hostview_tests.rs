@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use super::*;
 use crate::phys::{PhysRun, vram_ready::Ready};
-use crate::phys::vram_tiles::{TEST_ENABLED, WIN_BASE, WIN_INFO, WIN_SIZE, publish_prot, sync, whole, written};
+use crate::phys::vram_tiles::{TEST_ENABLED, WIN_BASE, WIN_INFO, WIN_SIZE, promote, publish_prot, sync, whole, written};
 use crate::resource;
 use victory_devmem::GRANULE as P;
 
@@ -526,4 +526,34 @@ fn a_remap_keeps_what_was_written() {
     assert!(w.state(2).wrote.load(SeqCst));
     // The engine calls the same under its own switch (`enabled`), which is off here: it must not panic or lock twice.
     sync::on_remapped(w.at(5), P);
+}
+
+/// w416-cap: with the engine off (a capture run) a memo hit still asked for promotions, the worker closed the pages, and
+/// the fault hook did not ask the tiles whose they were: the title's first write to one was an access violation.
+#[test]
+fn an_engine_that_is_off_is_asked_for_no_promotion() {
+    let _serial = crate::test_serial::lock();
+    let w = World::new(4);
+    TEST_ENABLED.store(false, SeqCst);
+    assert!(!crate::phys::vram_tiles::enabled(), "no device: off");
+    let before = promote::REQUESTED.load(SeqCst);
+    stamp::maybe_request_promote(w.at(1), P);
+    let asked = promote::REQUESTED.load(SeqCst) - before;
+    TEST_ENABLED.store(true, SeqCst);
+    assert_eq!(asked, 0, "the worker would close the page");
+    stamp::maybe_request_promote(w.at(2), P);
+    assert_eq!(promote::REQUESTED.load(SeqCst) - before, 1, "on: asked as before");
+}
+
+/// Whoever closed a page answers its fault, whatever the switch says by then.
+#[test]
+fn a_tile_answers_its_fault_with_the_engine_off() {
+    let _serial = crate::test_serial::lock();
+    let w = World::new(4);
+    w.promote([1]);
+    TEST_ENABLED.store(false, SeqCst);
+    let read = victory_devmem::park::Fault { write: false, ..Default::default() };
+    let said = crate::phys::vram::on_fault(w.at(1) + 0x8a0, false, read);
+    TEST_ENABLED.store(true, SeqCst);
+    assert_eq!(said, Some(true), "None goes on to the title as an access violation");
 }

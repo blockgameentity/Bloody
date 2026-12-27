@@ -46,6 +46,10 @@ fn coalesce_budget(
 }
 
 pub(in super::super) fn ensure_span(address: u64, byte_size: u64) {
+    // Off (a capture run, UMA): nothing serves a tile or takes its writes, so no page may be closed for one.
+    if !super::super::enabled() {
+        return;
+    }
     let Some((_, geom, _)) = win_info() else { return };
     let _site = super::super::reglock::scope(super::super::reglock::Site::KeepWhole);
     // A job thread's batches go through the tile pipe and it waits for their tiles once, after the last (`vram_tiles_kw`).

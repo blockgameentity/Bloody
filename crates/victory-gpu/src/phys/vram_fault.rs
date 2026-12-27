@@ -93,9 +93,8 @@ pub(crate) fn on_fault(addr: u64, held: bool, f: Fault) -> Option<bool> {
     if let Some(res) = super::vram_shadow::on_fault(addr, held, f) {
         return Some(res);
     }
-    if super::vram_tiles::enabled()
-        && let Some(res) = super::vram_tiles::on_fault(addr, held, f)
-    {
+    // Whatever the switch says: `None` for a page that is a tile's goes on to the title as an access violation.
+    if let Some(res) = super::vram_tiles::on_fault(addr, held, f) {
         return Some(res);
     }
     let mut book = lock(Site::Fault);

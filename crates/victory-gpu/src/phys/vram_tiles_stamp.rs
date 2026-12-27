@@ -213,7 +213,8 @@ pub(crate) fn count_fast_hit() {
 /// Requests async promotion for a known host-resident span without touching `PUBLISHED`.
 #[inline]
 pub(crate) fn maybe_request_promote(address: u64, byte_size: u64) {
-    if (byte_size == 0 && !written::allowed()) || promotion_off() || !promote::enabled() {
+    // Asked here, not by the callers: one of them (the stamp memo) did not, and a capture run crashed on it (w416-cap).
+    if !enabled() || (byte_size == 0 && !written::allowed()) || promotion_off() || !promote::enabled() {
         return;
     }
     let want = byte_size.max(1);
